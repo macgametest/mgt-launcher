@@ -1,0 +1,35 @@
+{
+  "id": "age-of-empires-iv",
+  "name": "Age of Empires IV: Anniversary Edition",
+  "order": 80,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9N94NCGM1Q2N"
+    }
+  ],
+  "exeNames": [
+    "RelicCardinal.exe"
+  ],
+  "folderNames": [
+    "Age of Empires IV Anniversary Edition"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, from the Xbox store. Leave the translator on FEX: on CrossArchitecture the game stops for a moment every half a minute. A small layer of ours (MGT_DLL_LAYERS) tells the game the NVIDIA card's own number of cores; without it the game takes the Mac for a very weak PC and chooses its lowest settings. For a steady 60 frames a second in matches with many players, choose Medium as Image Quality.",
+  "shortNote": "Direct3D 12, on FEX.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "MGT_DLL_LAYERS",
+      "value": "nvapi64.dll=card-cores"
+    }
+  ]
+}

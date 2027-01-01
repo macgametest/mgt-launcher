@@ -1,0 +1,34 @@
+{
+  "id": "age-of-empires-iii",
+  "name": "Age of Empires III: Definitive Edition",
+  "order": 81,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9N1HF804QXN4"
+    }
+  ],
+  "exeNames": [
+    "AoE3DE.exe"
+  ],
+  "folderNames": [
+    "Age of Empires III Definitive Edition"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-amd",
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 11, from the Xbox store. At the start the game says that the processor is too slow (1800 MHz): press Attempt to Run. Leave the translator on FEX: on CrossArchitecture the game stops for a moment every few seconds. WINEMETALGL_EMULATE_MODES=0 is needed, without it the game closes at its start.",
+  "shortNote": "Direct3D 11, on FEX. Press Attempt to Run at the processor warning.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "WINEMETALGL_EMULATE_MODES",
+      "value": "0"
+    }
+  ]
+}
