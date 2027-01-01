@@ -94,10 +94,10 @@ DLSS through MetalFX, ray tracing and HDR work in the games that support them.
 
 ## Good to know
 
-- **This is a beta,** and running games on Wine is far from perfect.
+- **This is a beta,** and running games on Wine on a Mac is far from perfect.
 - **Some games run fine out of the box.** Some have issues, and some don't run at all.
 - **Multiplayer games that need kernel-level anti-cheat don't run.**
-- **Speed or memory use can be a problem** in some games.
+- **Performance or memory usage can be a problem** in some games.
 - **Steam isn't supported (yet).** The Windows version of Steam is bulky and doesn't run well on Wine. If support comes, we'll
   consider NotProton or a similar project.
 - **A problem?** Help › Report a Problem… in the app, or contact@macgametest.com.
