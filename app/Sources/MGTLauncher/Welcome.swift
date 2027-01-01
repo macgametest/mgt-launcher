@@ -379,7 +379,7 @@ struct AboutWindow: View {
             VStack(spacing: 3) {
                 Text("MGT Launcher").font(.system(size: 24, weight: .bold)).foregroundStyle(Theme.text)
                 Text("MacGameTest Launcher").font(.system(size: 13)).foregroundStyle(Theme.textSecondary)
-                Text("Version \(AppUpdate.currentVersion) (build \(build))").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.text)
+                Text("Version \(AppUpdate.displayVersion)" + (AppUpdate.isPrerelease ? "" : " (build \(build))")).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.text)
                     .padding(.top, 8)
                 Text(versions).font(.system(size: 11)).foregroundStyle(Theme.textSecondary).textSelection(.enabled)
             }

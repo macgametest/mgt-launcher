@@ -12,7 +12,7 @@
 
 </div>
 
-**Latest version: 1.1 beta 1** (build 1014)
+**Latest version: 1.1 beta build 1016**
 
 ## Requirements
 
@@ -25,8 +25,8 @@
 | Store | How it works |
 |---|---|
 | **GOG, Epic Games, Amazon Games** | Sign in, install, play. No store launcher needed. |
-| **Xbox and PC Game Pass** | The same, through Xodus, an unofficial client. Not tested thoroughly. |
-| **EA app, Ubisoft Connect, Battle.net, Rockstar Games** | Their own launchers, each in its own tab. Experimental. |
+| **Xbox and PC Game Pass** | The same, through Xodus, an unofficial client. |
+| **EA app, Ubisoft Connect, Battle.net, Rockstar Games** | Their own launchers, each in its own tab. Experimental. PC Game Pass games from EA, Ubisoft and Blizzard too, once your accounts are linked. |
 | **Any other game** | From its `.exe` or installer, or imported from Heroic or a folder. |
 
 - Steam isn't included.
@@ -69,17 +69,18 @@ They turn the game's graphics into Metal. Picked for each game, easy to change.
 | **MGT DXMT** | 3.1.1.23 | DirectX 10 to 12 | Based on DXMT and Alloy |
 | **MTLd3D** | 0.21.0 | DirectX 8 and 9 | athei |
 | **WineMetalGL** | 4.8.1 | OpenGL | MetalSharp |
-| **MGT Kiln** | 1.86 | id Tech games on Vulkan | Based on DOOM Eternal Recomp by NightSightProductions |
+| **MGT Kiln** | 1.86 | id Tech games on Vulkan | Our own, evolved from the renderer of DOOM Eternal Recomp by NightSightProductions |
 | **KosmicKrisp** | 26.3.3 | Vulkan | Mesa |
-| **MGT Detroit** | 26.3.1 | Detroit: Become Human | Based on KosmicKrisp |
-| **MGT Orbit** | 1.1 | Kitten Space Agency | Based on MGT Kiln and the game's Mac port |
+| **MGT Detroit** | 26.3.1 | Detroit: Become Human | Custom driver for this game, based on KosmicKrisp |
+| **MGT Orbit** | 1.1 | Kitten Space Agency | Custom driver for this game, based on MGT Kiln and the game's Mac port |
 
 DLSS through MetalFX, ray tracing and HDR work in the games that support them.
 
 ## Unique features
 
 - **Drivers made for one game or engine:** MGT Kiln, MGT Detroit and MGT Orbit.
-- **Built-in fixes.** For games that wouldn't run well without them. Your store games' files stay untouched.
+- **Built-in fixes.** They're part of Wine, FEX, the drivers and the app, and never change or remove your store games'
+  files.
 - **Game profiles.** Driver, translator and settings, set when you add a game.
 - **Windows PC.** Choose the graphics card and memory a game sees.
 - **Analyze.** Looks at a game and suggests its settings.

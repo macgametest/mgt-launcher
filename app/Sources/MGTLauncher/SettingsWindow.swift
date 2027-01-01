@@ -371,7 +371,7 @@ private struct AccountsSettings: View {
                                 }
                             }
                             if store == .xbox {
-                                Text("Not tested thoroughly. Microsoft can stop it working at any time.")
+                                Text("Microsoft can stop it working at any time.")
                                     .font(.system(size: 11)).foregroundStyle(Theme.warning)
                                     .lineLimit(1).truncationMode(.tail)
                             }
@@ -646,8 +646,10 @@ private struct AboutSettings: View {
         SettingsPage {
             SettingsGroup(title: "MGT Launcher") {
                 SettingsRow(title: "Version") { VersionText(text: AppUpdate.displayVersion) }
-                Divider()
-                SettingsRow(title: "Build") { VersionText(text: build) }
+                if !AppUpdate.isPrerelease {   // a pre-release's version names its build
+                    Divider()
+                    SettingsRow(title: "Build") { VersionText(text: build) }
+                }
                 Divider()
                 SettingsRow(title: "Wine", detail: "Built in (ARM64 + FEX), updated with the app") {
                     VersionText(text: engine.wineVersion.isEmpty ? "missing" : engine.wineVersion)

@@ -6,8 +6,9 @@
 #   MGT_APP   where to put the app (default as above)
 #   MGT_XBOX=0  without Xbox games
 #   VERSION   CFBundleShortVersionString, numbers only (default 1.1.0)
-#   RELEASE_LABEL  a pre-release's label, e.g. "beta 1" (default); empty for a final release. The app shows
-#             "1.1 beta 1", its update check compares "1.1.0-beta.1", the disk image is named with the latter.
+#   RELEASE_LABEL  a pre-release's label, one word (default "beta"); empty for a final release. Only the build number
+#             tells pre-releases apart: the app shows "1.1 beta build 1016", its update check compares "1.1.0-beta.1016",
+#             the disk image is named with the latter.
 #   BUILD_NUMBER  default: app/build-number-base + this repository's commits
 #   MGT_FLAVOR=next  MGTNext, the candidate of the next version (debug builds only): the
 #             same code with the Wine of MGT_TARGET (a target of its own, for example arm64_next), its own name and bundle id, and its own
@@ -45,15 +46,15 @@ if [[ "$FLAVOR" == next ]]; then APP="$PROJECT/apps/next/MGTNext.app"
 elif [[ "${DEBUG:-}" == "1" ]]; then APP="$PROJECT/apps/debug/MGT Launcher.app"; else APP="$PROJECT/apps/release/MGT Launcher.app"; fi
 APP="${MGT_APP:-$APP}"
 VERSION="${VERSION:-1.1.0}"
-RELEASE_LABEL="${RELEASE_LABEL-beta 1}"
+RELEASE_LABEL="${RELEASE_LABEL-beta}"
+BUILD_NUMBER="${BUILD_NUMBER:-$(( $(cat "$ROOT/build-number-base") + $(git -C "$PROJECT" rev-list --count HEAD) ))}"
 if [[ -n "$RELEASE_LABEL" ]]; then
-    RELEASE_VERSION="$VERSION-${RELEASE_LABEL// /.}"
-    DISPLAY_VERSION="${VERSION%.0} $RELEASE_LABEL"
+    RELEASE_VERSION="$VERSION-$RELEASE_LABEL.$BUILD_NUMBER"
+    DISPLAY_VERSION="${VERSION%.0} $RELEASE_LABEL build $BUILD_NUMBER"
 else
     RELEASE_VERSION="$VERSION"
     DISPLAY_VERSION="$VERSION"
 fi
-BUILD_NUMBER="${BUILD_NUMBER:-$(( $(cat "$ROOT/build-number-base") + $(git -C "$PROJECT" rev-list --count HEAD) ))}"
 mkdir -p "$BUILD"
 # need <folder or file in out/<target>>...: a finished part that is missing stops the build, in debug and release.
 need() {

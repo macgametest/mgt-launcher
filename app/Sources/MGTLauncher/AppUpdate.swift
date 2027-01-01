@@ -49,15 +49,24 @@ final class AppUpdate: ObservableObject {
     nonisolated static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
-    /// The version the update check compares: "1.1.0-beta.1" for a pre-release, else the plain version.
+    /// The version the update check compares: "1.1.0-beta.1016" for a pre-release, else the plain version.
     nonisolated static var releaseVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "MGTReleaseVersion") as? String ?? currentVersion
     }
-    /// The version as people read it: "1.1 beta 1".
+    /// The version as people read it: "1.1 beta build 1016".
     nonisolated static var displayVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "MGTDisplayVersion") as? String ?? currentVersion
     }
     nonisolated static var isPrerelease: Bool { releaseVersion.contains("-") }
+    /// A release's version as people read it: "1.1.0-beta.1016" is "1.1 beta build 1016". Anything else stays as it is.
+    nonisolated static func readable(_ version: String) -> String {
+        let parts = version.split(separator: "-", maxSplits: 1)
+        guard parts.count == 2 else { return version }
+        let label = parts[1].split(separator: ".")
+        guard label.count == 2, Int(label[1]) != nil else { return version }
+        let numbers = parts[0].hasSuffix(".0") ? String(parts[0].dropLast(2)) : String(parts[0])
+        return "\(numbers) \(label[0]) build \(label[1])"
+    }
 
     func check() {
         checking = true
@@ -93,7 +102,7 @@ final class AppUpdate: ObservableObject {
                 }
                 let latest = release.tag_name.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
                 if Self.isNewer(latest, than: Self.releaseVersion) {
-                    result = "MGT Launcher \(latest) is available"
+                    result = "MGT Launcher \(Self.readable(latest)) is available"
                     releaseURL = URL(string: release.html_url)
                     unseenUpdate = true
                 } else {
@@ -105,7 +114,7 @@ final class AppUpdate: ObservableObject {
         }
     }
 
-    /// Semantic version compare: 1.10 > 1.9, a prerelease is older than its release, and beta.2 > beta.1.
+    /// Semantic version compare: 1.10 > 1.9, a prerelease is older than its release, and beta.1017 > beta.1016.
     nonisolated static func isNewer(_ candidate: String, than current: String) -> Bool {
         func split(_ text: String) -> ([Int], String?) {
             let parts = text.split(separator: "-", maxSplits: 1)
@@ -124,7 +133,7 @@ final class AppUpdate: ObservableObject {
         case (nil, _?): return true
         case (_?, nil): return false
         case let (x?, y?):
-            // "beta.2" against "beta.1": label parts in order, numbers as numbers.
+            // "beta.1017" against "beta.1016": label parts in order, numbers as numbers.
             let xs = x.split(separator: "."), ys = y.split(separator: ".")
             for index in 0..<max(xs.count, ys.count) {
                 guard index < xs.count else { return false }
@@ -148,7 +157,7 @@ struct VersionBadge: View {
     @State private var hovering = false
 
     private var label: String {
-        if AppUpdate.isDebug { return "v\(AppUpdate.displayVersion) debug · build \(AppUpdate.build)" }
+        if AppUpdate.isDebug { return "v\(AppUpdate.displayVersion) debug" + (AppUpdate.isPrerelease ? "" : " · build \(AppUpdate.build)") }
         return "v\(AppUpdate.displayVersion)" + (updates.unseenUpdate ? " · Update available" : "")
     }
 
@@ -158,7 +167,7 @@ struct VersionBadge: View {
             updates.unseenUpdate = false
             if !AppUpdate.isDebug && !updates.checking { updates.check() }
         } label: {
-            // The MGT mark, then the version: reads "MGT v1.1 beta 1".
+            // The MGT mark, then the version: reads "MGT v1.1 beta build 1016".
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 MGTMark(size: 12)
                 Text(label)

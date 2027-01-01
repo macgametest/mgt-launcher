@@ -49,7 +49,7 @@ Output: `apps/debug/MGT Launcher.app` (test hooks on, Developer ID signature, no
 `DEBUG=1` it is a release build (hardened runtime, entitlements, secure timestamp), in `apps/release/`. `MGT_APP` puts
 the app somewhere else. `SIGN_IDENTITY` picks the identity (default: the first Developer ID Application certificate;
 `-` signs ad-hoc). `VERSION` sets the version (numbers only, default 1.1.0) and `RELEASE_LABEL` a pre-release's
-label (default `beta 1`, empty for a final release); the build number is `app/build-number-base` plus the number of
+label (default `beta`, empty for a final release; the build number tells betas apart); the build number is `app/build-number-base` plus the number of
 commits.
 Pinned downloads for the app go to `downloads/app/`.
 

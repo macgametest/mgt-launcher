@@ -17,8 +17,10 @@ if [[ -z "${SIGN_IDENTITY:-}" ]]; then
 fi
 [[ -n "$SIGN_IDENTITY" ]] || { echo "No Developer ID Application identity found." >&2; exit 1; }
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
-# A pre-release's files carry its label (1.1.0-beta.1); older apps without the key use the plain version.
+# A pre-release's files carry its label and build (1.1.0-beta.1016); older apps without the key use the plain version.
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :MGTReleaseVersion' "$APP/Contents/Info.plist" 2>/dev/null || echo "$VERSION")"
+# As people read it ("1.1 beta build 1016"), for the disk image's Read Me.
+DISPLAY_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :MGTDisplayVersion' "$APP/Contents/Info.plist" 2>/dev/null || echo "$VERSION")"
 DMG="$RELEASE/MGT Launcher-$VERSION.dmg"
 ZIP="$RELEASE/MGT Launcher-$VERSION.zip"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mgt-notarize.XXXXXX")"
@@ -51,7 +53,7 @@ echo "Building $DMG…"
 mkdir "$WORK/dmg"
 ditto "$APP" "$WORK/dmg/MGT Launcher.app"
 ln -s /Applications "$WORK/dmg/Applications"
-sed -e "s/__VERSION__/$VERSION/" -e "s/__SPACE__/${MGT_SPACE:-3 GB}/" "$ROOT/resources/DMG-ReadMe.txt" > "$WORK/dmg/Read Me.txt"
+sed -e "s/__VERSION__/$DISPLAY_VERSION/" -e "s/__SPACE__/${MGT_SPACE:-3 GB}/" "$ROOT/resources/DMG-ReadMe.txt" > "$WORK/dmg/Read Me.txt"
 rm -f "$DMG"
 hdiutil create -quiet -volname "MGT Launcher $VERSION" -srcfolder "$WORK/dmg" -fs HFS+ -format UDZO "$DMG"
 codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG"

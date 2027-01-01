@@ -132,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppAppearance.apply(.current)
             LauncherPanels.closeAll()   // the launcher tabs' Settings panels start closed
             AppIcon.start()
-            Engine.shared.report("MGT Launcher \(AppUpdate.currentVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString)")
+            Engine.shared.report("MGT Launcher \(AppUpdate.displayVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString)")
             if let note = OtherInstance.openedBeside { Engine.shared.report(note) }
             for note in DataFolderLayout.notes { Engine.shared.report(note) }
             if !AutoRun.isActive, ProcessInfo.processInfo.environment["MGT_SNAPSHOT"] == nil { AppUpdate.shared.checkDailyIfDue() }
@@ -463,7 +463,7 @@ enum ReportProblem {
         try? FileManager.default.removeItem(at: staging)
         try? FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         let summary = """
-        MGT Launcher \(AppUpdate.currentVersion)
+        MGT Launcher \(AppUpdate.displayVersion)
         macOS \(ProcessInfo.processInfo.operatingSystemVersionString)
         Wine: \(Engine.shared.wineVersion)
         Games: \(GameLibrary.shared.games.map { "\($0.name) [\($0.driver.rawValue), \($0.source.rawValue)]" }.joined(separator: "; "))
