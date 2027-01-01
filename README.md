@@ -12,7 +12,7 @@
 
 </div>
 
-**Latest version: 1.1 beta build 1016**
+**Latest version: 1.1 beta build 1017**
 
 ## Requirements
 
@@ -29,7 +29,7 @@
 | **EA app, Ubisoft Connect, Battle.net, Rockstar Games** | Their own launchers, each in its own tab. Experimental. PC Game Pass games from EA, Ubisoft and Blizzard too, once your accounts are linked. |
 | **Any other game** | From its `.exe` or installer, or imported from Heroic or a folder. |
 
-- Steam isn't included.
+- Steam isn't supported (yet).
 - No game files, assets or artwork included.
 - Not affiliated with any store or game maker.
 
@@ -78,20 +78,28 @@ DLSS through MetalFX, ray tracing and HDR work in the games that support them.
 
 ## Unique features
 
-- **Drivers made for one game or engine:** MGT Kiln, MGT Detroit and MGT Orbit.
-- **Built-in fixes.** They're part of Wine, FEX, the drivers and the app, and never change or remove your store games'
-  files.
-- **Game profiles.** Driver, translator and settings, set when you add a game.
-- **Windows PC.** Choose the graphics card and memory a game sees.
-- **Analyze.** Looks at a game and suggests its settings.
-- **Test Run.** Try a game in a window, on a virtual monitor.
-- **Shared Wine setups.** Each game keeps its own settings.
+- **No Rosetta 2.** Wine 12 is built for ARM64. Only the game's own code is translated.
+- **Two translators.** Apple's CrossArchitecture and FEX, chosen per game. 32-bit games run too.
+- **Eight graphics drivers in one app.** DirectX 8 to 12, OpenGL and Vulkan.
+- **MGT Kiln.** Our own driver, tuned for id Tech games on Vulkan.
+- **Drivers made for one game.** MGT Detroit for Detroit: Become Human, MGT Orbit for Kitten Space Agency.
+- **Built-in fixes.** Part of Wine, FEX, the drivers and the app. They never change or remove your store games' files.
+- **Xbox and PC Game Pass.** Install and play in the app, like GOG, Epic and Amazon games.
+- **Profiles for tested games.** Applied automatically when you install the game.
+- **Analyze for untested games.** Reads the game's files and suggests settings. You decide.
+- **Simple to use, advanced if you like.** Frame limit, ray tracing, shader cache location, DLL overrides, and the
+  Windows PC a game sees, saved for each game.
+- **Shared Wine setups.** One setup for many games. Each keeps its own settings, also games from the store launchers.
 
 ## Good to know
 
-- This is a beta. Not every game runs.
-- Most kernel-level anti-cheat doesn't work.
-- A problem? Help › Report a Problem… in the app, or contact@macgametest.com.
+- **This is a beta,** and running games on Wine is far from perfect.
+- **Some games run fine out of the box.** Some have issues, and some don't run at all.
+- **Multiplayer games that need kernel-level anti-cheat don't run.**
+- **Speed or memory use can be a problem** in some games.
+- **Steam isn't supported (yet).** The Windows version of Steam is bulky and doesn't run well on Wine. If support comes, we'll
+  consider NotProton or a similar project.
+- **A problem?** Help › Report a Problem… in the app, or contact@macgametest.com.
 
 ## Source
 

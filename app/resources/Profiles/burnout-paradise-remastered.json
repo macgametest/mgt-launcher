@@ -1,0 +1,26 @@
+{
+  "id": "burnout-paradise-remastered",
+  "name": "Burnout Paradise Remastered",
+  "order": 79,
+  "stores": [],
+  "launcherGames": [
+    "ea-app/{ADF3783C-C4B7-46A0-A0A6-EC4CA30479BE}"
+  ],
+  "exeNames": [
+    "BurnoutPR.exe"
+  ],
+  "folderNames": [
+    "BurnoutPR"
+  ],
+  "defaultDriver": "mgt-dxmt",
+  "nvidiaDLSS": false,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "32-bit Direct3D 11, from the EA app: install it there and start it from the EA app's tab. EA may ask for your sign-in at the first start, to activate it. After that, don't change its Windows PC, or it may ask again.",
+  "shortNote": "32-bit, Direct3D 11, through the EA app.",
+  "checkedByDefault": false
+}

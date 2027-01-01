@@ -2407,8 +2407,8 @@ def graphics_environment(graphics: str, wine_root: Path, environment: dict, deta
         environment["WINEDLLOVERRIDES"] += ";d3d9=b"
         # Our Wine patch 0010: winemac publishes its macdrv_functions table, which MTLd3D needs for a window, only then.
         environment["MGT_MACDRV_FUNCTIONS"] = "1"
-        # Its logs go to MGT Launcher's Logs, never next to the game. Its shader cache can only live next to the game's
-        # exe (mtld3d_shaders.bin); it is on unless the game turns it off (MGT_MTLD3D_SHADER_CACHE=0).
+        # Its logs go to MGT Launcher's Logs, never next to the game, and its shader cache (mtld3d_shaders.bin) to the
+        # game's cache folder (cache_variables). On unless the game turns it off (MGT_MTLD3D_SHADER_CACHE=0).
         settings = [f"log.dir={windows_path(logs_folder('MTLd3D'))}"]
         if not mtld3d_cache:
             settings.append("shaderCache.enable=false")
@@ -3756,7 +3756,8 @@ def launch(game: Path | None, display: str | None, metal_hud: bool,
     if cache:
         # Only now, after the setup's own programs were started: Wine's explorer.exe stays open and would keep the
         # game's Metal folder in use. Nothing below names another folder (without_cache_folders).
-        environment.update(cache)
+        for key, value in cache.items():
+            environment[key] = join_variable(key, environment.get(key, ""), value) if key in JOINED_VARIABLES else value
         emit("log launch: shader cache " + " ".join(f"{key}={value}" for key, value in cache.items()), keep=True)
         if environment_out is None and not join and cache_folder is not None and exe is not None:
             note_cache_use(graphics, cache_folder, exe.name, launch_title.strip())
@@ -4105,6 +4106,10 @@ def cache_variables(graphics: str, folder: Path, program: str = "") -> dict:
     if graphics == "vulkan":
         # MGT Kiln also keeps the shaders it converted (it makes the folder; any other Vulkan driver ignores the variable)
         return {**metal, "IDM_SHADER_CACHE": str(folder / "convert")}
+    if graphics in ("mtld3d", "mtld3d-next") and ";" not in str(folder):   # ";" ends a setting
+        # One file, mtld3d_shaders.bin, which MTLd3D otherwise keeps next to the game's .exe. Metal's own cache stays
+        # where macOS has it. Added to the other settings in MTLD3D_CONFIG, never in their place.
+        return {"MTLD3D_CONFIG": f"shaderCache.dir={windows_path(folder)}"}
     return {}
 
 
@@ -4141,7 +4146,7 @@ def own_dxmt_cache(graphics: str, wine_root: Path, program: str) -> Path | None:
 
 def without_cache_folders(extra_env: dict, graphics: str, cache: dict) -> tuple[dict, list[str]]:
     """extra_env without the variables that would name another cache folder than `cache` does, and their names."""
-    owned = set(cache)
+    owned = set(cache) - set(JOINED_VARIABLES)   # a list with the game's own settings in it stays
     if graphics in ("mullion", "mullion-next"):
         # Each would take a part of Mullion's cache out of its folder
         owned |= {"MULLION_SHADER_CACHE_PATH", "MULLION_USE_DEFAULT_METAL_CACHE", "MGT_METAL_SHADER_CACHE"}

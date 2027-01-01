@@ -571,7 +571,7 @@ struct Game: Codable, Identifiable, Equatable {
     /// Debug builds: the Wine this game runs on instead of its setup's (WineRuntimes.root(_:): "app", "xbox" or a Wine
     /// folder in Application Support/MGT Launcher); nil runs it on its setup's Wine. For comparisons only.
     var debugWine: String?
-    /// MTLd3D saves its compiled shaders (mtld3d_shaders.bin next to the game's .exe) for every game; true turns that off.
+    /// MTLd3D saves its compiled shaders (mtld3d_shaders.bin in the game's cache folder, ShaderCaches) for every game; true turns that off.
     var mtld3dCacheOff: Bool = false
     /// Where the game keeps its shader caches (CacheLocation); nil follows the profile, else the shared folder.
     var cacheLocation: String?

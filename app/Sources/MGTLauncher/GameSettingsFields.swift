@@ -163,7 +163,7 @@ struct GameAdvancedSection: View {
                 if game.resolvedDriver.isMTLd3D || game.mtld3dCacheOff {
                     Toggle("Save compiled shaders", isOn: Binding(get: { !game.mtld3dCacheOff }, set: { game.mtld3dCacheOff = !$0 }))
                         .toggleStyle(.switch).controlSize(.small).tint(Theme.ember).foregroundStyle(Theme.text)
-                    Hint("On for every game with \(DriverText.mtld3d): later starts stutter less. The shaders are kept in one file, mtld3d_shaders.bin, next to the game's .exe. Turn it off to leave the game's folder untouched.")
+                    Hint("On for every game with \(DriverText.mtld3d): later starts stutter less. They are kept in the game's shader cache location, not beside the game unless you choose that.")
                 }
                 if AppUpdate.isDebug { winePicker }
                 labeledRow("DLL overrides") {

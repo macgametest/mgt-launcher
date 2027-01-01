@@ -9,7 +9,7 @@ enum CacheLocation: String, CaseIterable, Identifiable {
     var title: String { self == .shared ? "MGT Cache" : "Game Folder" }
 }
 
-/// The shader caches of MGT DXMT, Mullion, DXVK and DXMT, and Metal's cache of the plain Vulkan drivers. Every other
+/// The shader caches of MGT DXMT, MTLd3D, Mullion, DXVK and DXMT, and Metal's cache of the plain Vulkan drivers. Every other
 /// graphics choice keeps its caches as it always did, and shows nothing here.
 ///
 ///   <shared folder>/<driver>/<exe>/                    the shared cache folder (changed in the Shader Cache window)
@@ -141,6 +141,7 @@ enum ShaderCaches {
         switch choice {
         case .mullion, .dxvkKosmicKrisp, .dxvkMoltenVK, .dxmt: return (choice.rawValue, false)
         case .mgtDXMT: return (mgtDXMTName, false)
+        case .mtld3d: return (choice.rawValue, false)   // its one file, mtld3d_shaders.bin
         case .kosmicKrisp: return (choice.rawValue, true)
         // MGT Kiln: Metal's cache and its converted shaders (launch.py: IDM_SHADER_CACHE), in the shared folder by default
         // MGT Orbit, its build for Kitten Space Agency, has another converter and a folder of its own.
@@ -153,7 +154,7 @@ enum ShaderCaches {
             // Another DXMT never shares the app's: both name their tables by the same converter version (32), whatever
             // each of them changed in the converter.
             // Builds of one driver share theirs by the id they carry (driver.json: cacheID).
-            case "dxvk", "dxmt": return ("custom-" + (driver?.cacheName ?? safeName(name, or: "driver")), false)
+            case "dxvk", "dxmt", "mtld3d": return ("custom-" + (driver?.cacheName ?? safeName(name, or: "driver")), false)
             // Another build of MGT Kiln goes on with the app's caches: its converter has an id of its own in every file's
             // name, so a build never reads what another converter made.
             case nil where driver?.cacheID == DriverChoice.kiln.rawValue: return (DriverChoice.kiln.rawValue, false)
@@ -313,7 +314,7 @@ enum SharedCacheFolder {
     private struct Info: Codable { var games: [String]?; var lastUsed: Double? }
 
     static let drivers: Set<String> = ["mullion", "dxvk-kosmickrisp", "dxvk-moltenvk", "dxmt",
-                                       "kosmickrisp", "kosmickrisp-latest", "kiln",
+                                       "kosmickrisp", "kosmickrisp-latest", "kiln", "mtld3d",
                                        // gone (MoltenVK (id Tech), MGT-Proton): their folders are left over, shown until deleted
                                        "moltenvk", "mgt-proton"]
 
@@ -331,11 +332,12 @@ enum SharedCacheFolder {
         case "dxmt": return item == "metal" || item.hasPrefix("shaders_")
         case "kosmickrisp", "kosmickrisp-latest", "moltenvk": return item == "metal"
         case "kiln": return ["metal", "convert"].contains(item)
+        case "mtld3d": return item.hasPrefix("mtld3d_shaders")
         case "dxvk-kosmickrisp", "dxvk-moltenvk": return ["dxvk", "metal"].contains(item)
         // A driver from the Drivers folder; "shaders_" and "d3d12_shaders_" are a DXMT's databases.
         default:
             return ["mesa", "dxvk", "metal"].contains(item)
-                || ["vkd3d-proton", "shaders_", "d3d12_shaders_"].contains { item.hasPrefix($0) }
+                || ["vkd3d-proton", "shaders_", "d3d12_shaders_", "mtld3d_shaders"].contains { item.hasPrefix($0) }
         }
     }
 
