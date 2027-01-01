@@ -1597,6 +1597,9 @@ DLL_LAYERS = {  # (DLL, name): (graphics, what it does)
     # drivers/d3dmetal/keep-visible: a game goes full screen before its window is shown (Assassin's Creed Mirage); after Cmd-Tab
     # that window was minimised and hidden at once, and nothing brought it back.
     ("dxgi.dll", "keep-visible"): (D3DMETAL_LAYER, "the game's window stays visible when it leaves full screen"),
+    # drivers/d3dmetal/card-cores: with an NVIDIA card shown, D3DMetal gives the Mac's GPU cores as the card's. A game that rates the
+    # PC by them takes it for one below its minimum (Age of Empires IV: Low at 1280x720).
+    ("nvapi64.dll", "card-cores"): (D3DMETAL_LAYER, "the NVIDIA card's own number of cores"),
     # drivers/layers/equal-depth (Resources/graphics/layers): a second pass misses pixels of its first (God of War's light
     # specks): "equal" depth checks become "greater or equal", with a tiny offset.
     ("d3d11.dll", "equal-depth"): (SHARED_LAYER, "equal depth checks: greater or equal, with a tiny offset"),

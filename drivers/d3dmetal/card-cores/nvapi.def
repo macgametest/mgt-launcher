@@ -1,0 +1,5 @@
+; Exports of our nvapi64.dll (cardcores.c): the names and numbers of D3DMetal's.
+LIBRARY nvapi64.dll
+EXPORTS
+nvapi_Direct_GetMethod=direct_method @1
+nvapi_QueryInterface=query_interface @2

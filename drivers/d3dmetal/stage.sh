@@ -2,12 +2,12 @@
 # Apple's D3DMetal and CrossArchitecture (Game Porting Toolkit 4.0) into an app's resources:  stage.sh <Resources>
 # No file of Apple's is changed or signed: the licence allows no changes, so they keep their bytes and Apple's
 # signatures (build_app.sh and driver_signatures.py leave these folders out). Only the folders and links around them,
-# sizes/, blocks/, volumes/, missing-query/, no-bridge/ and keep-visible/ are ours, and Wine finds a module by its file's name, so "nvngx-on-metalfx" and "libcrossarchitecture"
+# sizes/, blocks/, volumes/, missing-query/, no-bridge/, keep-visible/ and card-cores/ are ours, and Wine finds a module by its file's name, so "nvngx-on-metalfx" and "libcrossarchitecture"
 # lie here as nvngx and xtajit64. In every build. The licence allows passing on only for non-commercial
 # purposes: the app stays free, and nothing in it is given for money or a donation.
 #   graphics/d3dmetal                 Direct3D 10 to 12 and DXGI; nvext/: NGX and NVAPI (DLSS); sizes/, blocks/,
-#                                     volumes/ (d3d12.dll), missing-query/, no-bridge/ (d3d11.dll) and keep-visible/
-#                                     (dxgi.dll) are ours: Wine puts one in front of
+#                                     volumes/ (d3d12.dll), missing-query/, no-bridge/ (d3d11.dll), keep-visible/
+#                                     (dxgi.dll) and card-cores/ (nvapi64.dll) are ours: Wine puts one in front of
 #                                     D3DMetal's for one game (MGT_DLL_LAYERS, Wine patch mgt/0117)
 #   translators/crossarchitecture     wine/ goes in front of a game's DLL path (launch.py apply_translator)
 # Source: private/gptk/<version>/redist/lib, from the toolkit's disk image, with its SHA256SUMS (git-ignored).
@@ -34,7 +34,7 @@ ditto "$W64/nvapi64.dll" "$G/nvext/aarch64-windows/nvapi64.dll"
 ditto "$W64/nvngx-on-metalfx.dll" "$G/nvext/aarch64-windows/nvngx.dll"
 for m in nvapi64 nvngx; do ln -s ../../external/libd3dshared.dylib "$G/nvext/aarch64-unix/$m.so"; done
 print -r -- "D3DMetal $VERSION" > "$G/VERSION"
-for d in sizes blocks volumes missing-query no-bridge keep-visible; do "$MGT_ROOT/drivers/d3dmetal/$d/build.sh" "$G/$d"; done
+for d in sizes blocks volumes missing-query no-bridge keep-visible card-cores; do "$MGT_ROOT/drivers/d3dmetal/$d/build.sh" "$G/$d"; done
 
 C="$RES/translators/crossarchitecture"; rm -rf "$C"
 mkdir -p "$C/wine/aarch64-windows" "$C/wine/aarch64-unix" "$C/external"
