@@ -33,9 +33,14 @@ runtime/wine/build.sh
 runtime/xodus/build.sh
 ```
 
-Each driver has its own script, `drivers/<name>/build.sh` (MGT Orbit's
-also has `build-addon.sh` and `build-bridge.sh`). The first lines of each script say what it needs. MGT DXMT, Mullion and DXMT need `drivers/llvm15/build.sh` and
-the Wine's build, MTLd3D needs the Wine and its own `fetch.sh`, and the KosmicKrisp builds need `drivers/mesa/fetch.sh`.
+Each driver has its own script, `drivers/<name>/build.sh`, and its first lines say what it needs:
+- `mgt-dxmt`: first `drivers/llvm15/build.sh` and the Wine's build.
+- `mtld3d`: the Wine's build and its own `fetch.sh`.
+- `winemetalgl`: the Wine's source.
+- `kosmickrisp` and `kosmickrisp-detroit` (MGT Detroit): first `drivers/mesa/fetch.sh`.
+- `kiln` (MGT Kiln) and `mgt-orbit`, which also has `build-addon.sh` and `build-bridge.sh`.
+
+The other driver folders are trials and debug drivers. A release doesn't include them.
 
 ## Build the app
 The app build puts the finished parts of `out/` together. When `build/` is new or was emptied, run `runtime/fetch.sh`
@@ -49,8 +54,9 @@ Output: `apps/debug/MGT Launcher.app` (test hooks on, Developer ID signature, no
 `DEBUG=1` it is a release build (hardened runtime, entitlements, secure timestamp), in `apps/release/`. `MGT_APP` puts
 the app somewhere else. `SIGN_IDENTITY` picks the identity (default: the first Developer ID Application certificate;
 `-` signs ad-hoc). `VERSION` sets the version (numbers only, default 1.1.0) and `RELEASE_LABEL` a pre-release's
-label (default `beta`, empty for a final release; the build number tells betas apart); the build number is `app/build-number-base` plus the number of
-commits.
+label (default `beta`, empty for a final release; the build number tells betas apart). The build number is
+`app/build-number-base` plus the number of commits.
+
 Pinned downloads for the app go to `downloads/app/`.
 
 ## Notarize
