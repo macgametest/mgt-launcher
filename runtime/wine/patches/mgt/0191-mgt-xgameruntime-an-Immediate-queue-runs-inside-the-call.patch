@@ -1,0 +1,55 @@
+xgameruntime: an Immediate task queue runs inside the call
+
+Work on a queue port of the Immediate kind is run by the thread that hands it in, before that call returns. Ours went to
+the thread pool. Age of Empires III: Definitive Edition asks for its licence on a queue whose two ports are Immediate and
+reads the answer right after the call: it came seconds later, and the game stopped with "Store License Error: 0x0". Work
+now runs inside the call, and so does its callback when both ports are Immediate, as in Microsoft's open libHttpClient
+(Source/Task/TaskQueue.cpp). Delayed work and ended queues stay as they were.
+
+
+diff --git a/dlls/xgameruntime/xthreading.c b/dlls/xgameruntime/xthreading.c
+index ab77fa4..3ec9604 100644
+--- a/dlls/xgameruntime/xthreading.c
++++ b/dlls/xgameruntime/xthreading.c
+@@ -76,6 +76,7 @@ struct x_async_op;
+ static BOOL deliver_one_completion( XTaskQueueHandle queue, XTaskQueuePort port, BOOL own_only );
+ static BOOL dispatch_manual_work( XTaskQueueHandle queue, XTaskQueuePort port );
+ static XTaskQueueDispatchMode work_mode_for( XTaskQueueHandle queue );
++static BOOL queue_terminated( const struct x_task_queue *queue );
+ static struct x_queue_port *queue_port( XTaskQueueHandle queue, XTaskQueuePort port );
+ static HRESULT WINAPI x_threading_XTaskQueueSubmitDelayedCallback( IXThreadingImpl *iface,
+     XTaskQueueHandle queue, XTaskQueuePort port, UINT32 delayMs, void *context, XTaskQueueCallback *callback );
+@@ -611,6 +612,17 @@ static HRESULT schedule_async_work( struct x_async_op *op, UINT32 delay_ms )
+     XTaskQueueHandle queue = op->route.queue;
+     HRESULT hr;
+ 
++    /* Immediate means the thread that schedules the work also runs it, before this call returns. A title that asks on
++     * such a queue reads the answer straight after the call: Age of Empires III: Definitive Edition asks for its
++     * licence this way and stops with "Store License Error" when the answer comes later. */
++    if (!delay_ms && queue && work_mode_for( queue ) == XTaskQueueDispatchMode_Immediate &&
++        !queue_terminated( (struct x_task_queue *)queue ))
++    {
++        InterlockedIncrement( &op->ref );
++        async_work_callback( op, FALSE );
++        return S_OK;
++    }
++
+     InterlockedIncrement( &op->ref );   /* the work item's own */
+     if (strict_manual_dispatch() && work_mode_for( queue ) == XTaskQueueDispatchMode_Manual)
+         hr = x_threading_XTaskQueueSubmitDelayedCallback( NULL, queue, XTaskQueuePort_Work,
+@@ -1374,6 +1386,15 @@ static void deliver_completion( const struct x_completion_route *route, struct x
+     if (keep_alive) InterlockedIncrement( &keep_alive->ref );
+     if ((item->owner = (struct x_task_queue *)route->queue)) queue_hold( item->owner );
+ 
++    /* Both ports Immediate: the work ran on the thread that asked, and so does its callback, before the title's call
++     * returns. XAsyncBegin holds a completion made inside the provider until the operation is set up. */
++    if (route->mode == XTaskQueueDispatchMode_Immediate && route->queue &&
++        work_mode_for( route->queue ) == XTaskQueueDispatchMode_Immediate)
++    {
++        async_completion_work( NULL, item );
++        return;
++    }
++
+     /* A Manual queue is the title's to pump. Bedrock, though, creates Manual
+      * queues, hands them to XSAPI and never calls XTaskQueueDispatch even once,
+      * so everything parked on one is lost: across a run 42 Xbl* operations were

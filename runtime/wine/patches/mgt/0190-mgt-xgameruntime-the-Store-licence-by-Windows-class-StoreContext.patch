@@ -1,0 +1,1021 @@
+xgameruntime: the Store licence by Windows' class StoreContext
+
+A game from the Microsoft Store can ask for its licence through the GDK (XStoreQueryGameLicenseAsync) or through the older
+Windows class Windows.Services.Store.StoreContext. We had only the first. Age of Empires IV uses the class at its start,
+says that it was not launched from the store and quits without it. GetAppLicenseAsync now gives the answer of our own
+XStoreQueryGameLicenseAsync, so the licence is the account's, and a game that is not owned is told so. The class is known
+to a Windows setup from its making or update on: a game can ask for it before it starts this runtime.
+
+The idea and the class's place in this DLL are from nexus-xgameruntime (LGPL 2.1 or later), pull requests 12, 14, 15 and 18
+by Anirudh09 and domsvoboda; the code is our own.
+
+
+diff --git a/dlls/xgameruntime/Makefile.in b/dlls/xgameruntime/Makefile.in
+index 10fe6e2..1d2f5c8 100644
+--- a/dlls/xgameruntime/Makefile.in
++++ b/dlls/xgameruntime/Makefile.in
+@@ -3,8 +3,11 @@ UNIXLIB   = xgameruntime.so
+ IMPORTS   = combase bcrypt advapi32 user32
+ 
+ SOURCES = \
++	classes.idl \
+ 	main.c \
+ 	pfxgamesave.c \
++	storecontext.c \
++	storecontext.idl \
+ 	unixlib.c \
+ 	xaccessibility.c \
+ 	xaccessibility.idl \
+diff --git a/dlls/xgameruntime/classes.idl b/dlls/xgameruntime/classes.idl
+new file mode 100644
+index 0000000..d895376
+--- /dev/null
++++ b/dlls/xgameruntime/classes.idl
+@@ -0,0 +1,27 @@
++/*
++ * The Windows classes in xgameruntime.dll: a Windows setup knows them from its making on, since a game can ask for one
++ * before it starts this runtime.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++#pragma winrt ns_prefix
++
++import "storecontext.idl";
++
++namespace Windows.Services.Store {
++    runtimeclass StoreContext;
++}
+diff --git a/dlls/xgameruntime/main.c b/dlls/xgameruntime/main.c
+index 3db100c..c2934e3 100644
+--- a/dlls/xgameruntime/main.c
++++ b/dlls/xgameruntime/main.c
+@@ -220,21 +220,21 @@ HRESULT WINAPI DllRegisterServer( void )
+ /* Keep this module loaded from its first use. Its answers are given on pool threads, and a title may release the
+  * module from within its completion callback, or as soon as that callback has woken another thread: the pool thread
+  * then returns into code that is gone. Ninja Gaiden 4 does this with its licence check at start. */
+-static void pin_module_once(void)
++void xgr_pin_module( void )
+ {
+     static LONG pinned;
+     HMODULE module;
+ 
+     if (InterlockedCompareExchange( &pinned, 1, 0 )) return;
+     if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+-                             (const WCHAR *)pin_module_once, &module ))
++                             (const WCHAR *)xgr_pin_module, &module ))
+         WARN( "cannot keep the module loaded, error %lu.\n", GetLastError() );
+ }
+ 
+ HRESULT WINAPI InitializeApiImplEx2( UINT64 gdkVer, UINT64 gsVer, char mode, const struct initialize_options *options )
+ {
+     HRESULT registration;
+-    pin_module_once();
++    xgr_pin_module();
+     enable_hc_trace_once();
+     enable_fault_trace();
+     TRACE( "gdkVer %s, gsVer %s, mode %d, options %p.\n",
+@@ -276,7 +276,7 @@ void WINAPI UninitializeApiImpl( void )
+ HRESULT WINAPI QueryApiImpl( REFCLSID clsid, REFIID iid, void **out )
+ {
+     TRACE( "clsid %s, iid %s, out %p.\n", debugstr_guid( clsid ), debugstr_guid( iid ), out );
+-    pin_module_once();
++    xgr_pin_module();
+ 
+     if (IsEqualGUID( clsid, &CLSID_XAccessibilityImpl ))
+         return IXAccessibilityImpl_QueryInterface( x_accessibility_impl, iid, out );
+diff --git a/dlls/xgameruntime/private.h b/dlls/xgameruntime/private.h
+index 6ea3eab..6569388 100644
+--- a/dlls/xgameruntime/private.h
++++ b/dlls/xgameruntime/private.h
+@@ -61,6 +61,8 @@
+ #include <windows.globalization.h>
+ #define WIDL_using_Windows_System_Profile
+ #include <windows.system.profile.h>
++#define WIDL_using_Windows_Services_Store
++#include <storecontext.h>
+ 
+ extern DWORD tlsIndex;
+ 
+@@ -155,6 +157,9 @@ void xgr_title_identity( char *title_id, SIZE_T title_id_len, char *client_id, S
+ /* Wrap a UTF-8 filesystem path in an XPackageMountHandle (from xpackage.c). */
+ void *xgr_make_mount( const char *path );
+ 
++/* Keep this module loaded from its first use (main.c). */
++void xgr_pin_module( void );
++
+ /* Write the game saves still queued for the background writer (xgamesave.c);
+  * called once at process exit. */
+ void xgr_save_process_exit( void );
+diff --git a/dlls/xgameruntime/storecontext.c b/dlls/xgameruntime/storecontext.c
+new file mode 100644
+index 0000000..2d9a191
+--- /dev/null
++++ b/dlls/xgameruntime/storecontext.c
+@@ -0,0 +1,758 @@
++/*
++ * Windows.Services.Store.StoreContext for the running game
++ *
++ * A game from the Microsoft Store can ask for its licence in two ways: XStoreQueryGameLicenseAsync, and the older
++ * WinRT class StoreContext. Both are one answer on Windows, so GetAppLicenseAsync asks XStoreQueryGameLicenseAsync
++ * here. Age of Empires IV uses the class at its start and stops without it.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(gdkc);
++
++/* What Windows says of a program the Store does not know. */
++#define STORE_E_NO_PRODUCT ((HRESULT)0x803f6107)
++
++static const WCHAR context_name[] = L"Windows.Services.Store.StoreContext";
++
++static HRESULT inspectable_iids( ULONG *count, IID **iids )
++{
++    if (!count || !iids) return E_POINTER;
++    *count = 0; *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT string_from_utf8( const char *text, SIZE_T size, HSTRING *out )
++{
++    WCHAR buffer[128];
++    int length;
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    length = MultiByteToWideChar( CP_UTF8, 0, text, strnlen( text, size ), buffer, ARRAY_SIZE(buffer) );
++    return length ? WindowsCreateString( buffer, length, out ) : S_OK;
++}
++
++/* StoreAppLicense */
++
++struct app_license
++{
++    IStoreAppLicense IStoreAppLicense_iface;
++    LONG ref;
++    XStoreGameLicense game;
++};
++
++static inline struct app_license *impl_from_IStoreAppLicense( IStoreAppLicense *iface )
++{
++    return CONTAINING_RECORD( iface, struct app_license, IStoreAppLicense_iface );
++}
++
++static HRESULT WINAPI license_QueryInterface( IStoreAppLicense *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++    if (!out) return E_POINTER;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IStoreAppLicense ))
++    {
++        IStoreAppLicense_AddRef( *out = iface );
++        return S_OK;
++    }
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI license_AddRef( IStoreAppLicense *iface )
++{
++    return InterlockedIncrement( &impl_from_IStoreAppLicense( iface )->ref );
++}
++
++static ULONG WINAPI license_Release( IStoreAppLicense *iface )
++{
++    struct app_license *impl = impl_from_IStoreAppLicense( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI license_GetIids( IStoreAppLicense *iface, ULONG *count, IID **iids )
++{
++    return inspectable_iids( count, iids );
++}
++
++static HRESULT WINAPI license_GetRuntimeClassName( IStoreAppLicense *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Services.Store.StoreAppLicense";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI license_GetTrustLevel( IStoreAppLicense *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI license_get_SkuStoreId( IStoreAppLicense *iface, HSTRING *value )
++{
++    struct app_license *impl = impl_from_IStoreAppLicense( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return string_from_utf8( impl->game.skuStoreId, sizeof(impl->game.skuStoreId), value );
++}
++
++static INT64 unix_now(void)
++{
++    FILETIME time;
++    GetSystemTimeAsFileTime( &time );
++    return (((INT64)time.dwHighDateTime << 32) | time.dwLowDateTime) / 10000000 - 11644473600LL;
++}
++
++static HRESULT WINAPI license_get_IsActive( IStoreAppLicense *iface, boolean *value )
++{
++    struct app_license *impl = impl_from_IStoreAppLicense( iface );
++    if (!value) return E_POINTER;
++    *value = impl->game.isActive && (!impl->game.expirationDate || impl->game.expirationDate > unix_now());
++    TRACE( "iface %p, active %u.\n", iface, *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI license_get_IsTrial( IStoreAppLicense *iface, boolean *value )
++{
++    if (!value) return E_POINTER;
++    *value = !!impl_from_IStoreAppLicense( iface )->game.isTrial;
++    TRACE( "iface %p, trial %u.\n", iface, *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI license_get_ExpirationDate( IStoreAppLicense *iface, DateTime *value )
++{
++    /* No end is the last day of the year 9999. */
++    INT64 end = impl_from_IStoreAppLicense( iface )->game.expirationDate;
++    TRACE( "iface %p, end %I64d.\n", iface, end );
++    if (!value) return E_POINTER;
++    value->UniversalTime = ((end ? end : 253402300799LL) + 11644473600LL) * 10000000;
++    return S_OK;
++}
++
++static HRESULT WINAPI license_get_ExtendedJsonData( IStoreAppLicense *iface, HSTRING *value )
++{
++    FIXME( "iface %p, value %p: empty.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI license_get_AddOnLicenses( IStoreAppLicense *iface, IInspectable **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI license_get_TrialTimeRemaining( IStoreAppLicense *iface, TimeSpan *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    value->Duration = (INT64)impl_from_IStoreAppLicense( iface )->game.trialTimeRemainingInSeconds * 10000000;
++    return S_OK;
++}
++
++static HRESULT WINAPI license_get_IsTrialOwnedByThisUser( IStoreAppLicense *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = !!impl_from_IStoreAppLicense( iface )->game.isTrialOwnedByThisUser;
++    return S_OK;
++}
++
++static HRESULT WINAPI license_get_TrialUniqueId( IStoreAppLicense *iface, HSTRING *value )
++{
++    struct app_license *impl = impl_from_IStoreAppLicense( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return string_from_utf8( impl->game.trialUniqueId, sizeof(impl->game.trialUniqueId), value );
++}
++
++static const IStoreAppLicenseVtbl license_vtbl =
++{
++    license_QueryInterface, license_AddRef, license_Release,
++    license_GetIids, license_GetRuntimeClassName, license_GetTrustLevel,
++    license_get_SkuStoreId, license_get_IsActive, license_get_IsTrial, license_get_ExpirationDate,
++    license_get_ExtendedJsonData, license_get_AddOnLicenses, license_get_TrialTimeRemaining,
++    license_get_IsTrialOwnedByThisUser, license_get_TrialUniqueId,
++};
++
++/* IAsyncOperation<StoreAppLicense> */
++
++struct license_operation
++{
++    IAsyncOperation_StoreAppLicense IAsyncOperation_StoreAppLicense_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    SRWLOCK lock;
++    AsyncStatus status;
++    HRESULT error;
++    BOOL handler_set, closed;
++    IAsyncOperationCompletedHandler_StoreAppLicense *handler;
++    IStoreAppLicense *result;
++};
++
++static inline struct license_operation *impl_from_operation( IAsyncOperation_StoreAppLicense *iface )
++{
++    return CONTAINING_RECORD( iface, struct license_operation, IAsyncOperation_StoreAppLicense_iface );
++}
++
++static inline struct license_operation *impl_from_IAsyncInfo( IAsyncInfo *iface )
++{
++    return CONTAINING_RECORD( iface, struct license_operation, IAsyncInfo_iface );
++}
++
++static HRESULT WINAPI operation_QueryInterface( IAsyncOperation_StoreAppLicense *iface, REFIID iid, void **out )
++{
++    struct license_operation *impl = impl_from_operation( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++    if (!out) return E_POINTER;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAsyncOperation_StoreAppLicense ))
++        *out = &impl->IAsyncOperation_StoreAppLicense_iface;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++        *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IAsyncOperation_StoreAppLicense_AddRef( iface );
++    return S_OK;
++}
++
++static ULONG WINAPI operation_AddRef( IAsyncOperation_StoreAppLicense *iface )
++{
++    return InterlockedIncrement( &impl_from_operation( iface )->ref );
++}
++
++static ULONG WINAPI operation_Release( IAsyncOperation_StoreAppLicense *iface )
++{
++    struct license_operation *impl = impl_from_operation( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->handler) IAsyncOperationCompletedHandler_StoreAppLicense_Release( impl->handler );
++        if (impl->result) IStoreAppLicense_Release( impl->result );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI operation_GetIids( IAsyncOperation_StoreAppLicense *iface, ULONG *count, IID **iids )
++{
++    return inspectable_iids( count, iids );
++}
++
++static HRESULT WINAPI operation_GetRuntimeClassName( IAsyncOperation_StoreAppLicense *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.IAsyncOperation`1<Windows.Services.Store.StoreAppLicense>";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI operation_GetTrustLevel( IAsyncOperation_StoreAppLicense *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++/* Leave the started state once, and tell the handler that is there by then. put_Completed tells one that comes later. */
++static BOOL operation_finish( struct license_operation *impl, AsyncStatus status, HRESULT error, IStoreAppLicense *result )
++{
++    IAsyncOperationCompletedHandler_StoreAppLicense *handler = NULL;
++    BOOL first;
++
++    AcquireSRWLockExclusive( &impl->lock );
++    if ((first = impl->status == Started))
++    {
++        impl->status = status; impl->error = error; impl->result = result;
++        if ((handler = impl->handler)) IAsyncOperationCompletedHandler_StoreAppLicense_AddRef( handler );
++    }
++    ReleaseSRWLockExclusive( &impl->lock );
++    if (handler)
++    {
++        IAsyncOperationCompletedHandler_StoreAppLicense_Invoke( handler, &impl->IAsyncOperation_StoreAppLicense_iface, status );
++        IAsyncOperationCompletedHandler_StoreAppLicense_Release( handler );
++    }
++    return first;
++}
++
++static HRESULT WINAPI operation_put_Completed( IAsyncOperation_StoreAppLicense *iface,
++                                               IAsyncOperationCompletedHandler_StoreAppLicense *handler )
++{
++    struct license_operation *impl = impl_from_operation( iface );
++    AsyncStatus status = Started;
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    AcquireSRWLockExclusive( &impl->lock );
++    if (impl->closed) hr = E_ILLEGAL_METHOD_CALL;
++    else if (impl->handler_set) hr = E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    else
++    {
++        impl->handler_set = TRUE;
++        status = impl->status;
++        if ((impl->handler = handler)) IAsyncOperationCompletedHandler_StoreAppLicense_AddRef( handler );
++    }
++    ReleaseSRWLockExclusive( &impl->lock );
++    if (SUCCEEDED(hr) && handler && status != Started)
++        IAsyncOperationCompletedHandler_StoreAppLicense_Invoke( handler, iface, status );
++    return hr;
++}
++
++static HRESULT WINAPI operation_get_Completed( IAsyncOperation_StoreAppLicense *iface,
++                                               IAsyncOperationCompletedHandler_StoreAppLicense **handler )
++{
++    struct license_operation *impl = impl_from_operation( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    if (!handler) return E_POINTER;
++    AcquireSRWLockShared( &impl->lock );
++    if ((*handler = impl->handler)) IAsyncOperationCompletedHandler_StoreAppLicense_AddRef( *handler );
++    ReleaseSRWLockShared( &impl->lock );
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_GetResults( IAsyncOperation_StoreAppLicense *iface, IStoreAppLicense **result )
++{
++    struct license_operation *impl = impl_from_operation( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (!result) return E_POINTER;
++    *result = NULL;
++    AcquireSRWLockShared( &impl->lock );
++    if (impl->closed || impl->status == Started) hr = E_ILLEGAL_METHOD_CALL;
++    else if (impl->status != Completed) hr = impl->error;
++    else IStoreAppLicense_AddRef( *result = impl->result );
++    ReleaseSRWLockShared( &impl->lock );
++    return hr;
++}
++
++static const IAsyncOperation_StoreAppLicenseVtbl operation_vtbl =
++{
++    operation_QueryInterface, operation_AddRef, operation_Release,
++    operation_GetIids, operation_GetRuntimeClassName, operation_GetTrustLevel,
++    operation_put_Completed, operation_get_Completed, operation_GetResults,
++};
++
++static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out )
++{
++    return operation_QueryInterface( &impl_from_IAsyncInfo( iface )->IAsyncOperation_StoreAppLicense_iface, iid, out );
++}
++
++static ULONG WINAPI info_AddRef( IAsyncInfo *iface )
++{
++    return operation_AddRef( &impl_from_IAsyncInfo( iface )->IAsyncOperation_StoreAppLicense_iface );
++}
++
++static ULONG WINAPI info_Release( IAsyncInfo *iface )
++{
++    return operation_Release( &impl_from_IAsyncInfo( iface )->IAsyncOperation_StoreAppLicense_iface );
++}
++
++static HRESULT WINAPI info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids )
++{
++    return inspectable_iids( count, iids );
++}
++
++static HRESULT WINAPI info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name )
++{
++    return operation_GetRuntimeClassName( &impl_from_IAsyncInfo( iface )->IAsyncOperation_StoreAppLicense_iface, name );
++}
++
++static HRESULT WINAPI info_GetTrustLevel( IAsyncInfo *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    if (!id) return E_POINTER;
++    *id = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct license_operation *impl = impl_from_IAsyncInfo( iface );
++    HRESULT hr;
++
++    if (!status) return E_POINTER;
++    AcquireSRWLockShared( &impl->lock );
++    *status = impl->status;
++    hr = impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
++    ReleaseSRWLockShared( &impl->lock );
++    TRACE( "iface %p, status %d, hr %#lx.\n", iface, *status, hr );
++    return hr;
++}
++
++static HRESULT WINAPI info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error )
++{
++    struct license_operation *impl = impl_from_IAsyncInfo( iface );
++    HRESULT hr;
++
++    if (!error) return E_POINTER;
++    AcquireSRWLockShared( &impl->lock );
++    *error = impl->error;
++    hr = impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
++    ReleaseSRWLockShared( &impl->lock );
++    return hr;
++}
++
++static HRESULT WINAPI info_Cancel( IAsyncInfo *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    operation_finish( impl_from_IAsyncInfo( iface ), Canceled, E_ABORT, NULL );
++    return S_OK;
++}
++
++static HRESULT WINAPI info_Close( IAsyncInfo *iface )
++{
++    struct license_operation *impl = impl_from_IAsyncInfo( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p.\n", iface );
++    AcquireSRWLockExclusive( &impl->lock );
++    if (impl->status == Started) hr = E_ILLEGAL_STATE_CHANGE;
++    else impl->closed = TRUE;
++    ReleaseSRWLockExclusive( &impl->lock );
++    return hr;
++}
++
++static const IAsyncInfoVtbl info_vtbl =
++{
++    info_QueryInterface, info_AddRef, info_Release,
++    info_GetIids, info_GetRuntimeClassName, info_GetTrustLevel,
++    info_get_Id, info_get_Status, info_get_ErrorCode, info_Cancel, info_Close,
++};
++
++/* The same question XStoreQueryGameLicenseAsync answers, on a queue of its own: the title may pump its own by hand. */
++static HRESULT query_license( XStoreGameLicense *game )
++{
++    IXStoreImpl6 *store = (IXStoreImpl6 *)x_store_impl;
++    XStoreContextHandle context = NULL;
++    XTaskQueueHandle queue = NULL;
++    XAsyncBlock block = {0};
++    char id[64];
++    HRESULT hr;
++
++    /* A program that is no Store product has no licence to ask for. */
++    if (!xgr_config_element( "StoreId", id, sizeof(id) ) || !id[0]) return STORE_E_NO_PRODUCT;
++    if (FAILED(hr = IXStoreImpl6_XStoreCreateContext( store, NULL, &context ))) return hr;
++    hr = IXThreadingImpl_XTaskQueueCreate( x_threading_impl, XTaskQueueDispatchMode_ThreadPool,
++                                          XTaskQueueDispatchMode_ThreadPool, &queue );
++    if (SUCCEEDED(hr))
++    {
++        block.queue = queue;
++        if (SUCCEEDED(hr = IXStoreImpl6_XStoreQueryGameLicenseAsync( store, context, &block )) &&
++            SUCCEEDED(hr = IXThreadingImpl_XAsyncGetStatus( x_threading_impl, &block, TRUE )))
++            hr = IXStoreImpl6_XStoreQueryGameLicenseResult( store, &block, game );
++        IXThreadingImpl_XTaskQueueCloseHandle( x_threading_impl, queue );
++    }
++    IXStoreImpl6_XStoreCloseContextHandle( store, context );
++    return hr;
++}
++
++static DWORD WINAPI license_thread( void *arg )
++{
++    struct license_operation *impl = arg;
++    struct app_license *license;
++    HRESULT hr;
++
++    if (!(license = calloc( 1, sizeof(*license) ))) hr = E_OUTOFMEMORY;
++    else
++    {
++        license->IStoreAppLicense_iface.lpVtbl = &license_vtbl;
++        license->ref = 1;
++        hr = query_license( &license->game );
++    }
++    TRACE( "operation %p, hr %#lx, active %u, sku %s.\n", impl, hr, license ? license->game.isActive : 0,
++           debugstr_an( license ? license->game.skuStoreId : "", SUCCEEDED(hr) ? strnlen( license->game.skuStoreId, 18 ) : 0 ) );
++    if (FAILED(hr))
++    {
++        free( license );
++        operation_finish( impl, Error, hr, NULL );
++    }
++    else if (!operation_finish( impl, Completed, S_OK, &license->IStoreAppLicense_iface )) free( license );
++    IAsyncOperation_StoreAppLicense_Release( &impl->IAsyncOperation_StoreAppLicense_iface );
++    return 0;
++}
++
++/* StoreContext */
++
++static HRESULT WINAPI context_QueryInterface( IStoreContext *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++    if (!out) return E_POINTER;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IStoreContext ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++/* One object for the process: there is one user and one game. */
++static ULONG WINAPI context_AddRef( IStoreContext *iface ) { return 2; }
++static ULONG WINAPI context_Release( IStoreContext *iface ) { return 1; }
++
++static HRESULT WINAPI context_GetIids( IStoreContext *iface, ULONG *count, IID **iids )
++{
++    return inspectable_iids( count, iids );
++}
++
++static HRESULT WINAPI context_GetRuntimeClassName( IStoreContext *iface, HSTRING *name )
++{
++    return WindowsCreateString( context_name, ARRAY_SIZE(context_name) - 1, name );
++}
++
++static HRESULT WINAPI context_GetTrustLevel( IStoreContext *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI context_get_User( IStoreContext *iface, IInspectable **value )
++{
++    /* NULL in an app for one user, as GetDefault's is. */
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI context_add_OfflineLicensesChanged( IStoreContext *iface, IInspectable *handler,
++                                                          EventRegistrationToken *token )
++{
++    FIXME( "iface %p, handler %p, token %p: never raised.\n", iface, handler, token );
++    if (!token) return E_POINTER;
++    token->value = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI context_remove_OfflineLicensesChanged( IStoreContext *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return S_OK;
++}
++
++static HRESULT WINAPI context_GetAppLicenseAsync( IStoreContext *iface, IAsyncOperation_StoreAppLicense **operation )
++{
++    struct license_operation *impl;
++    HANDLE thread;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++    if (!operation) return E_POINTER;
++    *operation = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IAsyncOperation_StoreAppLicense_iface.lpVtbl = &operation_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &info_vtbl;
++    impl->ref = 2; /* the caller's and the thread's */
++    InitializeSRWLock( &impl->lock );
++    if (!(thread = CreateThread( NULL, 0, license_thread, impl, 0, NULL )))
++    {
++        free( impl );
++        return HRESULT_FROM_WIN32( GetLastError() );
++    }
++    CloseHandle( thread );
++    *operation = &impl->IAsyncOperation_StoreAppLicense_iface;
++    return S_OK;
++}
++
++/* Nothing of a ticket or a user id goes into the log. */
++#define CONTEXT_STUB( name, ... ) \
++static HRESULT WINAPI context_##name( IStoreContext *iface, ##__VA_ARGS__, IInspectable **operation ) \
++{ \
++    FIXME( "iface %p, operation %p stub!\n", iface, operation ); \
++    if (!operation) return E_POINTER; \
++    *operation = NULL; \
++    return E_NOTIMPL; \
++}
++CONTEXT_STUB( GetCustomerPurchaseIdAsync, HSTRING ticket, HSTRING user )
++CONTEXT_STUB( GetCustomerCollectionsIdAsync, HSTRING ticket, HSTRING user )
++CONTEXT_STUB( GetStoreProductForCurrentAppAsync )
++CONTEXT_STUB( GetStoreProductsAsync, IInspectable *kinds, IInspectable *ids )
++CONTEXT_STUB( GetAssociatedStoreProductsAsync, IInspectable *kinds )
++CONTEXT_STUB( GetAssociatedStoreProductsWithPagingAsync, IInspectable *kinds, UINT32 per_page )
++CONTEXT_STUB( GetUserCollectionAsync, IInspectable *kinds )
++CONTEXT_STUB( GetUserCollectionWithPagingAsync, IInspectable *kinds, UINT32 per_page )
++CONTEXT_STUB( ReportConsumableFulfillmentAsync, HSTRING id, UINT32 quantity, GUID tracking_id )
++CONTEXT_STUB( GetConsumableBalanceRemainingAsync, HSTRING id )
++CONTEXT_STUB( AcquireStoreLicenseForOptionalPackageAsync, IInspectable *package )
++CONTEXT_STUB( RequestPurchaseAsync, HSTRING id )
++CONTEXT_STUB( RequestPurchaseWithPurchasePropertiesAsync, HSTRING id, IInspectable *purchase_properties )
++CONTEXT_STUB( GetAppAndOptionalStorePackageUpdatesAsync )
++CONTEXT_STUB( RequestDownloadStorePackageUpdatesAsync, IInspectable *updates )
++CONTEXT_STUB( RequestDownloadAndInstallStorePackageUpdatesAsync, IInspectable *updates )
++CONTEXT_STUB( RequestDownloadAndInstallStorePackagesAsync, IInspectable *ids )
++#undef CONTEXT_STUB
++
++static const IStoreContextVtbl context_vtbl =
++{
++    context_QueryInterface, context_AddRef, context_Release,
++    context_GetIids, context_GetRuntimeClassName, context_GetTrustLevel,
++    context_get_User, context_add_OfflineLicensesChanged, context_remove_OfflineLicensesChanged,
++    context_GetCustomerPurchaseIdAsync, context_GetCustomerCollectionsIdAsync, context_GetAppLicenseAsync,
++    context_GetStoreProductForCurrentAppAsync, context_GetStoreProductsAsync,
++    context_GetAssociatedStoreProductsAsync, context_GetAssociatedStoreProductsWithPagingAsync,
++    context_GetUserCollectionAsync, context_GetUserCollectionWithPagingAsync,
++    context_ReportConsumableFulfillmentAsync, context_GetConsumableBalanceRemainingAsync,
++    context_AcquireStoreLicenseForOptionalPackageAsync, context_RequestPurchaseAsync,
++    context_RequestPurchaseWithPurchasePropertiesAsync, context_GetAppAndOptionalStorePackageUpdatesAsync,
++    context_RequestDownloadStorePackageUpdatesAsync, context_RequestDownloadAndInstallStorePackageUpdatesAsync,
++    context_RequestDownloadAndInstallStorePackagesAsync,
++};
++
++static IStoreContext store_context = { &context_vtbl };
++
++/* The class itself */
++
++static HRESULT WINAPI statics_QueryInterface( IStoreContextStatics *iface, REFIID iid, void **out );
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out );
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    return inspectable_iids( count, iids );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return WindowsCreateString( context_name, ARRAY_SIZE(context_name) - 1, name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* The class has no constructor. */
++    if (!instance) return E_POINTER;
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release,
++    factory_GetIids, factory_GetRuntimeClassName, factory_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++static ULONG WINAPI statics_AddRef( IStoreContextStatics *iface ) { return 2; }
++static ULONG WINAPI statics_Release( IStoreContextStatics *iface ) { return 1; }
++
++static HRESULT WINAPI statics_GetIids( IStoreContextStatics *iface, ULONG *count, IID **iids )
++{
++    return inspectable_iids( count, iids );
++}
++
++static HRESULT WINAPI statics_GetRuntimeClassName( IStoreContextStatics *iface, HSTRING *name )
++{
++    return WindowsCreateString( context_name, ARRAY_SIZE(context_name) - 1, name );
++}
++
++static HRESULT WINAPI statics_GetTrustLevel( IStoreContextStatics *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_GetDefault( IStoreContextStatics *iface, IStoreContext **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = &store_context;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_GetForUser( IStoreContextStatics *iface, IInspectable *user, IStoreContext **value )
++{
++    TRACE( "iface %p, user %p, value %p.\n", iface, user, value );
++    if (!value) return E_POINTER;
++    *value = &store_context;
++    return S_OK;
++}
++
++static const IStoreContextStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release,
++    statics_GetIids, statics_GetRuntimeClassName, statics_GetTrustLevel,
++    statics_GetDefault, statics_GetForUser,
++};
++
++static IActivationFactory store_factory = { &factory_vtbl };
++static IStoreContextStatics store_statics = { &statics_vtbl };
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++    if (!out) return E_POINTER;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &store_factory;
++    else if (IsEqualGUID( iid, &IID_IStoreContextStatics ))
++        *out = &store_statics;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_QueryInterface( IStoreContextStatics *iface, REFIID iid, void **out )
++{
++    return factory_QueryInterface( &store_factory, iid, out );
++}
++
++HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( classid, NULL );
++
++    TRACE( "class %s, factory %p.\n", debugstr_w( name ), factory );
++    if (!factory) return E_POINTER;
++    *factory = NULL;
++    if (wcscmp( name, context_name )) return CLASS_E_CLASSNOTAVAILABLE;
++    xgr_pin_module();
++    *factory = &store_factory;
++    return S_OK;
++}
+diff --git a/dlls/xgameruntime/storecontext.idl b/dlls/xgameruntime/storecontext.idl
+new file mode 100644
+index 0000000..76797a2
+--- /dev/null
++++ b/dlls/xgameruntime/storecontext.idl
+@@ -0,0 +1,119 @@
++/*
++ * Windows.Services.Store, as much of it as the running game's own licence needs
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++
++namespace Windows.Services.Store {
++    interface IStoreAppLicense;
++    interface IStoreContext;
++    interface IStoreContextStatics;
++    runtimeclass StoreAppLicense;
++    runtimeclass StoreContext;
++
++    declare {
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Services.Store.StoreAppLicense *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Services.Store.StoreAppLicense *>;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Services.Store.StoreAppLicense),
++        uuid(f389f9de-73c0-45ce-9bab-b2fe3e5eafd3)
++    ]
++    interface IStoreAppLicense : IInspectable
++    {
++        [propget] HRESULT SkuStoreId([out, retval] HSTRING *value);
++        [propget] HRESULT IsActive([out, retval] boolean *value);
++        [propget] HRESULT IsTrial([out, retval] boolean *value);
++        [propget] HRESULT ExpirationDate([out, retval] Windows.Foundation.DateTime *value);
++        [propget] HRESULT ExtendedJsonData([out, retval] HSTRING *value);
++        [propget] HRESULT AddOnLicenses([out, retval] IInspectable **value);
++        [propget] HRESULT TrialTimeRemaining([out, retval] Windows.Foundation.TimeSpan *value);
++        [propget] HRESULT IsTrialOwnedByThisUser([out, retval] boolean *value);
++        [propget] HRESULT TrialUniqueId([out, retval] HSTRING *value);
++    }
++
++    /* The order is Windows'. Types of parameters nothing here looks at are IInspectable. */
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Services.Store.StoreContext),
++        uuid(ac98b6be-f4fd-4912-babd-5035e5e8bcab)
++    ]
++    interface IStoreContext : IInspectable
++    {
++        [propget] HRESULT User([out, retval] IInspectable **value);
++        HRESULT add_OfflineLicensesChanged([in] IInspectable *handler, [out, retval] EventRegistrationToken *token);
++        HRESULT remove_OfflineLicensesChanged([in] EventRegistrationToken token);
++        HRESULT GetCustomerPurchaseIdAsync([in] HSTRING service_ticket, [in] HSTRING publisher_user_id, [out, retval] IInspectable **operation);
++        HRESULT GetCustomerCollectionsIdAsync([in] HSTRING service_ticket, [in] HSTRING publisher_user_id, [out, retval] IInspectable **operation);
++        HRESULT GetAppLicenseAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Services.Store.StoreAppLicense *> **operation);
++        HRESULT GetStoreProductForCurrentAppAsync([out, retval] IInspectable **operation);
++        HRESULT GetStoreProductsAsync([in] IInspectable *kinds, [in] IInspectable *ids, [out, retval] IInspectable **operation);
++        HRESULT GetAssociatedStoreProductsAsync([in] IInspectable *kinds, [out, retval] IInspectable **operation);
++        HRESULT GetAssociatedStoreProductsWithPagingAsync([in] IInspectable *kinds, [in] UINT32 per_page, [out, retval] IInspectable **operation);
++        HRESULT GetUserCollectionAsync([in] IInspectable *kinds, [out, retval] IInspectable **operation);
++        HRESULT GetUserCollectionWithPagingAsync([in] IInspectable *kinds, [in] UINT32 per_page, [out, retval] IInspectable **operation);
++        HRESULT ReportConsumableFulfillmentAsync([in] HSTRING id, [in] UINT32 quantity, [in] GUID tracking_id, [out, retval] IInspectable **operation);
++        HRESULT GetConsumableBalanceRemainingAsync([in] HSTRING id, [out, retval] IInspectable **operation);
++        HRESULT AcquireStoreLicenseForOptionalPackageAsync([in] IInspectable *package, [out, retval] IInspectable **operation);
++        HRESULT RequestPurchaseAsync([in] HSTRING id, [out, retval] IInspectable **operation);
++        HRESULT RequestPurchaseWithPurchasePropertiesAsync([in] HSTRING id, [in] IInspectable *purchase_properties, [out, retval] IInspectable **operation);
++        HRESULT GetAppAndOptionalStorePackageUpdatesAsync([out, retval] IInspectable **operation);
++        HRESULT RequestDownloadStorePackageUpdatesAsync([in] IInspectable *updates, [out, retval] IInspectable **operation);
++        HRESULT RequestDownloadAndInstallStorePackageUpdatesAsync([in] IInspectable *updates, [out, retval] IInspectable **operation);
++        HRESULT RequestDownloadAndInstallStorePackagesAsync([in] IInspectable *ids, [out, retval] IInspectable **operation);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Services.Store.StoreContext),
++        uuid(9c06ee5f-15c0-4e72-9330-d6191cebd19c)
++    ]
++    interface IStoreContextStatics : IInspectable
++    {
++        HRESULT GetDefault([out, retval] Windows.Services.Store.StoreContext **value);
++        HRESULT GetForUser([in] IInspectable *user, [out, retval] Windows.Services.Store.StoreContext **value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass StoreAppLicense
++    {
++        [default] interface Windows.Services.Store.IStoreAppLicense;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        marshaling_behavior(agile),
++        static(Windows.Services.Store.IStoreContextStatics, Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass StoreContext
++    {
++        [default] interface Windows.Services.Store.IStoreContext;
++    }
++}
+diff --git a/dlls/xgameruntime/xgameruntime.spec b/dlls/xgameruntime/xgameruntime.spec
+index 1ecbe10..0e86fd7 100644
+--- a/dlls/xgameruntime/xgameruntime.spec
++++ b/dlls/xgameruntime/xgameruntime.spec
+@@ -1,4 +1,5 @@
+ @ stub -private DllCanUnloadNow()
++@ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stdcall -private DllRegisterServer()
+ @ stdcall -private InitializeApiImpl(int64 int64)
+ @ stdcall -private InitializeApiImplEx(int64 int64 long)
