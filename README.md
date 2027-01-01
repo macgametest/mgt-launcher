@@ -86,10 +86,13 @@ DLSS through MetalFX, ray tracing and HDR work in the games that support them.
 - **Drivers made for one game.** MGT Detroit for Detroit: Become Human, MGT Orbit for Kitten Space Agency.
 - **Built-in fixes.** Part of Wine, FEX, the drivers and the app. They never change or remove your store games' files.
 - **Xbox and PC Game Pass.** Install and play in the app, like GOG, Epic and Amazon games.
+- **Downloads side by side.** Install from GOG, Epic, Amazon and Xbox at the same time. A big download doesn't hold up a
+  small one. Epic games download one at a time.
 - **Profiles for tested games.** Applied automatically when you install the game.
 - **Analyze for untested games.** Reads the game's files and suggests settings. You decide.
 - **Simple to use, advanced if you like.** Frame limit, ray tracing, shader cache location, DLL overrides, and the
   Windows PC a game sees, saved for each game.
+- **More than one display.** Choose the one a game opens on, saved for each game.
 - **Shared Wine setups.** One setup for many games. Each keeps its own settings, also games from the store launchers.
 
 ## Good to know
