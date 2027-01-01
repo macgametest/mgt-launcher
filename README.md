@@ -6,7 +6,7 @@
 
 **Windows games on your Apple silicon Mac**
 
-[Website](https://macgametest.com) · [Download](../../releases) · [Tested games](https://macgametest.com/games) · [Launch video](https://youtu.be/0QLH9UOkfts) · [YouTube](https://www.youtube.com/@MacGameTest)
+[Website](https://macgametest.com) · [Download](../../releases) · [Tested games](https://macgametest.com/games) · [Launch video](https://youtu.be/38du5EW04lo) · [YouTube](https://www.youtube.com/@MacGameTest)
 
 ![The MGT Launcher library](.github/images/library.jpg)
 
@@ -41,9 +41,9 @@
 
 ## Launch video
 
-<a href="https://youtu.be/0QLH9UOkfts"><img src=".github/images/launch-video.jpg" width="640" alt="Watch the launch video on YouTube"></a>
+<a href="https://youtu.be/38du5EW04lo"><img src=".github/images/launch-video.jpg" width="640" alt="Watch the launch video on YouTube"></a>
 
-[▶ Watch on YouTube](https://youtu.be/0QLH9UOkfts) (3:16)
+[▶ Watch on YouTube](https://youtu.be/38du5EW04lo) (3:16)
 
 ## Wine
 
