@@ -1,0 +1,29 @@
+From cdc945433145e7073ab1a56cf3d90585487cef51 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 17:48:11 +0300
+Subject: [PATCH 66/80] main Wine 1048 (the context half): an x64 context
+ converted from an ARM64 one says it has the segment registers (fitted)
+
+From our earlier Wine series, patch 1048 (MetalSharp 0138). Only the CONTEXT_AMD64_SEGMENTS line: the base's NtGetContextThread copies the classes the converted context says it has (RtlCopyContext), so ds, es, fs and gs read 0 for a caller that asked for segments (a test program: ds 0000 gs 0000 on the debug Wine, 002b on the main Wine and on Windows; found after DEATHLOOP). Not carried: the x87 control word line (the base takes it from the emulator's state) and the call-checker half (held).
+---
+ dlls/ntdll/unwind.h | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/dlls/ntdll/unwind.h b/dlls/ntdll/unwind.h
+index 48527f28..7fd078d6 100644
+--- a/dlls/ntdll/unwind.h
++++ b/dlls/ntdll/unwind.h
+@@ -264,6 +264,10 @@ static inline void context_arm_to_x64( ARM64EC_NT_CONTEXT *ec_ctx, const ARM64_N
+ {
+     memset( ec_ctx, 0, sizeof(*ec_ctx) );
+     ec_ctx->ContextFlags = flags;
++    /* main Wine 1048 (MetalSharp), the context half: the segment registers below are filled in, as an x64 context has
++     * them, so the context says it has them (CONTEXT_FULL plus segments). Without the flag NtGetContextThread, which
++     * copies the classes a context says it has, left ds, es, fs and gs at 0 for a caller that asked for them. */
++    if (ec_ctx->ContextFlags & CONTEXT_AMD64_CONTROL & ~CONTEXT_AMD64) ec_ctx->ContextFlags |= CONTEXT_AMD64_SEGMENTS;
+     ec_ctx->AMD64_SegCs  = 0x33;
+     ec_ctx->AMD64_SegDs  = 0x2b;
+     ec_ctx->AMD64_SegEs  = 0x2b;
+-- 
+2.54.0 (Apple Git-157)
+

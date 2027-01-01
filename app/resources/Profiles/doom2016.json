@@ -1,0 +1,56 @@
+{
+  "id": "doom2016",
+  "name": "DOOM (2016)",
+  "order": 0,
+  "engineProfile": "doom2016",
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1390579243",
+      "catalogId": "1390579243",
+      "url": "https://www.gog.com/game/doom_2016"
+    }
+  ],
+  "exeNames": [
+    "DOOMx64.exe",
+    "DOOMx64vk.exe"
+  ],
+  "defaultDriver": "kiln",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "saveHints": [
+    "Saved Games/id Software/DOOM"
+  ],
+  "status": "tested",
+  "note": "Runs directly from Vulkan to Metal on MGT Kiln. Full screen and Command-Tab do not mix; Borderless stays up.",
+  "checkedByDefault": false,
+  "argPresets": [
+    {
+      "title": "Skip intro",
+      "args": "+set com_skipIntroVideo 1"
+    },
+    {
+      "title": "Developer mode",
+      "args": "+devMode_enable 1 +set savegame_ignoreUnverified 1",
+      "note": "Adds +devMode_enable 1 and loads unverified saves"
+    }
+  ],
+  "extras": [],
+  "testedResults": [
+    {
+      "backend": "kiln",
+      "result": "Tested"
+    }
+  ],
+  "renderers": [
+    {
+      "id": "vulkan",
+      "title": "Vulkan",
+      "driver": "kiln",
+      "arguments": "+r_renderAPI 1"
+    }
+  ],
+  "releaseGraphics": [
+    "kiln"
+  ]
+}

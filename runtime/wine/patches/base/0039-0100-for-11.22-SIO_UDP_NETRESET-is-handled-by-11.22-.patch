@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MGT <mgt@localhost>
+Date: Tue, 24 Nov 2026 01:51:52 +0300
+Subject: [PATCH 39/43] 0100 for 11.22: SIO_UDP_NETRESET is handled by 11.22
+ itself; MetalHorizon's duplicate case left out
+
+---
+ dlls/ws2_32/socket.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index 475a6e36e92a17053bba6ebc35b0218a12d3e51f..42871ff0d6aeb8fa75a855f78da839187bb3780b 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -2823,8 +2823,8 @@ static INT WSAIoctl_impl(SOCKET s, DWORD code, LPVOID in_buff, DWORD in_size, LP
+     }
+ 
+     /* Windows accepts SIO_UDP_NETRESET (TTL-expired ICMP reporting on UDP) like SIO_UDP_CONNRESET. Forza Horizon 6
+-     * sets both on its game sockets right before matchmaking; answered WSAEOPNOTSUPP, it opened no session. */
+-    case SIO_UDP_NETRESET:
++     * sets both on its game sockets right before matchmaking; answered WSAEOPNOTSUPP, it opened no session.
++     * MGT (0100 for 11.22): 11.22 has this case itself; MetalHorizon's duplicate line left out. */
+     case SIO_UDP_CONNRESET:
+     case SIO_UDP_NETRESET:
+     {

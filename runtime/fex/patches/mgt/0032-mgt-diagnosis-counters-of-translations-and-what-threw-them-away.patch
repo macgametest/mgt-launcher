@@ -1,0 +1,310 @@
+Subject: mgt: diagnosis: counters of translations and of what threw them away
+
+With the diagnosis folder (MGT_FEX_DIAG) the events file gets one line every 10 seconds while code is translated:
+blocks translated; blocks thrown away after a failed code check, a write fault on translated code, a write through
+another view of the code's section, a protection change (counted apart when the range stays executable), an
+instruction cache flush, a dirty notification, a free, an unmap, a file read; times the whole store of translations
+was dropped; the section views that share their section and their size; pages watched and pages moved to checking
+(MGT_FEX_SHARED_VIEWS=track). The lines do not count against the events file's limit; at most 5000 are written.
+
+It answers why a program's code is translated again and again in one run, without the block map, which grows by
+megabytes a second in a game. The clock starts at the first translation; a last line is written when the process
+ends itself. Nothing is counted or written without the folder.
+---
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -645,6 +645,7 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
+ 
+ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer) {
+   FEXCORE_PROFILE_INSTANT("ClearCodeCache");
++  MGTDiag::Count(MGTDiag::Counter::CacheClears);
+   // Highball (diagnosis): code cache clears, in the native-undecodable slot (unused without the store replay)
+   if (Thread->ThreadStats) {
+     Thread->ThreadStats->AccumulatedSMCNativeUndec++;
+@@ -1367,6 +1368,7 @@ RecompileForSMC:
+ #endif
+   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
++  MGTDiag::Count(MGTDiag::Counter::Translations);
+   // Highball (diagnosis): a translation of an entry point compiled before (nsame) or a first one (ndiff). The table is
+   // written racily on purpose: a lost or torn slot only miscounts one compile.
+   // v18: HbSeen = this entry point was compiled before (by any thread); its bytes are compared below (undec/emu/float)
+@@ -1890,6 +1892,7 @@ void ContextImpl::ResetThreadCallRetStack(FEXCore::Core::InternalThreadState* Th
+ 
+ void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedJITHotInstructions, 1);
++  MGTDiag::Count(MGTDiag::Counter::CheckFailed);
+   auto* CTX = static_cast<ContextImpl*>(Frame->Thread->CTX);
+   // Highball HB_FEX_SMC_INLINE_BLOCK_REMOVE (2026-10-30): a failed byte check on an inline page removes the failing unit's
+   // entry and the resuming block's entry (the JIT stored the resume address in State.rip), not the whole page: every
+--- a/FEXCore/include/FEXCore/Utils/MGTDiag.h
++++ b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+@@ -4,6 +4,7 @@
+ #include <FEXCore/fextl/string.h>
+ 
+ #include <atomic>
++#include <chrono>
+ #include <cstdlib>
+ #include <fcntl.h>
+ #include <mutex>
+@@ -12,7 +13,9 @@
+ 
+ // Diagnosis files, off by default: MGT_FEX_DIAG=<an existing folder> (a Unix path, or a Windows one in a Windows
+ // build). Two files per process are written there:
+-//   fex-events-<pid>.txt   one line per event worth knowing about a program (Event below), at most MaxEvents
++//   fex-events-<pid>.txt   one line per event worth knowing about a program (Event below), at most MaxEvents, and
++//                          every 10 seconds one line of counters (Count below): how much was translated and what
++//                          threw translations away
+ //   fex-blocks-<pid>.map   FEX's own block map (BlockJITNaming, FEX_BLOCKJITNAMING=1): where each translated block
+ //                          is and which program address it was made from; a sampler's addresses are looked up in it
+ namespace FEXCore::MGTDiag {
+@@ -74,4 +77,96 @@ inline void Event(std::string_view Line) {
+                                               fextl::fmt::format("{}\n", Line);
+   [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
+ }
++
++// Counters: what makes this FEX translate code, and translate it again. A line with what was counted since the last
++// one goes to the events file every CounterPeriod while code is being translated (outside the limit of MaxEvents).
++enum class Counter : uint32_t {
++  Translations,        // blocks translated
++  CheckFailed,         // a translation removed because its code check found other bytes
++  WriteFaults,         // a write to a write-protected page of code
++  SharedWriteFaults,   // a write to a watched page of a shared section view (MGT_FEX_SHARED_VIEWS=track)
++  SharedChunksArmed,   // pages of shared section views put under watch
++  SharedChunksToCheck, // code pages moved from watching to checking (written too often)
++  ProtectKeptExec,     // the program changed a protection, the range was and stays executable
++  ProtectExecChanged,  // the same, the range became or stopped being executable
++  Flushes,             // NtFlushInstructionCache
++  Dirty,               // memory reported as written by the system
++  Frees,               // memory freed
++  Unmaps,              // a view unmapped
++  FileReads,           // a file read into memory
++  CacheClears,         // the whole store of translations dropped
++  Number
++};
++inline constexpr uint32_t CounterNumber = static_cast<uint32_t>(Counter::Number);
++inline constexpr uint32_t MaxCounterLines = 5000;
++inline constexpr int64_t CounterPeriodMs = 10000;
++inline std::atomic<uint64_t> Counters[CounterNumber] {};
++inline std::atomic<uint64_t> SharedViewCount {}, SharedViewBytes {}; // views that share their section, now
++inline std::atomic<int64_t> CounterLineDue {};
++inline std::atomic<int64_t> CounterStartMs {};
++inline uint64_t CountersAtLastLine[CounterNumber] {}; // EventLock
++inline int64_t LastCounterLineMs {};                  // EventLock
++inline uint32_t CounterLines {};                      // EventLock
++
++inline void WriteCounterLine(int64_t NowMs) {
++  std::scoped_lock Lock {EventLock};
++  if (CounterLines >= MaxCounterLines) {
++    return;
++  }
++  if (EventFD == -2) {
++    EventFD = ::open(FilePath("fex-events", "txt").c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644);
++  }
++  if (EventFD < 0) {
++    return;
++  }
++  uint64_t D[CounterNumber];
++  for (uint32_t i = 0; i < CounterNumber; i++) {
++    const uint64_t Now = Counters[i].load(std::memory_order_relaxed);
++    D[i] = Now - CountersAtLastLine[i];
++    CountersAtLastLine[i] = Now;
++  }
++  const auto At = [&](Counter Which) { return D[static_cast<uint32_t>(Which)]; };
++  const double Seconds = (NowMs - (LastCounterLineMs ? LastCounterLineMs : CounterStartMs.load(std::memory_order_relaxed))) / 1000.0;
++  LastCounterLineMs = NowMs;
++  ++CounterLines;
++  const auto Text = fextl::fmt::format(
++    "counters, {:.0f} s: translated {}; thrown away after: failed check {}, write fault {}, shared-view write {}, protection change {} "
++    "(stays code) + {} (code or not changed), flush {}, dirty {}, free {}, unmap {}, file read {}; whole store dropped {}; shared views "
++    "{} ({} MB), pages watched +{}, moved to checking +{}\n",
++    Seconds, At(Counter::Translations), At(Counter::CheckFailed), At(Counter::WriteFaults), At(Counter::SharedWriteFaults),
++    At(Counter::ProtectKeptExec), At(Counter::ProtectExecChanged), At(Counter::Flushes), At(Counter::Dirty), At(Counter::Frees),
++    At(Counter::Unmaps), At(Counter::FileReads), At(Counter::CacheClears), SharedViewCount.load(std::memory_order_relaxed),
++    SharedViewBytes.load(std::memory_order_relaxed) >> 20, At(Counter::SharedChunksArmed), At(Counter::SharedChunksToCheck));
++  [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
++}
++
++inline void Count(Counter Which, uint64_t N = 1) {
++  if (!On()) {
++    return;
++  }
++  Counters[static_cast<uint32_t>(Which)].fetch_add(N, std::memory_order_relaxed);
++  if (Which != Counter::Translations) {
++    return;
++  }
++  // translations are what keeps happening: they carry the clock
++  const int64_t NowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  int64_t Due = CounterLineDue.load(std::memory_order_relaxed);
++  if (Due == 0) {
++    // the first translation starts the clock
++    if (CounterLineDue.compare_exchange_strong(Due, NowMs + CounterPeriodMs, std::memory_order_relaxed)) {
++      CounterStartMs.store(NowMs, std::memory_order_relaxed);
++    }
++    return;
++  }
++  if (NowMs >= Due && CounterLineDue.compare_exchange_strong(Due, NowMs + CounterPeriodMs, std::memory_order_relaxed)) {
++    WriteCounterLine(NowMs);
++  }
++}
++
++// When the process ends: the counts since the last line
++inline void FinalCounterLine() {
++  if (On() && CounterStartMs.load(std::memory_order_relaxed)) {
++    WriteCounterLine(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++  }
++}
+ } // namespace FEXCore::MGTDiag
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -6,6 +6,7 @@ desc: Implements the ARM64EC BT module API using FEXCore
+ $end_info$
+ */
+ 
++#include <FEXCore/Utils/MGTDiag.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/Utils/MGTEnv.h>
+ #include <FEXCore/Core/X86Enums.h>
+@@ -1041,6 +1042,7 @@ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+     // If we don't stop them now, then locks will be held by dead threads while the final process thread is trying to finish.
+     // This isn't 100% correct since another process calling `NtTerminateProcess` on our current process will SIGQUIT without warning.
+     // We need WINE patches to capture this properly.
++    FEXCore::MGTDiag::FinalCounterLine();
+     SuspendAllThreads();
+   }
+ }
+@@ -1122,6 +1124,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     }
+     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
++      FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::WriteFaults);
+       if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
+           CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
+@@ -1306,11 +1309,13 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+     // An executable interval in the freed range now came from another thread's call in between: the old path
+     if (!Status && Size && !InvalidationTracker->MemoryCallCannotConcernCode(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), PAGE_NOACCESS, false)) {
+       std::scoped_lock Lock(ThreadCreationMutex);
++      FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::Frees);
+       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+     }
+   } else {
+     if (!Status) {
+       HbTrackerTimer Timer {GetCPUArea().ThreadState()};
++      FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::Frees);
+       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+     }
+     HbUnlockAfterMemoryCall(GetCPUArea().ThreadState());
+@@ -1372,6 +1377,7 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
+     if (Size) {
+       HandleImageUnmap(Start, Size);
+     }
++    FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::Unmaps);
+     InvalidationTracker->HandleDataSectionUnmap(reinterpret_cast<uint64_t>(Address));
+   } else {
+     ThreadCreationMutex.unlock();
+@@ -1383,6 +1389,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+     return;
+   }
+ 
++  FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::Flushes);
+   std::scoped_lock Lock(ThreadCreationMutex);
+   InvalidationTracker->InvalidateFlushedInterval(GetCPUArea().ThreadState(), reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+ }
+@@ -1392,6 +1399,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
+     return;
+   }
+ 
++  FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::Flushes);
+   std::scoped_lock Lock(ThreadCreationMutex);
+   InvalidationTracker->InvalidateFlushedInterval(GetCPUArea().ThreadState(), reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+ }
+@@ -1401,6 +1409,7 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
+     return;
+   }
+ 
++  FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::Dirty);
+   std::scoped_lock Lock(ThreadCreationMutex);
+   InvalidationTracker->InvalidateFlushedInterval(GetCPUArea().ThreadState(), reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+ }
+@@ -1465,6 +1474,7 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+ 
+   if (After && Status == STATUS_SUCCESS) {
+     std::scoped_lock Lock(ThreadCreationMutex);
++    FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::FileReads);
+     // Highball (diagnosis): pages a file read into memory invalidates, in the padding slot
+     if (auto* Stats = HbStats(ThreadState); Stats && Size) {
+       Stats->Padding += (static_cast<uint64_t>(Size) + (reinterpret_cast<uint64_t>(Address) & (FEXCore::Utils::FEX_PAGE_SIZE - 1)) +
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ 
+ #include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/MGTDiag.h>
+ #include <FEXCore/Utils/MGTEnv.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+@@ -168,6 +169,9 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+     return 0;
+   }();
+ 
++  if (NeedsInvalidate) {
++    FEXCore::MGTDiag::Count(NeedsInvalidate == 1 ? FEXCore::MGTDiag::Counter::ProtectKeptExec : FEXCore::MGTDiag::Counter::ProtectExecChanged);
++  }
+   // IntervalsLock cannot be held during invalidation
+   if (NeedsInvalidate == 1) {
+     // Highball HB_FEX_SMC_INLINE: the range was and stays executable, so inline pages keep their translations (they check
+@@ -1044,6 +1048,7 @@ void InvalidationTracker::HandleDataSectionMap(HANDLE Section, uint64_t Address,
+       Group = NextSectionGroup++;
+     }
+     SectionViews.push_back({Base, AlignedSize, Dup, Group});
++    CountSharedViewsLocked();
+   }
+   for (auto Handle : Stale) {
+     NtClose(Handle);
+@@ -1061,6 +1066,7 @@ void InvalidationTracker::HandleDataSectionUnmap(uint64_t Address) {
+       if (Address >= It->Base && Address < It->Base + It->Size) {
+         Section = It->Section;
+         SectionViews.erase(It);
++        CountSharedViewsLocked();
+         break;
+       }
+     }
+@@ -1070,6 +1076,25 @@ void InvalidationTracker::HandleDataSectionUnmap(uint64_t Address) {
+   }
+ }
+ 
++void InvalidationTracker::CountSharedViewsLocked() const {
++  if (!FEXCore::MGTDiag::On()) {
++    return;
++  }
++  std::unordered_map<uint64_t, uint32_t> PerGroup;
++  for (const auto& View : SectionViews) {
++    PerGroup[View.Group]++;
++  }
++  uint64_t Views = 0, Bytes = 0;
++  for (const auto& View : SectionViews) {
++    if (PerGroup[View.Group] > 1) {
++      Views++;
++      Bytes += View.Size;
++    }
++  }
++  FEXCore::MGTDiag::SharedViewCount.store(Views, std::memory_order_relaxed);
++  FEXCore::MGTDiag::SharedViewBytes.store(Bytes, std::memory_order_relaxed);
++}
++
+ void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc) {
+   if (!MonoBackpatcherDetectionPending) {
+     return;
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -127,6 +127,8 @@ private:
+     uint64_t Group;
+   };
+   std::vector<SectionView> SectionViews; // Protected by IntervalsLock
++  // Diagnosis (MGT_FEX_DIAG): how many views share their section with another, and their size
++  void CountSharedViewsLocked() const;
+   uint64_t NextSectionGroup {1};         // Protected by IntervalsLock
+ 
+   bool MonoBackpatcherDetectionPending {false};

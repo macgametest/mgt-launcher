@@ -1,0 +1,517 @@
+From d7b4e183ffe4038860b5d636cc5ba8ec0c3ca2f6 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:36:06 +0300
+Subject: [PATCH 52/80] main Wine
+ 1073-mgt-d3dx9-d3dx11-Return-E_NOTIMPL-from-GatherFragments-and-CreateThreadPump
+
+Carried unchanged from our earlier Wine series, patch 1073-mgt-d3dx9-d3dx11-Return-E_NOTIMPL-from-GatherFragments-and-CreateThreadPump.patch.
+---
+ dlls/d3dx11_42/d3dx11_42.spec   |  2 +-
+ dlls/d3dx11_43/d3dx11_43.spec   |  2 +-
+ dlls/d3dx11_43/d3dx11_43_main.c | 10 +++++++
+ dlls/d3dx9_24/d3dx9_24.spec     | 10 +++----
+ dlls/d3dx9_25/d3dx9_25.spec     | 10 +++----
+ dlls/d3dx9_26/d3dx9_26.spec     | 10 +++----
+ dlls/d3dx9_27/d3dx9_27.spec     | 10 +++----
+ dlls/d3dx9_28/d3dx9_28.spec     | 10 +++----
+ dlls/d3dx9_29/d3dx9_29.spec     | 10 +++----
+ dlls/d3dx9_30/d3dx9_30.spec     | 10 +++----
+ dlls/d3dx9_31/d3dx9_31.spec     | 10 +++----
+ dlls/d3dx9_32/d3dx9_32.spec     | 10 +++----
+ dlls/d3dx9_33/d3dx9_33.spec     | 10 +++----
+ dlls/d3dx9_34/d3dx9_34.spec     | 10 +++----
+ dlls/d3dx9_35/d3dx9_35.spec     | 10 +++----
+ dlls/d3dx9_36/d3dx9_36.spec     | 10 +++----
+ dlls/d3dx9_36/shader.c          | 46 +++++++++++++++++++++++++++++++++
+ dlls/d3dx9_37/d3dx9_37.spec     | 10 +++----
+ dlls/d3dx9_38/d3dx9_38.spec     | 10 +++----
+ dlls/d3dx9_39/d3dx9_39.spec     | 10 +++----
+ dlls/d3dx9_40/d3dx9_40.spec     | 10 +++----
+ dlls/d3dx9_41/d3dx9_41.spec     | 10 +++----
+ 22 files changed, 148 insertions(+), 92 deletions(-)
+
+diff --git a/dlls/d3dx11_42/d3dx11_42.spec b/dlls/d3dx11_42/d3dx11_42.spec
+index 4e3d2f44..af20fa9b 100644
+--- a/dlls/d3dx11_42/d3dx11_42.spec
++++ b/dlls/d3dx11_42/d3dx11_42.spec
+@@ -25,7 +25,7 @@
+ @ stdcall -import D3DX11CreateTextureFromMemory(ptr ptr long ptr ptr ptr ptr)
+ @ stdcall -import D3DX11CreateTextureFromResourceA(ptr long str ptr ptr ptr ptr)
+ @ stdcall -import D3DX11CreateTextureFromResourceW(ptr long wstr ptr ptr ptr ptr)
+-@ stub D3DX11CreateThreadPump
++@ stdcall -import D3DX11CreateThreadPump(long long ptr)
+ @ stdcall -import D3DX11FilterTexture(ptr ptr long long)
+ @ stdcall -import D3DX11GetImageInfoFromFileA(str ptr ptr ptr)
+ @ stdcall -import D3DX11GetImageInfoFromFileW(wstr ptr ptr ptr)
+diff --git a/dlls/d3dx11_43/d3dx11_43.spec b/dlls/d3dx11_43/d3dx11_43.spec
+index 2033d600..ab281505 100644
+--- a/dlls/d3dx11_43/d3dx11_43.spec
++++ b/dlls/d3dx11_43/d3dx11_43.spec
+@@ -25,7 +25,7 @@
+ @ stdcall D3DX11CreateTextureFromMemory(ptr ptr long ptr ptr ptr ptr)
+ @ stdcall D3DX11CreateTextureFromResourceA(ptr long str ptr ptr ptr ptr)
+ @ stdcall D3DX11CreateTextureFromResourceW(ptr long wstr ptr ptr ptr ptr)
+-@ stub D3DX11CreateThreadPump
++@ stdcall D3DX11CreateThreadPump(long long ptr)
+ @ stdcall D3DX11FilterTexture(ptr ptr long long)
+ @ stdcall D3DX11GetImageInfoFromFileA(str ptr ptr ptr)
+ @ stdcall D3DX11GetImageInfoFromFileW(wstr ptr ptr ptr)
+diff --git a/dlls/d3dx11_43/d3dx11_43_main.c b/dlls/d3dx11_43/d3dx11_43_main.c
+index 6e90891e..c9ce42a1 100644
+--- a/dlls/d3dx11_43/d3dx11_43_main.c
++++ b/dlls/d3dx11_43/d3dx11_43_main.c
+@@ -33,6 +33,16 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d3dx);
+ 
++/* MGT: a game that imports D3DX11CreateThreadPump died at the first call on Wine's spec stub (Wine bug 56176;
++ * Persona 4 Golden). Not implemented, as Wine MR 6654 proposed: the game gets a failure it can handle. */
++HRESULT WINAPI D3DX11CreateThreadPump(UINT io_threads, UINT proc_threads, ID3DX11ThreadPump **pump)
++{
++    FIXME("io_threads %u, proc_threads %u, pump %p stub.\n", io_threads, proc_threads, pump);
++
++    if (pump) *pump = NULL;
++    return E_NOTIMPL;
++}
++
+ BOOL WINAPI D3DX11CheckVersion(UINT d3d_sdk_ver, UINT d3dx_sdk_ver)
+ {
+     return d3d_sdk_ver == D3D11_SDK_VERSION && d3dx_sdk_ver == D3DX11_SDK_VERSION;
+diff --git a/dlls/d3dx9_24/d3dx9_24.spec b/dlls/d3dx9_24/d3dx9_24.spec
+index f5e3a2c5..5f053697 100644
+--- a/dlls/d3dx9_24/d3dx9_24.spec
++++ b/dlls/d3dx9_24/d3dx9_24.spec
+@@ -136,11 +136,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_25/d3dx9_25.spec b/dlls/d3dx9_25/d3dx9_25.spec
+index d6dba640..ebf60a39 100644
+--- a/dlls/d3dx9_25/d3dx9_25.spec
++++ b/dlls/d3dx9_25/d3dx9_25.spec
+@@ -136,11 +136,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_26/d3dx9_26.spec b/dlls/d3dx9_26/d3dx9_26.spec
+index 378eabc9..fc83b8d7 100644
+--- a/dlls/d3dx9_26/d3dx9_26.spec
++++ b/dlls/d3dx9_26/d3dx9_26.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_27/d3dx9_27.spec b/dlls/d3dx9_27/d3dx9_27.spec
+index 378eabc9..fc83b8d7 100644
+--- a/dlls/d3dx9_27/d3dx9_27.spec
++++ b/dlls/d3dx9_27/d3dx9_27.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_28/d3dx9_28.spec b/dlls/d3dx9_28/d3dx9_28.spec
+index d1fabdf6..22e00574 100644
+--- a/dlls/d3dx9_28/d3dx9_28.spec
++++ b/dlls/d3dx9_28/d3dx9_28.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_29/d3dx9_29.spec b/dlls/d3dx9_29/d3dx9_29.spec
+index d1fabdf6..22e00574 100644
+--- a/dlls/d3dx9_29/d3dx9_29.spec
++++ b/dlls/d3dx9_29/d3dx9_29.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_30/d3dx9_30.spec b/dlls/d3dx9_30/d3dx9_30.spec
+index d1fabdf6..22e00574 100644
+--- a/dlls/d3dx9_30/d3dx9_30.spec
++++ b/dlls/d3dx9_30/d3dx9_30.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_31/d3dx9_31.spec b/dlls/d3dx9_31/d3dx9_31.spec
+index 2ee8a408..ecd14bbd 100644
+--- a/dlls/d3dx9_31/d3dx9_31.spec
++++ b/dlls/d3dx9_31/d3dx9_31.spec
+@@ -139,11 +139,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_32/d3dx9_32.spec b/dlls/d3dx9_32/d3dx9_32.spec
+index b46431f0..95000de2 100644
+--- a/dlls/d3dx9_32/d3dx9_32.spec
++++ b/dlls/d3dx9_32/d3dx9_32.spec
+@@ -139,11 +139,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_33/d3dx9_33.spec b/dlls/d3dx9_33/d3dx9_33.spec
+index b46431f0..95000de2 100644
+--- a/dlls/d3dx9_33/d3dx9_33.spec
++++ b/dlls/d3dx9_33/d3dx9_33.spec
+@@ -139,11 +139,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_34/d3dx9_34.spec b/dlls/d3dx9_34/d3dx9_34.spec
+index b46431f0..95000de2 100644
+--- a/dlls/d3dx9_34/d3dx9_34.spec
++++ b/dlls/d3dx9_34/d3dx9_34.spec
+@@ -139,11 +139,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_35/d3dx9_35.spec b/dlls/d3dx9_35/d3dx9_35.spec
+index b46431f0..95000de2 100644
+--- a/dlls/d3dx9_35/d3dx9_35.spec
++++ b/dlls/d3dx9_35/d3dx9_35.spec
+@@ -139,11 +139,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_36/d3dx9_36.spec b/dlls/d3dx9_36/d3dx9_36.spec
+index 40e70be2..ccabe0d3 100644
+--- a/dlls/d3dx9_36/d3dx9_36.spec
++++ b/dlls/d3dx9_36/d3dx9_36.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_36/shader.c b/dlls/d3dx9_36/shader.c
+index b2d75a1b..9e536b23 100644
+--- a/dlls/d3dx9_36/shader.c
++++ b/dlls/d3dx9_36/shader.c
+@@ -2327,6 +2327,52 @@ HRESULT WINAPI D3DXCreateFragmentLinker(IDirect3DDevice9 *device, UINT size, ID3
+     return D3DXCreateFragmentLinkerEx(device, size, 0, linker);
+ }
+ 
++/* MGT: Windows games that call these died on Wine's spec stubs ("unimplemented function
++ * d3dx9_41.dll.D3DXGatherFragments", Wine bug 54196; Granado Espada). Wine's fragment linker does nothing
++ * (E_NOTIMPL from every method), so there is nothing to gather: say so, as a failure the game can handle. */
++static HRESULT gather_fragments_not_implemented(ID3DXBuffer **fragments, ID3DXBuffer **errors)
++{
++    if (fragments) *fragments = NULL;
++    if (errors) *errors = NULL;
++    return E_NOTIMPL;
++}
++
++HRESULT WINAPI D3DXGatherFragments(const char *data, UINT data_len, const D3DXMACRO *defines,
++        ID3DXInclude *include, DWORD flags, ID3DXBuffer **fragments, ID3DXBuffer **errors)
++{
++    FIXME("data %p, data_len %u, defines %p, include %p, flags %#lx, fragments %p, errors %p stub.\n",
++            data, data_len, defines, include, flags, fragments, errors);
++    return gather_fragments_not_implemented(fragments, errors);
++}
++
++HRESULT WINAPI D3DXGatherFragmentsFromFileA(const char *filename, const D3DXMACRO *defines,
++        ID3DXInclude *include, DWORD flags, ID3DXBuffer **fragments, ID3DXBuffer **errors)
++{
++    FIXME("filename %s, flags %#lx stub.\n", debugstr_a(filename), flags);
++    return gather_fragments_not_implemented(fragments, errors);
++}
++
++HRESULT WINAPI D3DXGatherFragmentsFromFileW(const WCHAR *filename, const D3DXMACRO *defines,
++        ID3DXInclude *include, DWORD flags, ID3DXBuffer **fragments, ID3DXBuffer **errors)
++{
++    FIXME("filename %s, flags %#lx stub.\n", debugstr_w(filename), flags);
++    return gather_fragments_not_implemented(fragments, errors);
++}
++
++HRESULT WINAPI D3DXGatherFragmentsFromResourceA(HMODULE module, const char *resource, const D3DXMACRO *defines,
++        ID3DXInclude *include, DWORD flags, ID3DXBuffer **fragments, ID3DXBuffer **errors)
++{
++    FIXME("module %p, resource %s, flags %#lx stub.\n", module, debugstr_a(resource), flags);
++    return gather_fragments_not_implemented(fragments, errors);
++}
++
++HRESULT WINAPI D3DXGatherFragmentsFromResourceW(HMODULE module, const WCHAR *resource, const D3DXMACRO *defines,
++        ID3DXInclude *include, DWORD flags, ID3DXBuffer **fragments, ID3DXBuffer **errors)
++{
++    FIXME("module %p, resource %s, flags %#lx stub.\n", module, debugstr_w(resource), flags);
++    return gather_fragments_not_implemented(fragments, errors);
++}
++
+ HRESULT WINAPI D3DXGetShaderSamplers(const DWORD *byte_code, const char **samplers, UINT *count)
+ {
+     UINT i, sampler_count = 0;
+diff --git a/dlls/d3dx9_37/d3dx9_37.spec b/dlls/d3dx9_37/d3dx9_37.spec
+index 40e70be2..ccabe0d3 100644
+--- a/dlls/d3dx9_37/d3dx9_37.spec
++++ b/dlls/d3dx9_37/d3dx9_37.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_38/d3dx9_38.spec b/dlls/d3dx9_38/d3dx9_38.spec
+index 40e70be2..ccabe0d3 100644
+--- a/dlls/d3dx9_38/d3dx9_38.spec
++++ b/dlls/d3dx9_38/d3dx9_38.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_39/d3dx9_39.spec b/dlls/d3dx9_39/d3dx9_39.spec
+index 40e70be2..ccabe0d3 100644
+--- a/dlls/d3dx9_39/d3dx9_39.spec
++++ b/dlls/d3dx9_39/d3dx9_39.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_40/d3dx9_40.spec b/dlls/d3dx9_40/d3dx9_40.spec
+index 40e70be2..ccabe0d3 100644
+--- a/dlls/d3dx9_40/d3dx9_40.spec
++++ b/dlls/d3dx9_40/d3dx9_40.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+diff --git a/dlls/d3dx9_41/d3dx9_41.spec b/dlls/d3dx9_41/d3dx9_41.spec
+index 40e70be2..ccabe0d3 100644
+--- a/dlls/d3dx9_41/d3dx9_41.spec
++++ b/dlls/d3dx9_41/d3dx9_41.spec
+@@ -140,11 +140,11 @@
+ @ stub D3DXFrameNumNamedMatrices(ptr)
+ @ stub D3DXFrameRegisterNamedMatrices(ptr ptr)
+ @ stdcall D3DXFresnelTerm(float float)
+-@ stub D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileA(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromFileW(ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceA(long ptr ptr ptr long ptr ptr)
+-@ stub D3DXGatherFragmentsFromResourceW(long ptr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragments(ptr long ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileA(str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromFileW(wstr ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceA(long str ptr ptr long ptr ptr)
++@ stdcall D3DXGatherFragmentsFromResourceW(long wstr ptr ptr long ptr ptr)
+ @ stub D3DXGenerateOutputDecl(ptr ptr)
+ @ stub D3DXGeneratePMesh(ptr ptr ptr ptr long long ptr)
+ @ stdcall D3DXGetDeclLength(ptr)
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,54 @@
+idtech-metal: a hook on the deferred-release queue (the driver checks that no object is queued more times than it
+is retained) and the device line's ray tracing text (not in this driver yet).
+
+diff --git a/src/render/rn_mtl.m b/src/render/rn_mtl.m
+index 55aa385..568f1ed 100644
+--- a/src/render/rn_mtl.m
++++ b/src/render/rn_mtl.m
+@@ -243,12 +243,16 @@ void rn_enc_after_queue(void *enc) {
+ typedef struct { void *obj; uint64_t t, cb; bool resident; } Deferred;   // cb: every command buffer before this one has to be gone
+ static Deferred *dq; static uint32_t dq_head, dq_n, dq_cap;   // a ring that grows: never released early (a level's
+ static pthread_mutex_t dq_mu = PTHREAD_MUTEX_INITIALIZER;     // streaming retires thousands of structures a second)
+-static void defer(void *obj, bool resident) {
++// idtech-metal: a hook told of every object queued and released here, under the queue's lock (the driver checks that
++// no object is queued more times than it is retained: a release too many crashes later, when the queue empties)
++void (*rn_defer_hook)(void *obj, bool queued, void *caller);
++static void defer(void *obj, bool resident, void *caller) {
+     if (!obj) return;
+     uint64_t now = rn_now(), next, oldest = live_oldest(&next);
+     pthread_mutex_lock(&dq_mu);
+     while (dq_n && now - dq[dq_head].t > 2000000000ull && dq[dq_head].cb <= oldest) {
+         if (dq[dq_head].resident) rn_resident(dq[dq_head].obj, false);
++        if (rn_defer_hook) rn_defer_hook(dq[dq_head].obj, false, NULL);
+         CFRelease(dq[dq_head].obj); dq_head = (dq_head + 1) % dq_cap; dq_n--;
+     }
+     if (dq_n == dq_cap) {
+@@ -257,12 +261,13 @@ static void defer(void *obj, bool resident) {
+         free(dq); dq = n; dq_cap = cap; dq_head = 0;
+         if (cap > 4096) RN_LOG("deferred releases: %u pending\n", dq_n);
+     }
++    if (rn_defer_hook) rn_defer_hook(obj, true, caller);
+     dq[(dq_head + dq_n++) % dq_cap] = (Deferred){obj, now, next, resident};
+     pthread_mutex_unlock(&dq_mu);
+ }
+-void rn_defer_release(void *obj) { defer(obj, false); }
++void rn_defer_release(void *obj) { defer(obj, false, __builtin_return_address(0)); }
+ // a resident allocation: it stays in the residency set until it is released too (in flight work may still use it)
+-void rn_defer_retire(void *obj) { defer(obj, true); }
++void rn_defer_retire(void *obj) { defer(obj, true, __builtin_return_address(0)); }
+ 
+ // ---------------- waiting for the GPU ----------------
+ // vkDeviceWaitIdle(device): everything submitted has run. The engine calls it before it frees and reallocates its
+diff --git a/src/render/rn_device.m b/src/render/rn_device.m
+index 6946b3d..2a0e76c 100644
+--- a/src/render/rn_device.m
++++ b/src/render/rn_device.m
+@@ -23,7 +23,7 @@ static void gpu_init(void) {
+     rn_gpu.working_set = d.recommendedMaxWorkingSetSize;
+     rn_m4 = false;   // idtech-metal: Metal 3 (its command recording is written for Metal 3 only)
+     RN_LOG("Metal device %s, working set %.1f GiB, BC %d; ray tracing %s, sampler LOD bias %s\n", rn_gpu.name, rn_gpu.working_set / 1073741824.0,
+-           d.supportsBCTextureCompression, rn_rt_enabled() ? "offered" : "not offered (needs an M3 or later)", rn_lod_bias() ? "on" : "off (needs an M5 or later and macOS 26)");
++           d.supportsBCTextureCompression, rn_rt_enabled() ? "offered" : "not in this driver yet", rn_lod_bias() ? "on" : "off (needs an M5 or later and macOS 26)");
+ }
+ void rn_gpu_init(void) { pthread_once(&gpu_once, gpu_init); }
+ #define N(a) (sizeof(a) / sizeof *(a))

@@ -1,0 +1,25 @@
+A game may unload d3d12.dll before it is done with Direct3D 11 (METRO Last Light Redux, when it closes): d3d11 keeps the
+d3d12.dll whose function it calls for textures shared between the two.
+
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -356,12 +356,16 @@
+   auto call = flushed.load(std::memory_order_acquire);
+   if (!call) {
+     // (d3d12 may come into the process later; another driver's has no such export)
+-    HMODULE module = GetModuleHandleW(L"d3d12.dll");
+-    if (!module)
++    // The reference is kept: a game may let go of d3d12.dll before it is done with Direct3D 11 (METRO Last Light Redux,
++    // when it closes), and this function is called until then
++    HMODULE module = nullptr;
++    if (!GetModuleHandleExW(0, L"d3d12.dll", &module))
+       return;
+     call = reinterpret_cast<Flushed>(GetProcAddress(module, "MGTSharedWriterFlushed"));
+-    if (!call)
++    if (!call) {
++      FreeLibrary(module);
+       return;
++    }
+     flushed.store(call, std::memory_order_release);
+   }
+   call(event, value);

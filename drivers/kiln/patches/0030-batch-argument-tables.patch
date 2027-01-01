@@ -1,0 +1,137 @@
+kiln (on patches/0029): the batch of structure builds binds through argument tables
+of its own. Found by reading the code against Metal 4's rules and shown without a game (rt2t.c, RT_THREAD=1: the
+top-level build recorded from a second thread in the same command buffer; before it: 0 hits, FAIL; Metal 3 Kiln: PASS).
+- rn_rt.m: the batch's compute encoder (the step before top-level builds, the build guard) stays open over several
+  vkCmdBuildAccelerationStructuresKHR calls of one command buffer. It was made with no tables, so it had the spare
+  tables of the thread that opened it (rn_mtl.m's rn_spare_tables, one set per thread), and every later call bound
+  through the spare tables of the thread IT ran on. A call from another thread wrote a table the encoder does not
+  have, and its dispatches read the first thread's table as it stood: other instance records in, other descriptors
+  out, the guard on other vertices. Metal 3 binds on the encoder itself and has no such table. Each batch now takes a
+  table set from a small pool, binds only through it and gives it back when its encoder has ended.
+
+--- a/src/render/rn_rt.m	2026-12-22 02:42:14
++++ b/src/render/rn_rt.m	2026-12-22 02:42:14
+@@ -826,6 +826,28 @@
+ // the compute encoder of the build batch being recorded (rn_rt_build_begin): the instance, check and guard passes of
+ // every call of the batch go in it, ahead of the batch's builds
+ static __thread __unsafe_unretained id<MTLComputeCommandEncoder> rt_pre;
++// The argument tables of the batch's compute encoder. The encoder stays open over several build
++// calls of its command buffer, and a job system records those from more than one thread. With no table given, the
++// encoder had the spare tables of the thread that opened it, and a later call bound through the spare tables of ITS
++// thread: its dispatches then read whatever the first thread's table held (Metal 4 takes the table's contents at the
++// dispatch). The step before a top-level build read other records and wrote other descriptors, the guard other
++// vertices. Each batch now has a table set of its own, taken from a small pool and given back when its encoder ends.
++static __thread void **rt_pre_at;
++static void **rt_at_pool[16]; static uint32_t rt_at_npool; static pthread_mutex_t rt_at_mu = PTHREAD_MUTEX_INITIALIZER;
++static void **rt_at_take(void) {
++    if (!rn_m4) return NULL;
++    pthread_mutex_lock(&rt_at_mu);
++    void **a = rt_at_npool ? rt_at_pool[--rt_at_npool] : NULL;
++    pthread_mutex_unlock(&rt_at_mu);
++    return a ? a : calloc(5, sizeof(void *));
++}
++static void rt_at_give(void **a) {
++    if (!a) return;
++    pthread_mutex_lock(&rt_at_mu);
++    if (rt_at_npool < 16) { rt_at_pool[rt_at_npool++] = a; a = NULL; }
++    pthread_mutex_unlock(&rt_at_mu);
++    if (a) { for (int i = 0; i < 5; i++) if (a[i]) RN_RELEASE(a[i]); free(a); }
++}
+ static void rt_check_builds(void *cb, uint32_t n, const VkAccelerationStructureBuildGeometryInfoKHR *bi,
+                             const VkAccelerationStructureBuildRangeInfoKHR *const *rr) {
+     if (rn_m4 || !rt_time_on()) return;
+@@ -1506,7 +1528,7 @@
+                           G.vb.storageMode == MTLStorageModeShared, rt_guard_ring.gpuAddress + off, rt_guard_count.gpuAddress,
+                           rt_guard_hits.gpuAddress};
+             if (!ce) { ce = rt_pre; [ce setComputePipelineState:pso]; }   // (the batch's compute encoder)
+-            rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, &p, sizeof p, 0);   // (by address on Metal 4)
++            rn_bind_bytes((__bridge void *)ce, rt_pre_at, RN_COMP, &p, sizeof p, 0);   // (by address on Metal 4)
+             [ce dispatchThreads:MTLSizeMake(G.tris, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+             gov[at] = (RtGov){rt_guard_ring, off};
+         }
+@@ -1670,18 +1692,21 @@
+ }
+ 
+ typedef struct { void *from, *to, *d, *scratch; RtSlot *D, *S; bool top; } RtPend;   // (retained; D and S only compared)
+-typedef struct RtBatch { RtPend *p; uint32_t n, cap; RtIChk *chk[4]; uint32_t nchk; } RtBatch;   // (chk: Metal 4, the instance check)
++typedef struct RtBatch { RtPend *p; uint32_t n, cap; RtIChk *chk[4]; uint32_t nchk; void **at; } RtBatch;   // (chk: Metal 4, the instance check)
+ static uint64_t batches, batch_encoders, batch_builds;
+ static int rt_nobatch(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_RT_NOBATCH") != NULL; return v; }
+ static void rt_batch_begin(RnCmd *cmd) {
+     if (!(cmd->rt_batch && cmd->enc && cmd->enc_kind == RN_ENC_ACCEL)) {
+         rn_enc_end(cmd);
+-        cmd->enc = rt_encoder(cmd->mtl, RN_ENC_COMPUTE, NULL, RT_T_INST);
++        void **at = rt_at_take();   // (tables of the batch's own, not the thread's)
++        cmd->enc = rt_encoder(cmd->mtl, RN_ENC_COMPUTE, at, RT_T_INST);
+         rn_order_begin(cmd->enc, RN_ENC_ACCEL);   // ray tracing work: in the second queue family's own order (cmd.m)
+         cmd->enc_kind = RN_ENC_ACCEL;
+         cmd->rt_batch = calloc(1, sizeof(RtBatch));
++        ((RtBatch *)cmd->rt_batch)->at = at;
+     }
+     rt_pre = RN_OBJ(id<MTLComputeCommandEncoder>, cmd->enc);
++    rt_pre_at = ((RtBatch *)cmd->rt_batch)->at;
+ }
+ static id<MTLAccelerationStructureCommandEncoder> rt_batch_encoder(void *cb, AsEnc *e) {
+     id<MTLAccelerationStructureCommandEncoder> ae = (__bridge_transfer id<MTLAccelerationStructureCommandEncoder>)rt_encoder(cb, RN_ENC_ACCEL, NULL, RT_T_BUILD);
+@@ -1696,7 +1721,7 @@
+ // the batch encoded: its compute encoder ended, then its builds (cmd.m's rn_enc_end, before anything else)
+ void rn_rt_flush(RnCmd *cmd) {
+     RtBatch *B = cmd->rt_batch;
+-    cmd->rt_batch = NULL; rt_pre = nil;
++    cmd->rt_batch = NULL; rt_pre = nil; rt_pre_at = NULL;
+     if (cmd->enc) {
+         rn_order_end(cmd->enc, RN_ENC_ACCEL);
+         [RN_OBJ(id<MTLCommandEncoder>, cmd->enc) endEncoding];
+@@ -1704,6 +1729,7 @@
+     }
+     cmd->enc_kind = RN_ENC_NONE;
+     if (!B) return;
++    rt_at_give(B->at); B->at = NULL;   // (its encoder has ended: every dispatch took the table as it was)
+     @autoreleasepool {
+         void *cb = cmd->mtl;
+         AsEnc e;
+@@ -1749,8 +1775,9 @@
+ // a command buffer dropped with a batch open (cmd.m's cmd_drop ends the encoder)
+ void rn_rt_batch_drop(RnCmd *cmd) {
+     RtBatch *B = cmd->rt_batch;
+-    cmd->rt_batch = NULL; rt_pre = nil;
++    cmd->rt_batch = NULL; rt_pre = nil; rt_pre_at = NULL;
+     if (!B) return;
++    rt_at_give(B->at);
+     for (uint32_t i = 0; i < B->n; i++) rt_pend_free(&B->p[i]);
+     for (uint32_t i = 0; i < B->nchk; i++) ichk_free(B->chk[i]);
+     free(B->p); free(B);
+@@ -1794,23 +1821,23 @@
+             ce = rt_pre;
+             [ce setComputePipelineState:inst_pso()];
+             uint64_t empty = empty_blas(); rt_empty_rid = empty;
+-            rn_bind_buffer((__bridge void *)ce, NULL, RN_COMP, inst_stat(), 0, 5);
+-            rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, &empty, 8, 6);
++            rn_bind_buffer((__bridge void *)ce, rt_pre_at, RN_COMP, inst_stat(), 0, 5);
++            rn_bind_bytes((__bridge void *)ce, rt_pre_at, RN_COMP, &empty, 8, 6);
+         }
+         AsRef *own; uint32_t nown; id<MTLBuffer> refs = cb_table(cb, &own, &nown);
+         uint8_t *cpu; uint64_t gpu = rn_ring_gpu((nown ? nown : 1) * (uint32_t)sizeof(AsRef), &cpu);
+         memcpy(cpu, own, (nown ? nown : 1) * sizeof(AsRef)); free(own);
+         id<MTLBuffer> ring = (__bridge id<MTLBuffer>)rn_ring_buffer();
+         rn_resident_commit();
+-        rn_bind_buffer((__bridge void *)ce, NULL, RN_COMP, src, off, 0);
+-        rn_bind_buffer((__bridge void *)ce, NULL, RN_COMP, inst, 0, 1);
+-        rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, &cnt, 4, 2);
+-        rn_bind_buffer((__bridge void *)ce, NULL, RN_COMP, refs, 16, 3);
+-        rn_bind_buffer((__bridge void *)ce, NULL, RN_COMP, refs, 0, 4);
+-        rn_bind_buffer((__bridge void *)ce, NULL, RN_COMP, ring, gpu - ring.gpuAddress, 7);
+-        rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, &nown, 4, 8);
++        rn_bind_buffer((__bridge void *)ce, rt_pre_at, RN_COMP, src, off, 0);
++        rn_bind_buffer((__bridge void *)ce, rt_pre_at, RN_COMP, inst, 0, 1);
++        rn_bind_bytes((__bridge void *)ce, rt_pre_at, RN_COMP, &cnt, 4, 2);
++        rn_bind_buffer((__bridge void *)ce, rt_pre_at, RN_COMP, refs, 16, 3);
++        rn_bind_buffer((__bridge void *)ce, rt_pre_at, RN_COMP, refs, 0, 4);
++        rn_bind_buffer((__bridge void *)ce, rt_pre_at, RN_COMP, ring, gpu - ring.gpuAddress, 7);
++        rn_bind_bytes((__bridge void *)ce, rt_pre_at, RN_COMP, &nown, 4, 8);
+         uint64_t dbg[2] = {rt_inst_sample(cb, cnt), RT_I_CAP};
+-        rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, dbg, 16, 9);
++        rn_bind_bytes((__bridge void *)ce, rt_pre_at, RN_COMP, dbg, 16, 9);
+         [ce dispatchThreads:MTLSizeMake(cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+         if (rn_m4) {   // (the instance check's first reading, beside the step's own)
+             RtBatch *KB = cmd->rt_batch;

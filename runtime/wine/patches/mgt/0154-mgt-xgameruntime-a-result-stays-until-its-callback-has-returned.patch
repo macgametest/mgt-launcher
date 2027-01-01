@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Sat, 26 Dec 2026 02:30:00 +0300
+Subject: [PATCH] mgt xgameruntime: a result stays until its completion callback has returned; device association changes
+
+A provider's Cleanup ran as soon as the result was taken, even from inside the completion callback. A title that takes
+its result there and reads through it until the callback ends read freed memory (007 First Light, its achievements).
+Cleanup now waits for everybody who still uses the operation: the callback, a Cancel, a DoWork that completed it. The
+last one runs it.
+
+XUserRegisterForDeviceAssociationChanged was a stub that returned E_NOTIMPL and left the token unset. Registering now
+works; the callback is never called, because with one local user no controller ever changes its user.
+
+---
+--- a/dlls/xgameruntime/xthreading.c
++++ b/dlls/xgameruntime/xthreading.c
+@@ -248,7 +248,7 @@
+     BOOL completed;
+     BOOL begin_running;     /* the provider's Begin has not returned yet */
+     BOOL deliver_pending;   /* it completed in there; deliver once it has */
+-    BOOL cleanup_on_release; /* failed Begin has no result for its caller to take */
++    BOOL cleanup_on_release; /* the last one to let go runs the provider's Cleanup */
+     BOOL canceling;         /* XAsyncCancel has asked the provider */
+     XAsyncBlock cleanup_async; /* the completion may free the caller's block */
+     struct x_completion_route route; /* taken when it began */
+@@ -375,7 +375,7 @@
+ static void x_threading_XAsyncComplete_helper( XAsyncBlock *async, HRESULT result, SIZE_T required_size )
+ {
+     struct x_completion_route route;
+-    struct x_async_op *op, *drop = NULL;
++    struct x_async_op *op, *drop = NULL, *held = NULL;
+     BOOL defer = FALSE;
+ 
+     /* A success with no payload, like a failure, needs no GetResult. Retaining
+@@ -434,6 +434,15 @@
+             list_remove( &op->entry );
+             drop = op;
+         }
++        /* The provider's memory stays until the completion callback has
++         * returned, even when the result is taken before that: a title may
++         * read through what it took until the callback's end. Held from here,
++         * because the result can be taken as soon as it is stored below. */
++        else if (!defer)
++        {
++            held = op;
++            InterlockedIncrement( &op->ref );
++        }
+         TRACE( "operation %p completed for block %p, %Iu byte result, %s%s.\n",
+                op, async, required_size, drop ? "withdrawn" : "kept for its provider",
+                defer ? ", callback held until Begin returns" : "" );
+@@ -445,7 +454,8 @@
+      * the queue's dispatch mode -- by the route the operation began with,
+      * because once the result is stored the block is no longer ours to read. */
+     store_async_result( async, result, NULL, required_size );
+-    if (!defer) deliver_completion( &route, NULL );
++    if (!defer) deliver_completion( &route, held );
++    release_async_op( held );
+ }
+ 
+ static void async_op_invoke( struct x_async_op *op, XAsyncOp which, SIZE_T buffer_size, void *buffer )
+@@ -705,7 +715,7 @@
+     if (deliver)
+     {
+         TRACE( "delivering the held completion for block %p.\n", asyncBlock );
+-        deliver_completion( &op->route, op->cleanup_on_release ? op : NULL );
++        deliver_completion( &op->route, op );
+     }
+     release_async_op( op );
+     return S_OK;
+@@ -790,7 +800,6 @@
+ {
+     struct x_async_op *op;
+     void *payload = NULL;
+-    BOOL defer_cleanup;
+     HRESULT hr;
+ 
+     TRACE( "iface %p asyncBlock %p, identity %p, bufferSize %Iu, buffer %p, bufferUsed %p.\n",
+@@ -873,14 +882,13 @@
+         return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
+     }
+     list_remove( &op->entry );
+-    /* The provider may still be inside its Cancel, which can complete the
+-     * operation before it returns. Cleanup frees what that Cancel is using, so
+-     * it waits for whoever called Cancel to let go of the operation. */
+-    if ((defer_cleanup = op->canceling))
+-    {
+-        op->cleanup_async = *asyncBlock;
+-        op->cleanup_on_release = TRUE;
+-    }
++    /* Cleanup waits for everybody who still uses the operation, as in the GDK:
++     * a completion callback that has not returned (007 First Light closes its
++     * achievements result there and reads it afterwards), a Cancel or a DoWork
++     * that completed it from inside. The last one runs it, by then without the
++     * caller's block, which may be gone. */
++    op->cleanup_async = *asyncBlock;
++    op->cleanup_on_release = op->provider != NULL;
+     LeaveCriticalSection( &async_ops_cs );
+     TRACE( "operation %p withdrawn: its result is being taken from block %p.\n", op, asyncBlock );
+ 
+@@ -892,7 +900,6 @@
+     }
+     if (bufferUsed) *bufferUsed = op->required_size;
+ 
+-    if (!defer_cleanup) async_op_invoke( op, XAsyncOp_Cleanup, 0, NULL );
+     release_async_op( op );
+     return hr;
+ }
+--- a/dlls/xgameruntime/xuser.c
++++ b/dlls/xgameruntime/xuser.c
+@@ -1480,16 +1517,22 @@
+     return E_NOTIMPL;
+ }
+ 
++/* A title asks to be told when a controller changes its user, right before its sign-in (007 First Light). With one local
++ * user no controller ever does, so registering works and the callback is never called. */
+ static HRESULT WINAPI x_user_device_XUserRegisterForDeviceAssociationChanged( IXUserDeviceImpl2 *iface, XTaskQueueHandle queue, void *context, XUserDeviceAssociationChangedCallback *callback, XTaskQueueRegistrationToken *token )
+ {
+-    FIXME( "iface %p, queue %p, context %p, callback %p, token %p stub!\n", iface, queue, context, callback, token );
+-    return E_NOTIMPL;
++    static LONG64 next;
++
++    TRACE( "iface %p, queue %p, context %p, callback %p, token %p.\n", iface, queue, context, callback, token );
++    if (!callback || !token) return E_INVALIDARG;
++    token->token = InterlockedIncrement64( &next );
++    return S_OK;
+ }
+ 
+ static BOOLEAN WINAPI x_user_device_XUserUnregisterForDeviceAssociationChanged( IXUserDeviceImpl2 *iface, XTaskQueueRegistrationToken token, BOOLEAN wait )
+ {
+-    FIXME( "iface %p, token %p, wait %d stub!\n", iface, &token, wait );
+-    return FALSE;
++    TRACE( "iface %p, wait %d.\n", iface, wait );
++    return !!token.token;
+ }
+ 
+ /* The user's default voice chat devices: on Windows the PC's default communications devices. PlayFab Party registers for

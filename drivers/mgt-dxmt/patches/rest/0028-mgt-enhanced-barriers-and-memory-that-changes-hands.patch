@@ -1,0 +1,361 @@
+Enhanced barriers (ID3D12GraphicsCommandList7::Barrier; OPTIONS12 says yes, d3d12.enhancedBarriers). A barrier that hands memory from one resource to another, enhanced or aliasing, is noted with that memory instead of any memory, so a clear of a texture elsewhere still becomes its pass's load action (d3d12.preciseMemoryBarriers). 007 First Light stops at its start without enhanced barriers. For every game.
+
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -140,6 +140,10 @@
+     // (Metal can refuse memory it can't use as a buffer: then the buffer isn't made, rather than used with no memory)
+     if (pHeap && pHeap->host_memory && !buffer->current()->gpuAddress())
+       return E_INVALIDARG;
++    if (pHeap && !pHeap->host_memory)
++      place = {MemoryPlace::Placed, pHeap->heap.handle, Offset, Offset + placed_size};
++    else if (!pHeap && !(HeapFlags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)))
++      place = {MemoryPlace::Own};
+     device_->RegisterResidencyAndVA(buffer->current());
+     mem_kind_ = pHeap ? debug_stats::MkPlacedBuffer
+                       : pHeapProps->Type == D3D12_HEAP_TYPE_UPLOAD ? debug_stats::MkBufferUpload
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -442,7 +442,7 @@
+     // Once a barrier on any memory is noted, the others add nothing. (Not after a UAV barrier on no resource: rpopt
+     // 0x100 looks past those, at the barriers after them. Every other reader stops at it as before.)
+     if (encoder->barriers_tail && !encoder->barriers_tail->buffer &&
+-        !(encoder->barriers_tail->flags & kBarrierNoteNullUav) && encoder->type != EncoderType::Blit)
++        !(encoder->barriers_tail->flags & (kBarrierNoteNullUav | kBarrierNoteMemory)) && encoder->type != EncoderType::Blit)
+       return;
+     uint32_t position =
+         encoder->type == EncoderType::Blit ? static_cast<BlitEncoderData *>(encoder)->cmd_count : 0;
+@@ -465,7 +465,7 @@
+     if (!encoder)
+       return;
+     if (encoder->barriers_tail && !encoder->barriers_tail->buffer &&
+-        !(encoder->barriers_tail->flags & kBarrierNoteNullUav) && encoder->type != EncoderType::Blit)
++        !(encoder->barriers_tail->flags & (kBarrierNoteNullUav | kBarrierNoteMemory)) && encoder->type != EncoderType::Blit)
+       return;
+     uint32_t position =
+         encoder->type == EncoderType::Blit ? static_cast<BlitEncoderData *>(encoder)->cmd_count : 0;
+@@ -476,6 +476,18 @@
+     else
+       encoder->barriers = note;
+     encoder->barriers_tail = note;
++  }
++
++  // MGT: notes a barrier that hands over the memory at `place`, with the encoder it follows, like NoteBarrier.
++  void
++  NoteMemoryBarrier(const MemoryPlace &place) {
++    EncoderData *encoder = encoder_current ? encoder_current : encoder_last;
++    if (!encoder)
++      return;
++    auto before = encoder->barriers_tail;
++    NoteBarrier(0, kBarrierNoteMemory);
++    if (encoder->barriers_tail != before)
++      encoder->barriers_tail->place = place;
+   }
+ 
+   ComputeEncoderData *
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -57,10 +57,14 @@
+   // A transition or UAV barrier on a texture resource: its dxmt::Texture (rpopt 0x20, see ClearTargetLater in
+   // d3d12_command_queue.cpp). Null for the others.
+   const void *texture;
++  // MGT: with kBarrierNoteMemory (and `buffer` 0, so whoever doesn't look here takes it for any memory): the memory
++  // that changes hands, and nothing else.
++  MemoryPlace place{};
+ };
+ constexpr uint64_t kTextureBarrierNote = ~uint64_t(0);
+ constexpr uint32_t kBarrierNoteNullUav = 1;
+ constexpr uint32_t kBarrierNoteToTarget = 2;
++constexpr uint32_t kBarrierNoteMemory = 4; // MGT
+ 
+ class MTLD3D12Resource;
+ class MTLD3D12RootSignature;
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2338,7 +2389,14 @@
+         break;
+       default:
+         // Aliasing, or a type this doesn't know: may concern any memory.
+-        allocator_->NoteBarrier(0);
++        // MGT: an aliasing barrier that names both resources concerns their memory only
++        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING && barrier.Aliasing.pResourceBefore &&
++            barrier.Aliasing.pResourceAfter) {
++          NoteMemoryOf(barrier.Aliasing.pResourceBefore);
++          NoteMemoryOf(barrier.Aliasing.pResourceAfter);
++        } else {
++          allocator_->NoteBarrier(0);
++        }
+         // MGT: a custom pass without work of its own is where the queue settles the caches of memory with two addresses
+         // (SettleAliases); one is enough for barriers with no pass between them
+         if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING &&
+@@ -4170,17 +4228,114 @@
+     }
+   }
+ 
+-  /* ID3D12GraphicsCommandList7: enhanced barriers are reported as not supported (OPTIONS12). Resource state is not
+-     tracked by this library (legacy ResourceBarrier is a no-op too), so ignoring them is the same. */
++  /* ID3D12GraphicsCommandList7, MGT: enhanced barriers (OPTIONS12, d3d12.enhancedBarriers). As with ResourceBarrier every
++     pass waits for the ones before it, and layouts mean nothing to Metal; what is kept is the same: which resource a
++     barrier names, a memory barrier inside a concurrent compute pass, the end of a pass that streams vertices out, and
++     memory that changes hands between resources. There is no aliasing barrier here: a resource gives its memory up with
++     "no access" after, and takes it over with "no access" or an undefined layout before. */
+   void STDMETHODCALLTYPE
+   Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+-    // Noted as concerning any memory, so no copy is moved past one; a memory barrier in a concurrent compute pass.
+-    if (NumBarrierGroups) {
+-      if (ray_batch_)
+-        ray_batch_->commands.back().barrier_after = true;
+-      allocator_->NoteBarrier(0);
+-      ComputePassBarrier();
++    if (!NumBarrierGroups || !pBarrierGroups)
++      return;
++    bool any = false, streamed = false, aliased = false;
++    auto hands_over = [](const auto &barrier) {
++      return ((barrier.AccessBefore | barrier.AccessAfter) & D3D12_BARRIER_ACCESS_NO_ACCESS) != 0;
++    };
++    auto look = [&](const auto &barrier) {
++      any = true;
++      // (common access: whatever the resource allows, so stream output too)
++      if (barrier.SyncBefore != D3D12_BARRIER_SYNC_NONE &&
++          (barrier.AccessBefore == D3D12_BARRIER_ACCESS_COMMON ||
++           (barrier.AccessBefore & D3D12_BARRIER_ACCESS_STREAM_OUTPUT)))
++        streamed = true;
++      return hands_over(barrier);
++    };
++    auto note = [&](ID3D12Resource *resource, bool to_target) {
++      auto impl = static_cast<MTLD3D12Resource *>(resource);
++      if (!impl)
++        allocator_->NoteBarrier(0);
++      else if (impl->buffer && impl->buffer->current())
++        allocator_->NoteBarrier(impl->buffer->current()->buffer().handle);
++      else if (impl->texture)
++        allocator_->NoteTextureBarrier(impl->texture.ptr(), to_target ? kBarrierNoteToTarget : 0);
++      else
++        allocator_->NoteBarrier(0);
++    };
++    // First what they say together: the pass being recorded may have to end before they are noted.
++    for (UINT32 g = 0; g < NumBarrierGroups; g++) {
++      auto &group = pBarrierGroups[g];
++      debug_stats::Add(debug_stats::Barriers, group.NumBarriers);
++      for (UINT32 i = 0; i < group.NumBarriers; i++) {
++        if (group.Type == D3D12_BARRIER_TYPE_GLOBAL)
++          aliased |= look(group.pGlobalBarriers[i]);
++        else if (group.Type == D3D12_BARRIER_TYPE_BUFFER)
++          aliased |= look(group.pBufferBarriers[i]);
++        else if (group.Type == D3D12_BARRIER_TYPE_TEXTURE)
++          aliased |= look(group.pTextureBarriers[i]) ||
++                     group.pTextureBarriers[i].LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED;
++      }
+     }
++    if (!any)
++      return;
++    if (ray_batch_)
++      ray_batch_->commands.back().barrier_after = true;
++    ComputePassBarrier();
++    if (streamed && list_current_encoder_type_ == EncoderType::Render &&
++        static_cast<RenderEncoderData *>(allocator_->encoder_current)->stream_output)
++      EndCommandListPass();
++    for (UINT32 g = 0; g < NumBarrierGroups; g++) {
++      auto &group = pBarrierGroups[g];
++      for (UINT32 i = 0; i < group.NumBarriers; i++) {
++        if (group.Type == D3D12_BARRIER_TYPE_TEXTURE) {
++          auto &barrier = group.pTextureBarriers[i];
++          if (hands_over(barrier) || barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED) {
++            NoteMemoryOf(barrier.pResource);
++            continue;
++          }
++          constexpr UINT kTargetAccess = D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE |
++                                         D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ;
++          const bool target_layout = barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_RENDER_TARGET ||
++                                     barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE ||
++                                     barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ;
++          note(barrier.pResource, target_layout && barrier.AccessAfter != 0 && !(UINT(barrier.AccessAfter) & ~kTargetAccess));
++        } else if (group.Type == D3D12_BARRIER_TYPE_BUFFER) {
++          if (hands_over(group.pBufferBarriers[i]))
++            NoteMemoryOf(group.pBufferBarriers[i].pResource);
++          else
++            note(group.pBufferBarriers[i].pResource, false);
++        } else {
++          // unordered access to unordered access is what a UAV barrier on no resource says
++          const bool uav = group.Type == D3D12_BARRIER_TYPE_GLOBAL &&
++                           group.pGlobalBarriers[i].AccessBefore == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS &&
++                           group.pGlobalBarriers[i].AccessAfter == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
++          allocator_->NoteBarrier(0, uav ? kBarrierNoteNullUav : 0);
++        }
++      }
++    }
++    if (aliased && device_->reserved_buffers.load(std::memory_order_acquire)) { // as in ResourceBarrier
++      EndCommandListPass();
++      auto last = allocator_->encoder_last;
++      if (!last || last->type != EncoderType::Custom || static_cast<CustomEncoderData *>(last)->encode)
++        EncodeCustom(nullptr);
++    }
++  }
++
++  // Notes that a resource gives its memory up or takes it over: that memory for a placed one, the resource itself for
++  // one whose memory is its own, any memory where that isn't known. d3d12.preciseMemoryBarriers=False: always any.
++  void
++  NoteMemoryOf(ID3D12Resource *resource) {
++    static const bool precise = Config::getInstance().getOption<bool>("d3d12.preciseMemoryBarriers", true);
++    auto impl = static_cast<MTLD3D12Resource *>(resource);
++    if (!precise || !impl || impl->place.kind == MemoryPlace::Unknown)
++      allocator_->NoteBarrier(0);
++    else if (impl->place.kind == MemoryPlace::Placed)
++      allocator_->NoteMemoryBarrier(impl->place);
++    else if (impl->buffer && impl->buffer->current())
++      allocator_->NoteBarrier(impl->buffer->current()->buffer().handle);
++    else if (impl->texture)
++      allocator_->NoteTextureBarrier(impl->texture.ptr());
++    else
++      allocator_->NoteBarrier(0);
+   }
+ };
+ 
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -1142,10 +1142,14 @@
+   // Whether a barrier noted on the encoder may concern any memory (aliasing, UAV on no resource, enhanced barriers).
+   // `past_null_uav` (rpopt 0x100): a UAV barrier on no resource doesn't count (it orders unordered access only, which
+   // the callers' clears and buffer copies aren't).
++  // MGT: `cleared` (the memory of a clear that is to move past the barriers): one that hands over other memory doesn't
++  // count. Nothing in between can touch the clear's memory without a barrier that hands over that memory; what moves
++  // past the barrier is the clear alone, which writes nothing else.
+   static bool
+-  HasAnyMemoryBarrier(const EncoderData *encoder, bool past_null_uav = false) {
++  HasAnyMemoryBarrier(const EncoderData *encoder, bool past_null_uav = false, const MemoryPlace *cleared = nullptr) {
+     for (auto note = encoder->barriers; note; note = note->next)
+-      if (!note->buffer && !(past_null_uav && (note->flags & kBarrierNoteNullUav)))
++      if (!note->buffer && !(past_null_uav && (note->flags & kBarrierNoteNullUav)) &&
++          !(cleared && (note->flags & kBarrierNoteMemory) && !note->place.MayShare(*cleared)))
+         return true;
+     return false;
+   }
+@@ -1199,19 +1203,19 @@
+ 
+   static EncoderData *
+   NextPassPastCopies(EncoderData *after, const ExecutedList *lists, unsigned List, unsigned Count, bool &crossed,
+-                     bool past_null_uav = false) {
++                     bool past_null_uav = false, const MemoryPlace *cleared = nullptr) {
+     crossed = false;
+-    bool any_memory = HasAnyMemoryBarrier(after, past_null_uav);
++    bool any_memory = HasAnyMemoryBarrier(after, past_null_uav, cleared);
+     EncoderData *next = after->next;
+     for (;;) {
+       for (; next; next = next->next) {
+         if (next->type == EncoderType::Null || next->type == EncoderType::Clear) {
+-          any_memory = any_memory || HasAnyMemoryBarrier(next, past_null_uav);
++          any_memory = any_memory || HasAnyMemoryBarrier(next, past_null_uav, cleared);
+           continue;
+         }
+         if (next->type == EncoderType::Blit && OnlyBufferCopies(static_cast<const BlitEncoderData *>(next))) {
+           crossed = true;
+-          any_memory = any_memory || HasAnyMemoryBarrier(next, past_null_uav);
++          any_memory = any_memory || HasAnyMemoryBarrier(next, past_null_uav, cleared);
+           continue;
+         }
+         break;
+@@ -2148,6 +2152,12 @@
+     return view->allocation->descriptor;
+   }
+ 
++  // MGT: where the memory of a view's texture is; null if unknown.
++  static const MemoryPlace *
++  PlaceOf(const TextureViewRef &view) {
++    return view && view->allocation ? &view->allocation->place : nullptr;
++  }
++
+   // Whether a render pass has an attachment (or resolve attachment) of `resource`, any view of it.
+   static bool
+   RendersTo(const RenderEncoderData *pass, const void *resource) {
+@@ -2216,6 +2226,9 @@
+             why = ClearLater::KeptBarrierNullUav;
+             return nullptr;
+           }
++          if (auto place = PlaceOf(clear->attachment);
++              place && (note->flags & kBarrierNoteMemory) && !note->place.MayShare(*place))
++            continue; // MGT: other memory changes hands (see HasAnyMemoryBarrier)
+           why = ClearLater::KeptBarrierAnyMemory;
+           return nullptr;
+         }
+@@ -3140,7 +3153,8 @@
+         return nullptr;
+       EncoderData *next = (rp_opt & debug_stats::RpOptFoldPastCopies)
+                               ? NextPassPastCopies(at, lists, list, Count, past_copies,
+-                                                   (rp_opt & debug_stats::RpOptClearPastBarriers) != 0)
++                                                   (rp_opt & debug_stats::RpOptClearPastBarriers) != 0,
++                                                   PlaceOf(clear->attachment))
+                               : NextPass(at, lists, list, Count);
+       if (ClearFoldsInto(clear, next))
+         return next;
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -660,7 +660,9 @@
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12 *>(pFeatureData);
+       out->RelaxedFormatCastingSupported = FALSE;
+-      out->EnhancedBarriersSupported = FALSE;
++      // MGT: ID3D12GraphicsCommandList7::Barrier. Games of 2026 that need D3DMetal 4 may stop without them.
++      static const bool enhanced = Config::getInstance().getOption<bool>("d3d12.enhancedBarriers", true);
++      out->EnhancedBarriersSupported = enhanced ? TRUE : FALSE;
+       out->MSPrimitivesPipelineStatisticIncludesCulledPrimitives = D3D12_TRI_STATE_FALSE;
+       return S_OK;
+     }
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -103,6 +123,8 @@
+ 
+   Rc<Texture> texture;
+   Rc<Buffer> buffer;
++  // MGT: for barriers that hand its memory over (a texture's allocation has the same)
++  MemoryPlace place;
+   // The memory it holds, for ID3D12Device::Evict's accounting.
+   uint64_t pageable_bytes = 0;
+   // A buffer that may have versions (see d3d12_buffer_versions.hpp), else null. Owned by the buffer.
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -498,6 +498,11 @@
+       texture->rename(texture->allocate(flags));
+       device_->RegisterResidency(texture->current()->texture());
+     }
++    if (pHeap)
++      place = {MemoryPlace::Placed, pHeap->heap.handle, HeapOffset, HeapOffset + size_and_align.size};
++    else if (!(HeapFlags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)))
++      place = {MemoryPlace::Own};
++    texture->current()->place = place;
+ #if ALLOY_ENGINE_DEBUG
+     if (!texture->current()->texture())
+       debug_stats::Once(5, str::format("TEXTURE NOT MADE: format ", (int)desc_.Format, " flags ", (int)desc_.Flags,
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -146,6 +146,24 @@
+   }
+ };
+ 
++// MGT: where a resource's memory is, for barriers that hand memory from one resource to another: its own (shared with
++// no other resource), a stretch of a heap, or not known (sparse, shared with another process, a swapchain's).
++struct MemoryPlace {
++  enum Kind : uint32_t { Unknown, Own, Placed };
++  Kind kind = Unknown;
++  uint64_t heap = 0, begin = 0, end = 0;
++
++  // Whether the two may hold the same bytes.
++  bool
++  MayShare(const MemoryPlace &other) const {
++    if (kind == Own || other.kind == Own)
++      return false;
++    if (kind == Unknown || other.kind == Unknown)
++      return true;
++    return heap == other.heap && begin < other.end && other.begin < end;
++  }
++};
++
+ class TextureAllocation final : public Allocation {
+   friend class Texture;
+   friend class TextureView;
+@@ -170,6 +188,7 @@
+   void *mappedMemory;
+   uint64_t gpuResourceID;
+   mach_port_t machPort;
++  MemoryPlace place; // MGT
+   small_vector<GenericAccessTracker, 1> fenceTrackers;
+ 
+ private:

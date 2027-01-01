@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 16 Dec 2026 18:00:00 +0300
+Subject: [PATCH] mgt kernelbase: MGT_BATTLENET_WINE, an old PAGE_WRITECOPY reads back as PAGE_READWRITE
+
+VirtualProtect reports an old PAGE_WRITECOPY as PAGE_READWRITE when MGT_BATTLENET_WINE=1, which MGT Launcher sets for
+Battle.net's setup. After wine-staging ntdll-WRITECOPY 0010 (Fabian Maurer, 2023-12-21) and 0011 (Aida Jonikienė,
+2024-07-26, a NULL old_prot), LGPL-2.1-or-later. Battle.net's sign-in page renderer stops at libcef+0x16d00e1 without
+it (WineHQ bugs 56486, 59631, 59839). Not exact Windows behaviour, so only behind the switch (it was Battle.net's own
+Wine pack patch 0002, which was built into the 32-bit kernelbase only). Only the 32-bit build has it: in the 64-bit
+build it reached Battle.net's 64-bit games too, and D2R and Overwatch ended at their start (debug 850). Without the
+variable, and in 64-bit programs, VirtualProtect is upstream's.
+---
+ dlls/kernelbase/memory.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+index 2ce2dca..05487de 100644
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -551,9 +551,31 @@ BOOL WINAPI DECLSPEC_HOTPATCH  VirtualLock( void *addr, SIZE_T size )
+ /***********************************************************************
+  *             VirtualProtect   (kernelbase.@)
+  */
++#ifdef __i386__
++/* MGT_BATTLENET_WINE=1 (MGT Launcher, Battle.net's setup): an old PAGE_WRITECOPY reads back as PAGE_READWRITE, as in
++ * wine-staging's ntdll-WRITECOPY 0010 and 0011. Not exact Windows behaviour, so only there and only for 32-bit programs:
++ * Battle.net's sign-in page renderer (32-bit) stops without it, and a 64-bit game in the setup must get Windows' answer
++ * (D2R and Overwatch ended at their start when it reached them, debug 850). */
++static BOOL mgt_battlenet_wine(void)
++{
++    static LONG on = -1;
++    if (on < 0)
++    {
++        WCHAR value[4];
++        DWORD len = GetEnvironmentVariableW( L"MGT_BATTLENET_WINE", value, ARRAY_SIZE(value) );
++        on = (len == 1 && value[0] == '1');
++    }
++    return on;
++}
++#endif
++
+ BOOL WINAPI DECLSPEC_HOTPATCH VirtualProtect( void *addr, SIZE_T size, DWORD new_prot, DWORD *old_prot )
+ {
+-    return VirtualProtectEx( GetCurrentProcess(), addr, size, new_prot, old_prot );
++    BOOL ret = VirtualProtectEx( GetCurrentProcess(), addr, size, new_prot, old_prot );
++#ifdef __i386__
++    if (old_prot && *old_prot == PAGE_WRITECOPY && mgt_battlenet_wine()) *old_prot = PAGE_READWRITE;
++#endif
++    return ret;
+ }
+ 
+ 

@@ -1,0 +1,26 @@
+Ray tracing shaders that pick a resource out of an array while they run.
+
+diff --git a/src/airconv/dxil_converter_rayshader.cpp b/src/airconv/dxil_converter_rayshader.cpp
+index 43892c8..8e77ace 100644
+--- a/src/airconv/dxil_converter_rayshader.cpp
++++ b/src/airconv/dxil_converter_rayshader.cpp
+@@ -15,6 +15,7 @@
+ #include "nt/air_builder.hpp"
+ #include "nt/dxil_constants.hpp"
+ #include "nt/dxil_converter_base.hpp"
++#include "llvm/Transforms/Utils/Local.h"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/InstIterator.h"
+ #include "llvm/IR/Instructions.h"
+@@ -276,8 +277,9 @@ LowerHandles(Function &function, uint32_t first_id) {
+       return unsupported("dxil: a library's resource variable has no range");
+     call->replaceAllUsesWith(handle);
+     call->eraseFromParent();
+-    if (load->use_empty())
+-      load->eraseFromParent();
++    // MGT: with its load, the address of an array's element goes too: left behind, it would still name the variable,
++    // which is nothing the converter can map
++    RecursivelyDeleteTriviallyDeadInstructions(load);
+   }
+   return Error::success();
+ }

@@ -1,0 +1,98 @@
+From: MacGameTest
+Subject: [PATCH] win32u: MGT_KEEP_MINIMIZED=1, a minimized window is restored by SC_RESTORE only from the Mac
+
+A program with MGT_KEEP_MINIMIZED=1 (MGT Launcher gives it to a store launcher's own programs) keeps a minimized
+window minimized when a program sends or posts it WM_SYSCOMMAND SC_RESTORE, while the file mgt-keep-minimized is in
+its setup (WINEPREFIX; MGT Launcher makes and removes it with the tab's switch "Minimize launcher for games", so a
+change applies at once; without WINEPREFIX the variable alone decides). The restore the Mac asks for (a click on the
+window in the Dock: the driver's WINDOW_DID_UNMINIMIZE, delivered while the driver processes its events on that
+thread) is carried out as before; ShowWindow and minimizing are not changed. Rockstar Games Launcher: Launcher.exe
+sends SC_RESTORE to its minimized main window (SocialClubHelper.exe) at every game start and end (traced
+2026-11-28). Without the variable nothing changes. Tested without a game.
+---
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -24,13 +24,47 @@
+ #pragma makedep unix
+ #endif
+ 
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
+ #include "ntgdi_private.h"
+ #include "ntuser_private.h"
+ #include "wine/server.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(win);
+ 
++extern __thread int mgt_in_driver_events;
+ 
++/* MGT (wine-rockstar 0004): MGT_KEEP_MINIMIZED=1 in a program's environment (set by MGT Launcher for a store
++   launcher's own programs) and the file mgt-keep-minimized in its setup (WINEPREFIX; MGT Launcher makes and removes
++   it with the tab's switch, so a change applies at once): a minimized window of it is restored by the restore command
++   (SC_RESTORE) only when the Mac asks for it (the user's click in the Dock, delivered by the driver), not when a
++   program sends or posts the command. The Rockstar Games Launcher sends it to its minimized main window whenever a
++   game starts or ends. Without WINEPREFIX the variable alone decides. */
++static BOOL mgt_keep_minimized(void)
++{
++    static int launcher_program = -1;
++    const char *prefix;
++    struct stat st;
++    char *path;
++    BOOL on;
++
++    if (launcher_program == -1)
++    {
++        const char *value = getenv( "MGT_KEEP_MINIMIZED" );
++        launcher_program = value && !strcmp( value, "1" );
++    }
++    if (!launcher_program) return FALSE;
++    if (!(prefix = getenv( "WINEPREFIX" )) || !*prefix) return TRUE;
++    if (!(path = malloc( strlen( prefix ) + sizeof("/mgt-keep-minimized") ))) return TRUE;
++    strcpy( path, prefix );
++    strcat( path, "/mgt-keep-minimized" );
++    on = !stat( path, &st );
++    free( path );
++    return on;
++}
++
++
+ #define DRAG_FILE  0x454c4946
+ 
+ /* bits in the dwKeyData */
+@@ -1022,6 +1056,11 @@
+         break;
+ 
+     case SC_RESTORE:
++        if (is_iconic( hwnd ) && !mgt_in_driver_events && mgt_keep_minimized())
++        {
++            TRACE( "MGT_KEEP_MINIMIZED: %p stays minimized (the restore did not come from the Mac)\n", hwnd );
++            break;
++        }
+         if (is_iconic( hwnd )) NtUserShowOwnedPopups( hwnd, TRUE );
+         NtUserShowWindow( hwnd, SW_RESTORE );
+         break;
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -3389,11 +3389,20 @@
+     return signaled;
+ }
+ 
++/* MGT (wine-rockstar 0004): nonzero while the user driver delivers its own events on this thread. A restore the
++   user asks for on the Mac (a click on a minimized window in the Dock) arrives this way; see handle_sys_command. */
++__thread int mgt_in_driver_events;
++
+ static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT changed_mask )
+ {
+     BOOL drained = FALSE;
+ 
+-    if (check_internal_bits( QS_DRIVER )) drained = user_driver->pProcessEvents( events_mask );
++    if (check_internal_bits( QS_DRIVER ))
++    {
++        mgt_in_driver_events++;
++        drained = user_driver->pProcessEvents( events_mask );
++        mgt_in_driver_events--;
++    }
+ 
+     if (drained || !check_queue_masks( wake_mask, changed_mask ))
+     {

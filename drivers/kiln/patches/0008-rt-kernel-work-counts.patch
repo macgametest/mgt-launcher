@@ -1,0 +1,79 @@
+idtech-metal: count the ray tracing kernel's work (RT_RN_RT_TIME=1) (MGT)
+
+With the timing on, each trace gets six counters the kernel adds to (rtconv.cpp: rays, candidate triangles, any hit
+calls, those ignored, closest hits, misses); they are summed when the command buffer is done and logged with the
+GPU time, per ray. RtCtx gains the counters' address (0 when off, and the kernel then counts nothing).
+
+diff -ru a/src/render/rn_rt.m b/src/render/rn_rt.m
+--- a/src/render/rn_rt.m	2026-12-08 19:23:46
++++ b/src/render/rn_rt.m	2026-12-08 19:23:59
+@@ -202,6 +202,13 @@
+ static _Atomic uint32_t rt_t_next;
+ static _Atomic uint64_t rt_t_ns[RT_T_N], rt_t_n[RT_T_N];
+ static _Atomic int rt_t_on = -1;
++// the trace kernel's work (rtconv.cpp: rays, candidates, any hit calls, those ignored, closest hits, misses): six
++// counters per trace in a ring the kernel adds to, read when the command buffer is done
++#define RT_S_N 6
++#define RT_S_SLOTS 4096
++static id<MTLBuffer> rt_s_buf;
++static _Atomic uint32_t rt_s_next;
++static _Atomic uint64_t rt_s_sum[RT_S_N];
+ static bool rt_time_on(void) {
+     int on = rt_t_on;
+     if (on >= 0) return on;
+@@ -255,6 +262,24 @@
+     }];
+     return e ? RN_RETAIN(e) : NULL;
+ }
++// a trace's counters (zeroed), added to the sums when cb is done; 0 when timing is off
++static uint64_t rt_stats_slot(void *cb) {
++    if (rn_m4 || !rt_time_on()) return 0;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        rt_s_buf = [dev() newBufferWithLength:RT_S_SLOTS * RT_S_N * 4 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
++        rn_resident((__bridge void *)rt_s_buf, true); rn_resident_commit();
++    });
++    if (!rt_s_buf) return 0;
++    uint32_t k = rt_s_next++ % RT_S_SLOTS;
++    uint32_t *c = (uint32_t *)rt_s_buf.contents + k * RT_S_N;
++    memset(c, 0, RT_S_N * 4);
++    [RN_OBJ(id<MTLCommandBuffer>, cb) addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        (void)done;
++        for (int i = 0; i < RT_S_N; i++) rt_s_sum[i] += c[i];
++    }];
++    return rt_s_buf.gpuAddress + (uint64_t)k * RT_S_N * 4;
++}
+ // the sums since the last call, per frame over `frames` (0: in all), then cleared
+ void rn_rt_time_report(unsigned frames) {
+     if (rt_t_on != 1) return;
+@@ -265,6 +290,11 @@
+            "traces %.2f ms (%.1f)\n", frames ? "per frame" : "since the last report", all / f / 1e6,
+            ns[RT_T_BUILD] / f / 1e6, n[RT_T_BUILD] / f, ns[RT_T_INST] / f / 1e6, ns[RT_T_COPY] / f / 1e6,
+            ns[RT_T_TRACE] / f / 1e6, n[RT_T_TRACE] / f);
++    uint64_t w[RT_S_N]; for (int i = 0; i < RT_S_N; i++) w[i] = atomic_exchange(&rt_s_sum[i], 0);
++    double r = w[0] ? (double)w[0] : 1;
++    RN_LOG("rt: kernel work %s: %.3f M rays; per ray %.2f candidates, %.2f any hit calls (%.0f %% of them ignored), "
++           "%.2f closest hits, %.2f misses; %.1f ns of trace time per ray\n", frames ? "per frame" : "since the last report",
++           w[0] / f / 1e6, w[1] / r, w[2] / r, w[2] ? 100.0 * w[3] / w[2] : 0.0, w[4] / r, w[5] / r, w[0] ? ns[RT_T_TRACE] / r : 0.0);
+ }
+ static uint64_t rt_empty_rid;   // the empty structure instances of no structure get
+ static uint64_t rid_of(void *mtl) { return mtl ? RN_OBJ(id<MTLAccelerationStructure>, mtl).gpuResourceID._impl : 0; }
+@@ -987,7 +1017,7 @@
+ //   buffer 1   RtCtx: the table regions, the launch size
+ //   buffer 2   the pipeline's groups: {closest hit, any hit, general} module indices
+ uint64_t rn_rt_set(void *enc, const RnShaderInfo *si, uint32_t s, RnSet *set);   // rn_draw.m
+-typedef struct RtCtx { uint64_t raygen, miss, miss_stride, hit, hit_stride; uint32_t size_x, size_y, size_z, ngroup; } RtCtx;   // rt.metal's
++typedef struct RtCtx { uint64_t raygen, miss, miss_stride, hit, hit_stride; uint32_t size_x, size_y, size_z, ngroup; uint64_t stats; } RtCtx;   // rt.metal's
+ 
+ // the pipeline's group table for rt.metal: per group {closest hit, any hit, general, 0} module indices, -1 none
+ static id<MTLBuffer> group_table(RnRtPipeline *rp) {
+@@ -1065,7 +1095,8 @@
+             for (uint32_t s = 0; si && s < 7; s++) slots[k * 8 + s] = rn_rt_set((__bridge void *)e, si, s, cmd->rt_sets[s]);
+         }
+         id<MTLBuffer> ring = (__bridge id<MTLBuffer>)rn_ring_buffer();
+-        RtCtx ctx = {rg->deviceAddress, ms ? ms->deviceAddress : 0, ms ? ms->stride : 0, ht ? ht->deviceAddress : 0, ht ? ht->stride : 0, w, h, d, rp->ngroup};
++        RtCtx ctx = {rg->deviceAddress, ms ? ms->deviceAddress : 0, ms ? ms->stride : 0, ht ? ht->deviceAddress : 0, ht ? ht->stride : 0, w, h, d, rp->ngroup,
++                     timed ? rt_stats_slot(cmd->mtl) : 0};
+         [e setComputePipelineState:pso];
+         rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, ring, table - ring.gpuAddress, 0);
+         rn_bind_bytes((__bridge void *)e, cmd->at, RN_COMP, &ctx, sizeof ctx, 1);

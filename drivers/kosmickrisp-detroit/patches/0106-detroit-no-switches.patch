@@ -1,0 +1,55 @@
+diff --git a/src/kosmickrisp/vulkan/kk_perf.c b/src/kosmickrisp/vulkan/kk_perf.c
+index b41e2b3..7d39da5 100644
+--- a/src/kosmickrisp/vulkan/kk_perf.c
++++ b/src/kosmickrisp/vulkan/kk_perf.c
+@@ -35,13 +35,9 @@ kk_perf_now(void)
+ static void
+ kk_perf_setup(void)
+ {
+-   const char *plain = getenv("MGT_KK_PLAIN_MAP");
+-   kk_plain_map_value = !plain || !plain[0] || plain[0] != '0';
+-   const char *light = getenv("MGT_KK_LIGHT_BARRIER");
+-   kk_light_barrier_value = !light || !light[0] || light[0] != '0';
+-   const char *batch = getenv("MGT_KK_BATCH_SUBMIT");
+-   long batch_size = batch ? strtol(batch, NULL, 10) : 0;
+-   kk_batch_submit_value = batch_size > 1 ? (uint32_t)batch_size : 0u;
++   kk_plain_map_value = 1;
++   kk_light_barrier_value = 1;
++   kk_batch_submit_value = 0u;
+ 
+    const char *where = getenv("KK_DETROIT_PERF");
+    if (!where || !where[0] || !strcmp(where, "0"))
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index b8ab9c6..7c17503 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -546,11 +546,7 @@ kk_get_device_properties(
+    *properties = (struct vk_properties){
+       .apiVersion = kk_get_vk_version(),
+       .driverVersion = vk_get_driver_version(),
+-      /* MGT Detroit: MGT_KK_VENDOR_ID, the vendor the game is told. */
+-      .vendorID = getenv("MGT_KK_VENDOR_ID")
+-                     ? (uint32_t)strtoul(getenv("MGT_KK_VENDOR_ID"), NULL, 0)
+-                  : instance->force_vk_vendor != 0 ? instance->force_vk_vendor
+-                                                   : 0x10de,
++      .vendorID = 0x10de,
+       .deviceID = 100,
+       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+ 
+@@ -964,14 +960,8 @@ kk_get_device_properties(
+    snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "KosmicKrisp");
+    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+-   /* MGT Detroit: MGT_KK_DRIVER_INFO and MGT_KK_DRIVER_ID, the driver the
+-    * game is told (it reads the info text as a version number). */
+-   snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "%s",
+-            getenv("MGT_KK_DRIVER_INFO") ? getenv("MGT_KK_DRIVER_INFO") : "472.12");
+-   properties->driverID =
+-      getenv("MGT_KK_DRIVER_ID")
+-         ? (VkDriverId)strtoul(getenv("MGT_KK_DRIVER_ID"), NULL, 0)
+-         : VK_DRIVER_ID_NVIDIA_PROPRIETARY;
++   snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "472.12");
++   properties->driverID = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+ }
+ 
+ static void

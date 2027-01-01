@@ -1,0 +1,20 @@
+Kiln: an instance's custom index reaches the shaders beside its hit group offset
+
+Metal gives an instance one 32-bit user id, and the instance conversion put the hit group offset there (the custom
+index was dropped: no DOOM Eternal shader read it). Ray queries read the user id as the custom index, so they got the
+hit group offset instead. Now the user id holds the custom index in bits 0-23 and the hit group offset's low 8 bits
+in 24-31 (an offset over 255 wraps); Kiln's converter and ray tracing runtime take them apart (DOOM: The Dark Ages'
+ray queries read both, 2026-12-10).
+
+--- a/src/render/rn_rt.m
++++ b/src/render/rn_rt.m
+@@ -975,7 +975,8 @@
+ "    for (int c = 0; c < 4; c++) dst[i].col[c] = packed_float3(s.m[c], s.m[4 + c], s.m[8 + c]);\n"
+ "    dst[i].options = (s.sbt_flags >> 24) & 15u;\n"   // cull disable, front counter-clockwise, force opaque, force non-opaque: the same bits
+ "    dst[i].ifto = 0u;\n"
+-"    dst[i].user = s.sbt_flags & 0xffffffu;\n"        // the hit group offset (rt.metal's rt_trace; no shader reads the custom index)
++"    dst[i].user = (s.ci_mask & 0xffffffu) | (s.sbt_flags << 24);\n"   // (MGT) the custom index in bits 0-23 (InstanceCustomIndex), the hit
++                                                                        // group offset's low 8 bits in 24-31 (rtconv.cpp's rt_hit_record)
+ "    ulong rid = empty;\n"
+ "    bool found = s.ref != 0ul && (find(own, nown, s.ref, rid) || find(refs, nref, s.ref, rid));\n"
+ "    dst[i].as = rid;\n"

@@ -1,0 +1,111 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: Ordinary memory, not write-combined, for the buffers and textures a program maps and writes
+
+Dynamic buffers, dynamic textures and dynamic linear textures were asked of Metal with
+MTLResourceCPUCacheModeWriteCombined (BufferAllocationFlag/TextureAllocationFlag::CpuWriteCombined). x86 code that
+is translated without the processor's own memory ordering (FEX on Apple silicon, our path) stores through ordered
+instructions (STLUR), and one such store into write-combined memory takes about 130 ns where it takes 0.5 ns into
+ordinary memory: a test program (native, M5 Pro: the same loop into malloc memory, a Metal shared
+buffer and a write-combined one, with plain and ordered stores; only "ordered store" x "write-combined" is slow,
+132 ns a pixel). Plain stores cost the same in both kinds of memory.
+Metro Last Light Redux's 2026 update converts each decoded 1920x1080 film frame into a mapped dynamic texture with
+its own loop, a 4-byte store a pixel: 294 ms a frame, 3-4 frames a second (read with lldb on a run of the game:
+`stlur w2, [x6]` into an "IOAccelerator" region).
+Turning FEX's memory ordering off made the films run at speed and the games crash; this takes the cost away at the
+memory instead. The cost is not the game's: every scalar store a translated program makes into mapped memory paid it.
+Under Rosetta-style x86 Wine the hardware orders memory, no STLUR is written and write-combined memory costs nothing,
+which is why it went unnoticed.
+
+The flags stay; the four places that turn them into a Metal option ask MapMemoryWriteCombined() first, which is
+false unless MULLION_WRITE_COMBINED=1 (an off switch for comparisons).
+Test without a game: the game's loop into ordinary memory, a
+mapped dynamic texture and a mapped dynamic buffer, under FEX.
+---
+diff --git a/src/mullion/mullion_buffer.cpp b/src/mullion/mullion_buffer.cpp
+index c6995244d19bc6a86bab7350c65ee3b8a524eae2..7543415625fe70e4195856522499e1506db1eb55 100644
+--- a/src/mullion/mullion_buffer.cpp
++++ b/src/mullion/mullion_buffer.cpp
+@@ -21,6 +21,7 @@
+ #include "mullion_diag.hpp"
+ #include "mullion_format.hpp"
+ #include "thread.hpp"
++#include "util_env.hpp"
+ #include "util_likely.hpp"
+ #include "util_math.hpp"
+ #include "wsi_platform.hpp"
+@@ -235,10 +236,16 @@ Buffer::createView(BufferViewDescriptor const &descriptor) {
+   return BufferViewKey(i, std::nullopt);;
+ }
+ 
++bool
++MapMemoryWriteCombined() {
++  static const bool wanted = env::getEnvVar("MULLION_WRITE_COMBINED") == "1";
++  return wanted;
++}
++
+ Rc<BufferAllocation>
+ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_ptr<void> memory) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+-  if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(BufferAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(BufferAllocationFlag::CpuInvisible)) {
+@@ -257,7 +264,7 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_
+ Rc<BufferAllocation>
+ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+-  if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(BufferAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(BufferAllocationFlag::CpuInvisible)) {
+diff --git a/src/mullion/mullion_buffer.hpp b/src/mullion/mullion_buffer.hpp
+index b26cc98a3db3ede366acffd751a165f3d605a778..31460b8a3720c1e0de4aaddbff0b12016799ba4f 100644
+--- a/src/mullion/mullion_buffer.hpp
++++ b/src/mullion/mullion_buffer.hpp
+@@ -30,6 +30,14 @@
+ 
+ namespace mullion {
+ 
++// MGT: whether memory a program maps and writes itself (dynamic buffers and textures: CpuWriteCombined) is asked of
++// Metal as write-combined. Not by default: x86 code translated without the processor's own memory ordering (FEX on
++// Apple silicon) stores through ordered instructions (STLUR), and one such store into write-combined memory takes
++// about 130 ns where it takes 0.5 ns into ordinary memory (mgt-launcher tests/fex/wcstore.m, M5 Pro): Metro Last
++// Light Redux's 2026 update, which converts each film frame into a mapped texture a pixel at a time, showed 3-4 frames
++// a second. Plain stores cost the same in both kinds of memory there. MULLION_WRITE_COMBINED=1 asks for it again.
++bool MapMemoryWriteCombined();
++
+ enum class BufferAllocationFlag : uint32_t {
+   GpuReadonly = 0,
+   NoTracking = 0,
+diff --git a/src/mullion/mullion_texture.cpp b/src/mullion/mullion_texture.cpp
+index 645a758fcb364e4a30a52c08c4563336381bd7b0..94a8299f2e661e4716abc4973ce4721b9bb7143f 100644
+--- a/src/mullion/mullion_texture.cpp
++++ b/src/mullion/mullion_texture.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "mullion_texture.hpp"
++#include "mullion_buffer.hpp"
+ #include "mullion_format.hpp"
+ #include "mullion_heartbeat.hpp"
+ #include "mullion_memory.hpp"
+@@ -233,7 +234,7 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
+   WMTTextureInfo info = info_; // copy
+   info.mach_port = 0;
+   info.usage = WMTTextureUsage(info.usage | usage);
+-  if (flags.test(TextureAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(TextureAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) { // MGT: mullion_buffer.hpp
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(TextureAllocationFlag::CpuInvisible)) {
+@@ -265,7 +266,7 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t h
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   WMTTextureInfo info = info_; // copy
+   info.mach_port = 0;
+-  if (flags.test(TextureAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(TextureAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) { // MGT: mullion_buffer.hpp
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(TextureAllocationFlag::CpuInvisible)) {

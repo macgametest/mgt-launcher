@@ -1,0 +1,43 @@
+{
+  "id": "witcher3",
+  "name": "The Witcher 3: Wild Hunt - Game of the Year Edition",
+  "order": 36,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1495134320",
+      "catalogId": "1495134320"
+    }
+  ],
+  "exeNames": [
+    "witcher3.exe"
+  ],
+  "programs": [{"name": "witcher3.exe", "role": "game", "folder": "x64_dx12"}],
+  "titles": [
+    "The Witcher 3: Wild Hunt",
+    "The Witcher 3: Wild Hunt - Complete Edition"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [
+    "Documents/The Witcher 3"
+  ],
+  "status": "untested",
+  "note": "64-bit Direct3D 12 (version 5.0, \"Remastered\"). It runs on D3DMetal and on MGT DXMT, both with DLSS and ray tracing; ray tracing costs much speed. Leave path tracing off on D3DMetal: one of its shaders can't run there, and the profile leaves it out (MGT_DLL_LAYERS), or the game would hang before play with ray tracing on. At its start the game looks for Wine and, when it finds it, turns off DLSS, frame generation, Reflex and ray tracing. Hide Wine in the Graphics section (on by default) hides it, so the game offers these options again; no game file is changed. Choose DLSS in the game's video settings. Frame generation needs macOS 27 or later.",
+  "shortNote": "DLSS and ray tracing. MGT DXMT works too. Keep Hide Wine on.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "MGT_DLL_LAYERS",
+      "value": "d3d12.dll=refused-rays"
+    }
+  ],
+  "folderNames": [
+    "x64_dx12"
+  ]
+}

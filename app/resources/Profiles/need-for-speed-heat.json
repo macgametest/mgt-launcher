@@ -1,0 +1,27 @@
+{
+  "id": "need-for-speed-heat",
+  "name": "Need for Speed Heat",
+  "order": 76,
+  "stores": [],
+  "launcherGames": [
+    "ea-app/{8DA46384-7F54-4265-B90F-69BBC08DC3A1}"
+  ],
+  "exeNames": [
+    "NeedForSpeedHeat.exe"
+  ],
+  "folderNames": [
+    "Need For Speed Heat"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-amd",
+  "nvidiaDLSS": false,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit, from the EA app: install it there and start it from the EA app's tab. Leave it on FEX: on CrossArchitecture its videos stutter. Leave it on the High-end AMD PC too: with the High-end NVIDIA PC the game asks for your EA sign-in at every start.",
+  "shortNote": "Through the EA app. On FEX, so its videos run smoothly.",
+  "checkedByDefault": false
+}

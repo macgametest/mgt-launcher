@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Thu, 3 Dec 2026 15:45:00 +0300
+Subject: [PATCH] mgt ntdll: start every process by a loader path of one length (11.23)
+
+The 11.22 patch (patches/mgt/0094), fitted to Wine 11.23, whose loader is the bundle's own file
+(wine.app/Contents/MacOS/wine): the slashes go before the bundle, so the path inside it stays as it is for macOS's
+bundle lookup. Metal's compiled-shader cache key holds the length of the path the main program was started by, not
+its text; loader_exec now starts the loader, the 4 KB page restart included, by its path padded to 256 characters.
+Paths of 256 or more stay as they are. MGT_NO_LOADER_PAD=1 turns it off.
+---
+ dlls/ntdll/unix/loader.c | 43 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 45ef10d351..8c993caf88 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -489,6 +489,41 @@ static void preloader_exec( char **argv )
+     execv( argv[1], argv + 1 );
+ }
+ 
++#ifdef __APPLE__
++/* MGT: Metal's shader cache key holds the length of the path the main program was started by (not its text), so
++ * every Wine in a folder of another length compiled every game's Metal shaders again. Every process is started by
++ * the loader's path padded to one fixed length, with extra slashes before the loader's bundle ("dir////wine.app/
++ * Contents/MacOS/wine", the same file; the path inside the bundle stays as it is, for macOS's bundle lookup), or
++ * before the file name when it is in no bundle. The length never changes: another one is a new key, one full compile
++ * for every game. A path that is already as long or longer stays as it is. MGT_NO_LOADER_PAD=1 starts by the plain
++ * path. */
++#define MGT_LOADER_PATH_LENGTH 256
++static char *pad_loader_path( char *path )
++{
++    const char *off = getenv( "MGT_NO_LOADER_PAD" );
++    size_t len, pad;
++    char *name, *ret;
++
++    if (!path || (off && off[0] == '1')) return path;
++    len = strlen( path );
++    if (len >= MGT_LOADER_PATH_LENGTH || !(name = strrchr( path, '/' )) || name == path) return path;
++    if ((ret = strstr( path, ".app/Contents/MacOS/" )))
++    {
++        while (ret > path && ret[-1] != '/') ret--;
++        if (ret - 1 > path) name = ret - 1;
++    }
++    pad = MGT_LOADER_PATH_LENGTH - len;
++    if (!(ret = malloc( MGT_LOADER_PATH_LENGTH + 1 ))) return path;
++    memcpy( ret, path, name - path );
++    memset( ret + (name - path), '/', pad );
++    strcpy( ret + (name - path) + pad, name );
++    free( path );
++    return ret;
++}
++#else
++static char *pad_loader_path( char *path ) { return path; }
++#endif
++
+ /* exec the appropriate wine loader for the specified machine */
+ static NTSTATUS loader_exec( char **argv, WORD machine )
+ {
+@@ -496,9 +531,13 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
+ 
+     putenv( noexec );
+ 
+-    if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv );
++    if (((argv[1] = get_alternate_wineloader( machine ))))
++    {
++        argv[1] = pad_loader_path( argv[1] );
++        preloader_exec( argv );
++    }
+ 
+-    argv[1] = strdup( wineloader );
++    argv[1] = pad_loader_path( strdup( wineloader ) );
+     preloader_exec( argv );
+     return STATUS_INVALID_IMAGE_FORMAT;
+ }
+-- 
+2.54.0 (Apple Git-157)

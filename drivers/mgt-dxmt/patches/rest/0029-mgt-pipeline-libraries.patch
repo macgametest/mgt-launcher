@@ -1,0 +1,241 @@
+ID3D12Device::CreatePipelineLibrary and ID3D12PipelineLibrary1; SHADER_CACHE says yes to libraries and to the cache of the driver's own (d3d12.pipelineLibraries). 007 First Light stops at its start without them. For every game.
+
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -724,6 +726,9 @@
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_CACHE *>(pFeatureData);
+       out->SupportFlags =
+           D3D12_SHADER_CACHE_SUPPORT_AUTOMATIC_INPROC_CACHE | D3D12_SHADER_CACHE_SUPPORT_AUTOMATIC_DISK_CACHE;
++      // MGT: pipeline libraries, and that the driver stores shaders itself, as it does (007 First Light stops without)
++      if (PipelineLibraries())
++        out->SupportFlags |= D3D12_SHADER_CACHE_SUPPORT_LIBRARY | D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE;
+       return S_OK;
+     }
+     case D3D12_FEATURE_FORMAT_SUPPORT: {
+@@ -1548,10 +1553,18 @@
+     return ret;
+   }
+ 
++  static bool
++  PipelineLibraries() {
++    static const bool on = Config::getInstance().getOption<bool>("d3d12.pipelineLibraries", true);
++    return on;
++  }
++
+   HRESULT STDMETHODCALLTYPE
+   CreatePipelineLibrary(const void *blob, SIZE_T blob_size, REFIID iid, void **lib) {
+-    // There are no pipeline libraries (D3D12_FEATURE_SHADER_CACHE doesn't report D3D12_SHADER_CACHE_SUPPORT_LIBRARY).
+-    // DXGI_ERROR_UNSUPPORTED is how a driver says so, and callers then go on without one.
++    // MGT: d3d12_pipeline_library.cpp. Without them (d3d12.pipelineLibraries = False) DXGI_ERROR_UNSUPPORTED is how a
++    // driver says so, and callers then go on without one.
++    if (PipelineLibraries())
++      return dxmt::CreatePipelineLibrary(this, blob, blob_size, iid, lib);
+     if (lib)
+       *lib = nullptr;
+     return DXGI_ERROR_UNSUPPORTED;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -473,6 +498,10 @@
+     MTLD3D12Device *pDevice, UINT NodeMask, const void *pBytecode, SIZE_T BytecodeLength, REFIID riid,
+     void **ppRootSignature
+ );
++
++// MGT: d3d12_pipeline_library.cpp
++HRESULT
++CreatePipelineLibrary(MTLD3D12Device *pDevice, const void *pBlob, SIZE_T BlobSize, REFIID riid, void **ppLibrary);
+ 
+ HRESULT
+ CreateCommandSignature(
+--- /dev/null
++++ b/src/d3d12/d3d12_pipeline_library.cpp
+@@ -0,0 +1,180 @@
++/*
++ * MGT: pipeline libraries (ID3D12PipelineLibrary, ID3D12PipelineLibrary1). Copyright 2026 MacGameTest
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "com/com_pointer.hpp"
++#include "d3d12_device.hpp"
++#include "d3d12_device_child.hpp"
++#include "log/call_log.hpp"
++#include "log/log.hpp"
++#include <cstring>
++#include <mutex>
++#include <set>
++#include <string>
++
++namespace dxmt {
++
++/*
++ * This driver stores every converted shader on disk itself (d3d12_shader_cache.hpp) and finds it again by its content, so a
++ * library has no shaders of its own: it keeps which pipelines a program stored. One that is loaded is made from the
++ * description given with it, with those stored shaders; one that was never stored is refused, as on Windows, and the
++ * program then makes and stores it.
++ */
++constexpr char kLibraryMagic[8] = {'M', 'G', 'T', 'P', 'S', 'O', 'L', '1'};
++constexpr HRESULT kDriverVersionMismatch = HRESULT(0x887E0002); // D3D12_ERROR_DRIVER_VERSION_MISMATCH
++
++class MTLD3D12PipelineLibraryImpl : public MTLD3D12DeviceChild<ID3D12PipelineLibrary1> {
++public:
++  MTLD3D12PipelineLibraryImpl(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<ID3D12PipelineLibrary1>(pDevice) {}
++
++  // What Serialize wrote: the mark, how many names, then each name's length and text (two bytes a character).
++  HRESULT
++  Read(const char *data, SIZE_T size) {
++    uint32_t count;
++    if (size < sizeof(kLibraryMagic) + sizeof(count) || memcmp(data, kLibraryMagic, sizeof(kLibraryMagic)))
++      return kDriverVersionMismatch; // another driver's: programs throw such a file away and begin again
++    const char *at = data + sizeof(kLibraryMagic), *end = data + size;
++    memcpy(&count, at, sizeof(count));
++    at += sizeof(count);
++    for (uint32_t i = 0; i < count; i++) {
++      uint32_t length;
++      if (SIZE_T(end - at) < sizeof(length))
++        return E_INVALIDARG;
++      memcpy(&length, at, sizeof(length));
++      at += sizeof(length);
++      if (SIZE_T(end - at) / sizeof(WCHAR) < length)
++        return E_INVALIDARG;
++      std::wstring name(length, L'\0');
++      memcpy(name.data(), at, length * sizeof(WCHAR));
++      at += length * sizeof(WCHAR);
++      names_.insert(std::move(name));
++    }
++    return S_OK;
++  }
++
++  size_t
++  Count() const {
++    return names_.size();
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  QueryInterface(REFIID riid, void **ppvObject) override {
++    if (!ppvObject)
++      return E_POINTER;
++    *ppvObject = nullptr;
++    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
++        riid == __uuidof(ID3D12PipelineLibrary) || riid == __uuidof(ID3D12PipelineLibrary1)) {
++      *ppvObject = ref(this);
++      return S_OK;
++    }
++    if (logQueryInterfaceError(__uuidof(ID3D12PipelineLibrary), riid))
++      WARN("D3D12PipelineLibrary: Unknown interface query ", str::format(riid));
++    return E_NOINTERFACE;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  StorePipeline(const WCHAR *pName, ID3D12PipelineState *pPipeline) override {
++    if (!pName || !pPipeline)
++      return E_INVALIDARG;
++    std::lock_guard<std::mutex> lock(mutex_);
++    return names_.insert(pName).second ? S_OK : E_INVALIDARG; // a name is stored once
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  LoadGraphicsPipeline(const WCHAR *pName, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid,
++                       void **ppPipelineState) override {
++    InitReturnPtr(ppPipelineState);
++    return pDesc && Has(pName) ? this->device_->CreateGraphicsPipelineState(pDesc, riid, ppPipelineState) : E_INVALIDARG;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  LoadComputePipeline(const WCHAR *pName, const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid,
++                      void **ppPipelineState) override {
++    InitReturnPtr(ppPipelineState);
++    return pDesc && Has(pName) ? this->device_->CreateComputePipelineState(pDesc, riid, ppPipelineState) : E_INVALIDARG;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  LoadPipeline(const WCHAR *pName, const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc, REFIID riid,
++               void **ppPipelineState) override {
++    InitReturnPtr(ppPipelineState);
++    return pDesc && Has(pName) ? this->device_->CreatePipelineState(pDesc, riid, ppPipelineState) : E_INVALIDARG;
++  }
++
++  SIZE_T STDMETHODCALLTYPE
++  GetSerializedSize() override {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return Size();
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  Serialize(void *pData, SIZE_T DataSizeInBytes) override {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!pData || DataSizeInBytes < Size())
++      return E_INVALIDARG;
++    char *at = static_cast<char *>(pData);
++    auto put = [&](const void *data, size_t size) {
++      memcpy(at, data, size);
++      at += size;
++    };
++    const uint32_t count = names_.size();
++    put(kLibraryMagic, sizeof(kLibraryMagic));
++    put(&count, sizeof(count));
++    for (auto &name : names_) {
++      const uint32_t length = name.size();
++      put(&length, sizeof(length));
++      put(name.data(), length * sizeof(WCHAR));
++    }
++    return S_OK;
++  }
++
++private:
++  bool
++  Has(const WCHAR *name) {
++    if (!name)
++      return false;
++    std::lock_guard<std::mutex> lock(mutex_);
++    return names_.contains(name);
++  }
++
++  SIZE_T
++  Size() const {
++    SIZE_T size = sizeof(kLibraryMagic) + sizeof(uint32_t);
++    for (auto &name : names_)
++      size += sizeof(uint32_t) + name.size() * sizeof(WCHAR);
++    return size;
++  }
++
++  std::mutex mutex_;
++  std::set<std::wstring> names_;
++};
++
++HRESULT
++CreatePipelineLibrary(MTLD3D12Device *pDevice, const void *pBlob, SIZE_T BlobSize, REFIID riid, void **ppLibrary) {
++  InitReturnPtr(ppLibrary);
++  if (BlobSize && !pBlob)
++    return E_INVALIDARG;
++  auto library = Com(new MTLD3D12PipelineLibraryImpl(pDevice));
++  HRESULT hr = BlobSize ? library->Read(static_cast<const char *>(pBlob), BlobSize) : S_OK;
++  CALL_LOG("ID3D12Device1::CreatePipelineLibrary size=", uint64_t(BlobSize), " pipelines=", uint64_t(library->Count()),
++           " riid=", str::format(riid), " -> ", call_log::num(uint32_t(hr)));
++  if (FAILED(hr))
++    return hr;
++  return ppLibrary ? library->QueryInterface(riid, ppLibrary) : S_FALSE;
++}
++
++} // namespace dxmt
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -15,6 +15,7 @@
+   'd3d12_occlusion_query.cpp',
+   'd3d12_pipeline_compute.cpp',
+   'd3d12_pipeline_graphics.cpp',
++  'd3d12_pipeline_library.cpp',
+   'd3d12_query_heap.cpp',
+   'd3d12_raytracing.cpp',
+   'd3d12_resource_helper.cpp',

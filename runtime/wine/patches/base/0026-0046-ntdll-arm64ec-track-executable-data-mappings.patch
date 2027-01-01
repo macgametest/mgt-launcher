@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MGT <mgt@localhost>
+Date: Tue, 24 Nov 2026 01:00:16 +0300
+Subject: [PATCH 26/43] 0046-ntdll-arm64ec-track-executable-data-mappings
+
+---
+ dlls/ntdll/signal_arm64ec.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index d0c54118f418e96c61122daf0f61a326db5ab454..8493b09cffd77b3a5283fab2391d735314eff0db 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -828,9 +828,20 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size,
+     SECTION_IMAGE_INFORMATION info;
+     NTSTATUS status;
+ 
++    if (!pNotifyMapViewOfSection && !pNotifyMemoryProtect) return;
++    if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL ))
++    {
++        /* Data-section mappings can also contain x64 code. They do not receive
++         * image notifications; report their protection to the emulator. */
++        if (pNotifyMemoryProtect)
++        {
++            pNotifyMemoryProtect( addr, size, protect, FALSE, 0 );
++            pNotifyMemoryProtect( addr, size, protect, TRUE, STATUS_SUCCESS );
++        }
++        return;
++    }
+     if (!pNotifyMapViewOfSection) return;
+     if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
+-    if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL )) return;
+     status = pNotifyMapViewOfSection( NULL, addr, NULL, size, alloc, protect );
+     if (NT_SUCCESS(status)) return;
+     NtUnmapViewOfSection( GetCurrentProcess(), addr );

@@ -1,0 +1,29 @@
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index f0f6a61..b31b5bc 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -48,6 +48,7 @@
+       opts.languageVersion = (MTLLanguageVersion)msl_version;
+       opts.mathMode = (MTLMathMode)math_mode;
+       opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
++      opts.preserveInvariance = YES;
+ 
+       MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
+       desc.source = ns_src;
+diff --git a/src/kosmickrisp/compiler/msl_iomap.c b/src/kosmickrisp/compiler/msl_iomap.c
+index 669e655..36a6ed3 100644
+--- a/src/kosmickrisp/compiler/msl_iomap.c
++++ b/src/kosmickrisp/compiler/msl_iomap.c
+@@ -184,7 +184,11 @@ vs_output_block(nir_shader *shader, struct nir_to_msl_ctx *ctx)
+          P_IND(ctx, "%s%s ", type, vector_suffix);
+          varying_slot_name(ctx, location, c);
+          P(ctx, " ");
+-         varying_slot_semantic(ctx, location, c);
++         if (location == VARYING_SLOT_POS) {
++            P(ctx, "[[position, invariant]]");
++         } else {
++            varying_slot_semantic(ctx, location, c);
++         }
+          P(ctx, ";\n");
+       }
+    }

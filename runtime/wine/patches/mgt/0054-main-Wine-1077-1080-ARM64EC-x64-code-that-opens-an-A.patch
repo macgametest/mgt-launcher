@@ -1,0 +1,403 @@
+From 79c7615e208ff0aac0a8b4e09cf9f8b2da533bd9 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:37:04 +0300
+Subject: [PATCH 54/80] main Wine 1077 + 1080: ARM64EC, x64 code that opens an
+ ARM64X DLL file itself reads the file's x64 view (fitted)
+
+From our earlier Wine series, patches 1077 and 1080 (LEGO 2K Drive, Midnight Suns; Wolfenstein for 1080). Main 1076 is not carried: Highball 0050 does its job in invoke_arm64ec_syscall. Fitted: the two wrapper entries follow arm64ec_syscalls as in 1077; their argument sizes (88, 48) are added to Highball's table .Larm64ec_syscall_args in signal_x86_64.c (1077 had them in 1076's own table); MGT_X64_DLL_VIEW is declared and read on its own lines (1077's context was main 1067's debug-register lines, not carried). 1080 applied on top unchanged: the wrappers call the system call entries, and the off switch skips them.
+---
+ dlls/ntdll/signal_arm64ec.c | 335 ++++++++++++++++++++++++++++++++++++
+ dlls/ntdll/signal_x86_64.c  |   3 +
+ 2 files changed, 338 insertions(+)
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 23e1580a..78572d95 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -64,6 +64,8 @@ static void     (WINAPI *pNotifyUnmapViewOfSection)(void*,BOOL,NTSTATUS);
+ static NTSTATUS (WINAPI *pProcessInit)(void);
+ static void     (WINAPI *pProcessTerm)(HANDLE,BOOL,NTSTATUS);
+ static void     (WINAPI *pResetToConsistentState)(EXCEPTION_RECORD*,CONTEXT*,ARM64_NT_CONTEXT*);
++/* MGT: per-game switch MGT_X64_DLL_VIEW=0: x64 code that opens an ARM64X DLL file gets the file as stored */
++static BOOL x64_view_off;
+ static NTSTATUS (WINAPI *pThreadInit)(void);
+ static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
+ static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
+@@ -247,6 +249,14 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+     GET_PTR( GuestProtectionRange );
+ #undef GET_PTR
+ 
++    {
++        WCHAR buffer[4];
++        UNICODE_STRING name = RTL_CONSTANT_STRING( L"MGT_X64_DLL_VIEW" );
++        UNICODE_STRING value = { 0, sizeof(buffer), buffer };
++        if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length && buffer[0] == '0')
++            x64_view_off = TRUE;
++    }
++
+     RtlGetCurrentPeb()->ChpeV2ProcessInfo = info;
+     info->NativeMachineType = IMAGE_FILE_MACHINE_ARM64;
+     info->EmulatedMachineType = IMAGE_FILE_MACHINE_AMD64;
+@@ -1158,6 +1168,10 @@ asm( ".section .rdata, \"dr\"\n\t"
+ #define SYSCALL_ENTRY(id,name,args) ".quad \"#" #name "$hp_target\"\n\t"
+      ALL_SYSCALLS
+ #undef SYSCALL_ENTRY
++     /* MGT: __nb_syscalls and __nb_syscalls + 1, used by dispatch_syscall only (their argument sizes follow the
++      * table in signal_x86_64.c) */
++     ".quad \"#mgt_x64_NtCreateFile\"\n\t"
++     ".quad \"#mgt_x64_NtOpenFile\"\n\t"
+      ".text" );
+ 
+ 
+@@ -1564,6 +1578,323 @@ __ASM_GLOBAL_FUNC( "#KiUserEmulationDispatcher",
+                    "brk #1" )
+ 
+ 
++/*******************************************************************
++ *		x64 views of ARM64X DLL files (MGT)
++ *
++ * On x64 Windows, ntdll.dll's file is an x64 DLL: code that does not trust the loaded ntdll (protection wrappers)
++ * opens the file with a system call of its own, looks up Nt* functions in the file's export table and takes the
++ * system call numbers from the code there. Here the file is ARM64X: as stored it is an ARM64 DLL whose exports
++ * lead to ARM64 code, and x64 code sees the x64 side only in the loaded image. So when x64 code opens a DLL file
++ * for reading with a system call of its own and the file is ARM64X, it gets the file's x64 view instead: the same
++ * bytes with the ARM64X relocations applied, kept in <windows>\\temp\\x64view (one file per DLL, size and
++ * modification time). Per-game switch MGT_X64_DLL_VIEW=0 turns this off.
++ */
++/* This code stands where the kernel is on Windows: it runs inside a system call that x64 code made. Every system
++ * call it makes itself goes straight to that call's entry (arm64ec_syscalls, as invoke_arm64ec_syscall does), never
++ * through the function's patchable export: a program may have hooked the export, and a hook that goes on with the
++ * syscall instruction comes back here, so a wrapper calling the export ran hook and wrapper in turn until the stack
++ * was full (Wolfenstein: The New Order and The Old Blood, where these calls are hooked, quit 2 s after start). */
++extern void *arm64ec_syscalls[];
++#define SYSCALL_DIRECT(name) ((__typeof__(name) *)arm64ec_syscalls[__id_##name])
++/* The x64 view of an ARM64X DLL file: the file's ARM64X relocations (load config, dynamic value relocation table)
++ * applied to its bytes as stored, as the loader applies them to the mapped image for an x64 process. Returns the
++ * number of relocations applied, 0 when the file is not an ARM64X DLL or is malformed (data may be changed then). */
++static UINT x64_view_u16( const BYTE *data, SIZE_T pos ) { return data[pos] | (data[pos + 1] << 8); }
++static UINT x64_view_u32( const BYTE *data, SIZE_T pos ) { return x64_view_u16( data, pos ) | (x64_view_u16( data, pos + 2 ) << 16); }
++
++static BOOL x64_view_offset( const BYTE *data, SIZE_T size, SIZE_T sections, UINT count, UINT headers,
++                             UINT rva, UINT len, SIZE_T *offset )
++{
++    UINT i;
++
++    if (rva < headers && len <= headers - rva)
++    {
++        *offset = rva;
++        return rva + len <= size;
++    }
++    for (i = 0; i < count; i++)
++    {
++        const SIZE_T sec = sections + 40 * i;
++        UINT va = x64_view_u32( data, sec + 12 ), raw_size = x64_view_u32( data, sec + 16 );
++        UINT raw = x64_view_u32( data, sec + 20 );
++
++        if (rva < va || rva - va >= raw_size || len > raw_size - (rva - va)) continue;
++        *offset = (SIZE_T)raw + (rva - va);
++        return *offset + len <= size;
++    }
++    return FALSE;
++}
++
++static UINT x64_view_apply( BYTE *data, SIZE_T size )
++{
++    SIZE_T pe, opt, sections, cfg, table, ptr, end, target;
++    UINT count, headers, cfg_rva, cfg_size, sec, version, applied = 0;
++
++    if (size < 0x200 || data[0] != 'M' || data[1] != 'Z') return 0;
++    pe = x64_view_u32( data, 0x3c );
++    if (pe > size - 0x200 || x64_view_u32( data, pe ) != 0x4550) return 0;
++    if (x64_view_u16( data, pe + 4 ) != 0xaa64) return 0;              /* IMAGE_FILE_MACHINE_ARM64 */
++    count = x64_view_u16( data, pe + 6 );
++    opt = pe + 24;
++    sections = opt + x64_view_u16( data, pe + 20 );
++    if (x64_view_u16( data, opt ) != 0x20b || sections < opt + 200 || sections + 40 * (SIZE_T)count > size) return 0;
++    headers = x64_view_u32( data, opt + 60 );
++    if (x64_view_u32( data, opt + 108 ) <= 10) return 0;               /* no load config directory */
++    cfg_rva = x64_view_u32( data, opt + 112 + 8 * 10 );
++    if (!cfg_rva || !x64_view_offset( data, size, sections, count, headers, cfg_rva, 0xe8, &cfg )) return 0;
++    cfg_size = x64_view_u32( data, cfg );
++    if (cfg_size < 0xe6) return 0;                                     /* no DynamicValueRelocTableSection */
++    sec = x64_view_u16( data, cfg + 0xe4 );
++    if (!sec || sec > count) return 0;
++    table = sections + 40 * (SIZE_T)(sec - 1);
++    if (x64_view_u32( data, cfg + 0xe0 ) >= x64_view_u32( data, table + 16 )) return 0;
++    table = (SIZE_T)x64_view_u32( data, table + 20 ) + x64_view_u32( data, cfg + 0xe0 );
++    if (table > size - 8) return 0;
++    version = x64_view_u32( data, table );
++    ptr = table + 8;
++    end = ptr + x64_view_u32( data, table + 4 );
++    if (end > size || (version != 1 && version != 2)) return 0;
++
++    while (ptr + 24 <= end)
++    {
++        /* version 1: Symbol (8), BaseRelocSize (4); version 2: HeaderSize (4), FixupInfoSize (4), Symbol (8), ... */
++        const BOOL arm64x = x64_view_u32( data, ptr + (version == 1 ? 0 : 8) ) == 6 &&
++                            !x64_view_u32( data, ptr + (version == 1 ? 4 : 12) );
++        const UINT block_size = x64_view_u32( data, ptr + (version == 1 ? 8 : 4) );
++        SIZE_T block = ptr + (version == 1 ? 12 : 24), blocks_end = block + block_size;
++
++        if (blocks_end > end) return 0;
++        if (!arm64x)
++        {
++            const SIZE_T next = version == 1 ? blocks_end : ptr + x64_view_u32( data, ptr ) + block_size;
++
++            if (next <= ptr) return 0;
++            ptr = next;
++            continue;
++        }
++        while (block + 8 < blocks_end && x64_view_u32( data, block + 4 ))
++        {
++            const UINT page = x64_view_u32( data, block );
++            SIZE_T rel = block + 8, rel_end = block + (x64_view_u32( data, block + 4 ) & ~1u);
++
++            if (rel_end > blocks_end || rel_end < rel) return 0;
++            while (rel + 2 <= rel_end && x64_view_u16( data, rel ))
++            {
++                const UINT entry = x64_view_u16( data, rel ), offset = entry & 0xfff, arg = entry >> 14;
++                const UINT len = 1u << arg;
++
++                rel += 2;
++                switch ((entry >> 12) & 3)
++                {
++                case 0:  /* zero fill */
++                    if (x64_view_offset( data, size, sections, count, headers, page + offset, len, &target ))
++                        memset( data + target, 0, len );
++                    break;
++                case 1:  /* value */
++                    if (rel + len > rel_end) return 0;
++                    if (x64_view_offset( data, size, sections, count, headers, page + offset, len, &target ))
++                        memmove( data + target, data + rel, len );
++                    rel += len;
++                    break;
++                case 2:  /* delta */
++                    if (rel + 2 > rel_end) return 0;
++                    if (x64_view_offset( data, size, sections, count, headers, page + offset, 4, &target ))
++                    {
++                        UINT delta = x64_view_u16( data, rel ) * ((arg & 2) ? 8 : 4);
++                        UINT value = x64_view_u32( data, target );
++
++                        value = (arg & 1) ? value - delta : value + delta;
++                        data[target] = value;
++                        data[target + 1] = value >> 8;
++                        data[target + 2] = value >> 16;
++                        data[target + 3] = value >> 24;
++                    }
++                    rel += 2;
++                    break;
++                default:
++                    return 0;
++                }
++                applied++;
++            }
++            block = rel_end;
++        }
++        break;
++    }
++    if (x64_view_u16( data, pe + 4 ) != 0x8664) return 0;              /* the relocations set IMAGE_FILE_MACHINE_AMD64 */
++    return applied;
++}
++
++static BOOL x64_view_read( const void *addr, void *buffer, SIZE_T size )
++{
++    return addr && !SYSCALL_DIRECT(NtReadVirtualMemory)( NtCurrentProcess(), addr, buffer, size, NULL );
++}
++
++/* writes the view under a name of its own, then renames it into place: other processes see all of it or nothing */
++static BOOL x64_view_write( const WCHAR *view, const void *data, SIZE_T size )
++{
++    WCHAR path[MAX_PATH + 32];
++    char rename_buffer[sizeof(FILE_RENAME_INFORMATION) + MAX_PATH * sizeof(WCHAR)];
++    FILE_RENAME_INFORMATION *rename = (FILE_RENAME_INFORMATION *)rename_buffer;
++    FILE_DISPOSITION_INFORMATION dispose = { TRUE };
++    LARGE_INTEGER offset = {{ 0 }};
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING str;
++    IO_STATUS_BLOCK io;
++    HANDLE handle;
++    BOOL ret = FALSE;
++    UINT i;
++
++    for (i = 0; i < 2; i++)
++    {
++        swprintf( path, ARRAY_SIZE(path), i ? L"\\??\\%s\\temp\\x64view" : L"\\??\\%s\\temp", windows_dir );
++        RtlInitUnicodeString( &str, path );
++        InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, 0, NULL );
++        if (!SYSCALL_DIRECT(NtCreateFile)( &handle, FILE_LIST_DIRECTORY | SYNCHRONIZE, &attr, &io, NULL, FILE_ATTRIBUTE_DIRECTORY,
++                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN_IF,
++                           FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0 ))
++            SYSCALL_DIRECT(NtClose)( handle );
++    }
++
++    swprintf( path, ARRAY_SIZE(path), L"%s.%x-%x.tmp", view, HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess ),
++              HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ));
++    RtlInitUnicodeString( &str, path );
++    InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, 0, NULL );
++    if (SYSCALL_DIRECT(NtCreateFile)( &handle, GENERIC_WRITE | DELETE | SYNCHRONIZE, &attr, &io, NULL, FILE_ATTRIBUTE_NORMAL, 0,
++                      FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0 ))
++        return FALSE;
++
++    if (!SYSCALL_DIRECT(NtWriteFile)( handle, 0, NULL, NULL, &io, data, size, &offset, NULL ) && io.Information == size)
++    {
++        rename->ReplaceIfExists = TRUE;
++        rename->RootDirectory = 0;
++        rename->FileNameLength = wcslen( view ) * sizeof(WCHAR);
++        memcpy( rename->FileName, view, rename->FileNameLength );
++        ret = !SYSCALL_DIRECT(NtSetInformationFile)( handle, &io, rename,
++                                     FIELD_OFFSET( FILE_RENAME_INFORMATION, FileName ) + rename->FileNameLength,
++                                     FileRenameInformation );
++    }
++    if (!ret) SYSCALL_DIRECT(NtSetInformationFile)( handle, &io, &dispose, sizeof(dispose), FileDispositionInformation );
++    SYSCALL_DIRECT(NtClose)( handle );
++    return ret;
++}
++
++/* Fills view_attr with the name of the x64 view of the DLL file that attr names, creating the view when it does
++ * not exist yet. FALSE when the open is not a plain read of an ARM64X DLL, or when anything fails. */
++static BOOL get_x64_view( OBJECT_ATTRIBUTES *attr, ACCESS_MASK access, ULONG options, OBJECT_ATTRIBUTES *view_attr,
++                          UNICODE_STRING *view_str, WCHAR *view, UINT view_len )
++{
++    static const ACCESS_MASK no_view_access = GENERIC_WRITE | GENERIC_ALL | DELETE | WRITE_DAC | WRITE_OWNER |
++                                              FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
++    WCHAR tail[68];
++    BYTE header[0x400];
++    FILE_NETWORK_OPEN_INFORMATION info, view_info;
++    OBJECT_ATTRIBUTES file_attr;
++    UNICODE_STRING name;
++    IO_STATUS_BLOCK io;
++    LARGE_INTEGER offset = {{ 0 }};
++    HANDLE file;
++    BYTE *data = NULL;
++    SIZE_T size, alloc;
++    UINT len, chars, start, pe;
++    BOOL ret = FALSE;
++
++    if (x64_view_off || (access & no_view_access)) return FALSE;
++    if (options & (FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE | FILE_OPEN_BY_FILE_ID)) return FALSE;
++
++    /* the name must end in .dll; its last part (without .dll) names the view */
++    if (!x64_view_read( attr, &file_attr, sizeof(file_attr) )) return FALSE;
++    if (!x64_view_read( file_attr.ObjectName, &name, sizeof(name) )) return FALSE;
++    len = name.Length / sizeof(WCHAR);
++    if (len <= 4 || len >= 512) return FALSE;
++    chars = min( len, ARRAY_SIZE(tail) );
++    if (!x64_view_read( name.Buffer + len - chars, tail, chars * sizeof(WCHAR) )) return FALSE;
++    if (tail[chars - 4] != '.' || (tail[chars - 3] | 0x20) != 'd' || (tail[chars - 2] | 0x20) != 'l' ||
++        (tail[chars - 1] | 0x20) != 'l') return FALSE;
++    for (start = chars - 4; start && tail[start - 1] != '\\'; start--) /* nothing */;
++    if (start == chars - 4 || (!start && chars < len)) return FALSE;
++
++    if (SYSCALL_DIRECT(NtOpenFile)( &file, GENERIC_READ | SYNCHRONIZE, attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE )) return FALSE;
++
++    if (SYSCALL_DIRECT(NtReadFile)( file, 0, NULL, NULL, &io, header, sizeof(header), &offset, NULL )) goto done;
++    if (io.Information != sizeof(header) || header[0] != 'M' || header[1] != 'Z') goto done;
++    pe = x64_view_u32( header, 0x3c );
++    if (pe > sizeof(header) - 8 || x64_view_u32( header, pe ) != 0x4550 || x64_view_u16( header, pe + 4 ) != 0xaa64)
++        goto done;
++    if (SYSCALL_DIRECT(NtQueryInformationFile)( file, &io, &info, sizeof(info), FileNetworkOpenInformation )) goto done;
++    if (info.EndOfFile.QuadPart < sizeof(header) || info.EndOfFile.QuadPart > 64 * 1024 * 1024) goto done;
++    size = info.EndOfFile.QuadPart;
++
++    swprintf( view, view_len, L"\\??\\%s\\temp\\x64view\\%.*s-%x-%I64x.dll", windows_dir, chars - 4 - start,
++              tail + start, (UINT)size, info.LastWriteTime.QuadPart );
++    RtlInitUnicodeString( view_str, view );
++    InitializeObjectAttributes( view_attr, view_str, file_attr.Attributes | OBJ_CASE_INSENSITIVE, 0, NULL );
++    if (!SYSCALL_DIRECT(NtQueryFullAttributesFile)( view_attr, &view_info ) && view_info.EndOfFile.QuadPart == size)
++    {
++        ret = TRUE;
++        goto done;
++    }
++
++    alloc = size;
++    if (SYSCALL_DIRECT(NtAllocateVirtualMemory)( NtCurrentProcess(), (void **)&data, 0, &alloc, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE ))
++        goto done;
++    if (SYSCALL_DIRECT(NtReadFile)( file, 0, NULL, NULL, &io, data, size, &offset, NULL ) || io.Information != size) goto done;
++    if (!x64_view_apply( data, size )) goto done;
++    ret = x64_view_write( view, data, size );
++
++done:
++    if (data)
++    {
++        alloc = 0;
++        SYSCALL_DIRECT(NtFreeVirtualMemory)( NtCurrentProcess(), (void **)&data, &alloc, MEM_RELEASE );
++    }
++    SYSCALL_DIRECT(NtClose)( file );
++    return ret;
++}
++
++/* NtCreateFile and NtOpenFile for system calls that x64 code makes itself (dispatch_syscall) */
++NTSTATUS WINAPI mgt_x64_NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, IO_STATUS_BLOCK *io,
++                                      LARGE_INTEGER *alloc_size, ULONG attributes, ULONG sharing, ULONG disposition,
++                                      ULONG options, void *ea_buffer, ULONG ea_length );
++NTSTATUS WINAPI mgt_x64_NtOpenFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, IO_STATUS_BLOCK *io,
++                                    ULONG sharing, ULONG options );
++
++NTSTATUS WINAPI __attribute__((used)) mgt_x64_NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
++                                                            IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size,
++                                                            ULONG attributes, ULONG sharing, ULONG disposition,
++                                                            ULONG options, void *ea_buffer, ULONG ea_length )
++{
++    WCHAR view[MAX_PATH];
++    OBJECT_ATTRIBUTES view_attr;
++    UNICODE_STRING view_str;
++
++    if (disposition == FILE_OPEN && get_x64_view( attr, access, options, &view_attr, &view_str, view, ARRAY_SIZE(view) ) &&
++        !SYSCALL_DIRECT(NtCreateFile)( handle, access, &view_attr, io, alloc_size, attributes, sharing, disposition, options,
++                       ea_buffer, ea_length ))
++    {
++        TRACE( "x64 view %s\n", debugstr_w(view) );
++        return STATUS_SUCCESS;
++    }
++    return SYSCALL_DIRECT(NtCreateFile)( handle, access, attr, io, alloc_size, attributes, sharing, disposition, options,
++                         ea_buffer, ea_length );
++}
++
++NTSTATUS WINAPI __attribute__((used)) mgt_x64_NtOpenFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
++                                                          IO_STATUS_BLOCK *io, ULONG sharing, ULONG options )
++{
++    WCHAR view[MAX_PATH];
++    OBJECT_ATTRIBUTES view_attr;
++    UNICODE_STRING view_str;
++
++    if (get_x64_view( attr, access, options, &view_attr, &view_str, view, ARRAY_SIZE(view) ) &&
++        !SYSCALL_DIRECT(NtOpenFile)( handle, access, &view_attr, io, sharing, options ))
++    {
++        TRACE( "x64 view %s\n", debugstr_w(view) );
++        return STATUS_SUCCESS;
++    }
++    return SYSCALL_DIRECT(NtOpenFile)( handle, access, attr, io, sharing, options );
++}
++
+ /*******************************************************************
+  *		dispatch_syscall
+  */
+@@ -1571,6 +1902,10 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+ {
+     if (context->X8 < __nb_syscalls)  /* syscall number in rax */
+     {
++        /* MGT: file opens by x64 code itself may get a DLL's x64 view (MGT_X64_DLL_VIEW=0: the plain calls) */
++        if (x64_view_off) /* nothing */;
++        else if (context->X8 == __id_NtCreateFile) context->X8 = __nb_syscalls;
++        else if (context->X8 == __id_NtOpenFile) context->X8 = __nb_syscalls + 1;
+         context->X0 = context->X4;  /* get first param from r10 */
+         context->X4 = context->Pc;  /* and save return address to syscall thunk */
+         context->Pc = (ULONG_PTR)invoke_arm64ec_syscall;
+diff --git a/dlls/ntdll/signal_x86_64.c b/dlls/ntdll/signal_x86_64.c
+index a3cbd78b..2c678235 100644
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -136,6 +136,9 @@ asm( ".section .rdata, \"dr\"\n\t"
+ #define SYSCALL_ENTRY(id,name,args) ".short " #args "\n\t"
+      ALL_SYSCALLS
+ #undef SYSCALL_ENTRY
++     /* MGT: the two entries after the table in signal_arm64ec.c (arm64ec_syscalls), same order */
++     ".short 88\n\t"   /* mgt_x64_NtCreateFile */
++     ".short 48\n\t"   /* mgt_x64_NtOpenFile */
+      ".text" );
+ 
+ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+-- 
+2.54.0 (Apple Git-157)
+

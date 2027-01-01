@@ -1,0 +1,22 @@
+Subject: mgt: the longest translation of writable code by variable
+
+MGT_FEX_WRITABLE_MAXINST=<number> limits the instructions of a translation that starts in memory the program may write to.
+Without it nothing changes. A program that keeps changing its code (a game's web pages, the script code in them) has the
+same code in many long translations, and each change throws away and makes again far more than what changed. Microsoft
+Flight Simulator 2024: 5.4 GB translated in 10 minutes, 1.8 GB with 120.
+---
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1916,7 +1916,11 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   // each rewrite translates again the whole compile unit holding it, on the thread that runs it next.
+   // HB_FEX_RWX_MAXINST caps the instructions of a unit that starts there (0, the default, leaves it as it is).
+   static const uint64_t RwxMaxInst = [] {
+-    const char* Env = FEXCore::MGTEnv("HB_FEX_RWX_MAXINST");
++    // MGT: MGT_FEX_WRITABLE_MAXINST=<number> sets it for one program
++    const char* Env = std::getenv("MGT_FEX_WRITABLE_MAXINST");
++    if (!Env || !Env[0]) {
++      Env = FEXCore::MGTEnv("HB_FEX_RWX_MAXINST");
++    }
+     return Env && Env[0] ? strtoull(Env, nullptr, 10) : 0ULL;
+   }();
+   EntryWritable = Thread && CTX->SyscallHandler && CTX->SyscallHandler->QueryGuestExecutableRange(Thread, PC).Writable;

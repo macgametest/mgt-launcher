@@ -1,0 +1,8 @@
+; Exports of our d3d11.dll (nobridge.c): Windows' names and numbers. D3DMetal has the last three as
+; 1 to 3; programs ask for these by name.
+LIBRARY d3d11.dll
+EXPORTS
+D3D11CoreCreateDevice=core_create @18
+D3D11CreateDevice=create @22
+D3D11CreateDeviceAndSwapChain=create_and_swapchain @23
+D3D11On12CreateDevice=on12_create @24

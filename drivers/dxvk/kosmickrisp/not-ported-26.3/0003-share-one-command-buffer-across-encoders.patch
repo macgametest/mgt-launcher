@@ -1,0 +1,324 @@
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 76c9772..56a26e1 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -22,6 +22,10 @@
+ 
+ /* Metal command buffers created and alive, printed by kk_queue_submit with KK_DXVK_STATS=1. */
+ static _Atomic int64_t kk_dxvk_created, kk_dxvk_live, kk_dxvk_peak;
++/* Chain counters: chains started, encoders that joined one (render, compute), passes split by a
++ * draw's compute, and compute opened during a render pass with earlier passes in the chain. */
++static _Atomic int64_t kk_chain_new, kk_chain_join_render, kk_chain_join_compute, kk_chain_split,
++   kk_chain_pre_in_render;
+ 
+ static void
+ kk_dxvk_stat_cmd_buf(int delta)
+@@ -66,10 +70,13 @@ kk_dxvk_stats_print(uint32_t count)
+       return;
+    atomic_fetch_add(&batches, count);
+    if (atomic_fetch_add(&submits, 1) % 500 == 0)
+-      fprintf(stderr, "kkstats: submits=%llu cmdbufs_in_submits=%llu created=%lld live=%lld peak=%lld\n",
++      fprintf(stderr, "kkstats: submits=%llu cmdbufs_in_submits=%llu created=%lld live=%lld peak=%lld"
++              " chains=%lld joined_render=%lld joined_compute=%lld splits=%lld pre_in_render=%lld\n",
+               (unsigned long long)atomic_load(&submits), (unsigned long long)atomic_load(&batches),
+               (long long)atomic_load(&kk_dxvk_created), (long long)atomic_load(&kk_dxvk_live),
+-              (long long)atomic_load(&kk_dxvk_peak));
++              (long long)atomic_load(&kk_dxvk_peak), (long long)atomic_load(&kk_chain_new),
++              (long long)atomic_load(&kk_chain_join_render), (long long)atomic_load(&kk_chain_join_compute),
++              (long long)atomic_load(&kk_chain_split), (long long)atomic_load(&kk_chain_pre_in_render));
+ }
+ #include "kosmickrisp/bridge/mtl_device.h"
+ #include "kosmickrisp/bridge/mtl_encoder.h"
+@@ -141,6 +148,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+    vk_command_buffer_finish(&cmd->vk);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
++   kk_chain_flush(cmd);
+    kk_cmd_release_resources(dev, cmd);
+    util_dynarray_fini(&cmd->submit_cmd_bufs);
+    util_dynarray_fini(&cmd->large_bos);
+@@ -241,6 +249,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+     * Call twice since post_gfx will be moved to pre_gfx but not ended. */
+    cs_end(cmd);
+    cs_end(cmd);
++   kk_chain_flush(cmd);
+    kk_cmd_release_resources(dev, cmd);
+ 
+    kk_reset_encoder_state(cmd->pre_gfx);
+@@ -295,6 +304,7 @@ kk_EndCommandBuffer(VkCommandBuffer commandBuffer)
+    /* Call twice since post_gfx will be moved to pre_gfx but not ended. */
+    cs_end(cmd);
+    cs_end(cmd);
++   kk_chain_flush(cmd);
+ 
+    return vk_command_buffer_end(&cmd->vk);
+ }
+@@ -311,6 +321,8 @@ kk_can_ignore_barrier(VkAccessFlags2 access, VkPipelineStageFlags2 stage)
+    return (!(access ^ ignore_access)) || (!(stage ^ ignore_stage));
+ }
+ 
++static void kk_stop_encoder(struct kk_cmd_buffer *cmd, struct kk_encoder_state *es);
++
+ void
+ cs_start_render(struct kk_cmd_buffer *cmd)
+ {
+@@ -319,9 +331,23 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    uint32_t view_mask = state->render.view_mask;
+    assert(state->render_pass_descriptor);
+ 
+-   cmd->gfx.cmd_buf = mtl_new_command_buffer(dev->mtl_handle);
+-   kk_dxvk_stat_cmd_buf(1);
+-   mtl_begin_command_buffer(cmd->gfx.cmd_buf, cmd->gfx.allocator);
++   if (kk_chain_enabled()) {
++      if (cmd->pre_gfx->encoder && !cmd->pre_gfx->in_chain) {
++         /* Work in its own command buffer (compute recorded during the previous
++          * pass) runs between the chain so far and this pass: cs_end appends it
++          * before this pass's chain is flushed. */
++         kk_chain_flush(cmd);
++      } else if (cmd->pre_gfx->encoder) {
++         /* Compute in the chain closes before a render encoder opens on it. */
++         kk_stop_encoder(cmd, cmd->pre_gfx);
++      }
++      cmd->gfx.cmd_buf = kk_chain_cmd_buf(cmd, &cmd->gfx);
++      atomic_fetch_add(&kk_chain_join_render, 1);
++   } else {
++      cmd->gfx.cmd_buf = mtl_new_command_buffer(dev->mtl_handle);
++      kk_dxvk_stat_cmd_buf(1);
++      mtl_begin_command_buffer(cmd->gfx.cmd_buf, cmd->gfx.allocator);
++   }
+    cmd->gfx.encoder = mtl_new_render_command_encoder_with_descriptor(
+       cmd->gfx.cmd_buf, state->render_pass_descriptor);
+ 
+@@ -359,12 +385,19 @@ cs_get_render(struct kk_cmd_buffer *cmd)
+ }
+ 
+ static void
+-kk_start_compute_encoder(struct kk_encoder_state *es, mtl_device *handle,
+-                         mtl_argument_table *argument_table)
++kk_start_compute_encoder(struct kk_cmd_buffer *cmd, struct kk_encoder_state *es,
++                         mtl_device *handle, mtl_argument_table *argument_table)
+ {
+-   es->cmd_buf = mtl_new_command_buffer(handle);
+-   kk_dxvk_stat_cmd_buf(1);
+-   mtl_begin_command_buffer(es->cmd_buf, es->allocator);
++   if (kk_chain_enabled() && !cmd->gfx.encoder) {
++      es->cmd_buf = kk_chain_cmd_buf(cmd, es);
++      atomic_fetch_add(&kk_chain_join_compute, 1);
++   } else {
++      if (cmd->gfx.encoder && cmd->chain_has_prior && es == cmd->pre_gfx)
++         atomic_fetch_add(&kk_chain_pre_in_render, 1);
++      es->cmd_buf = mtl_new_command_buffer(handle);
++      kk_dxvk_stat_cmd_buf(1);
++      mtl_begin_command_buffer(es->cmd_buf, es->allocator);
++   }
+    es->encoder = mtl_new_compute_command_encoder(es->cmd_buf);
+ 
+    /* Argument table won't ever change */
+@@ -379,13 +412,13 @@ cs_get_compute(struct kk_cmd_buffer *cmd, bool pre_gfx)
+    /* If we are not inside a render, we can just take pre_gfx. */
+    if (!cmd->gfx.encoder || pre_gfx) {
+       if (!cmd->pre_gfx->encoder) {
+-         kk_start_compute_encoder(cmd->pre_gfx, dev->mtl_handle,
++         kk_start_compute_encoder(cmd, cmd->pre_gfx, dev->mtl_handle,
+                                   cmd->argument_table);
+       }
+       encoder = cmd->pre_gfx->encoder;
+    } else {
+       if (!cmd->post_gfx->encoder) {
+-         kk_start_compute_encoder(cmd->post_gfx, dev->mtl_handle,
++         kk_start_compute_encoder(cmd, cmd->post_gfx, dev->mtl_handle,
+                                   cmd->argument_table);
+       }
+       encoder = cmd->post_gfx->encoder;
+@@ -394,6 +427,73 @@ cs_get_compute(struct kk_cmd_buffer *cmd, bool pre_gfx)
+    return encoder;
+ }
+ 
++/* Every Metal command buffer costs megabytes of allocator storage that stays for the life of the
++ * Vulkan command buffer, so encoders share one ("the chain") in encode order where the order of
++ * execution allows it. The chain ends when work in its own command buffer must run before the next
++ * encoder (compute recorded during a render pass, submitted after that pass), when a draw needs
++ * compute before it while earlier passes are in the chain (kk_draw splits the pass there), and at
++ * the end of the Vulkan command buffer. KK_DXVK_CHAIN=0 turns it off. */
++bool
++kk_chain_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *env = getenv("KK_DXVK_CHAIN");
++      enabled = !env || atoi(env) != 0;
++   }
++   return enabled;
++}
++
++mtl_command_buffer *
++kk_chain_cmd_buf(struct kk_cmd_buffer *cmd, struct kk_encoder_state *es)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++
++   if (!cmd->chain) {
++      cmd->chain = mtl_new_command_buffer(dev->mtl_handle);
++      kk_dxvk_stat_cmd_buf(1);
++      mtl_begin_command_buffer(cmd->chain, cmd->gfx.allocator);
++      cmd->chain_has_prior = false;
++      atomic_fetch_add(&kk_chain_new, 1);
++   }
++   es->in_chain = true;
++   return cmd->chain;
++}
++
++void
++kk_chain_flush(struct kk_cmd_buffer *cmd)
++{
++   if (!cmd->chain)
++      return;
++
++   /* Only closed encoders may be in it. */
++   assert(!cmd->gfx.in_chain || !cmd->gfx.encoder);
++   assert(!cmd->pre_gfx->in_chain || !cmd->pre_gfx->encoder);
++   assert(!cmd->post_gfx->in_chain || !cmd->post_gfx->encoder);
++
++   mtl_end_command_buffer(cmd->chain);
++   util_dynarray_append(&cmd->submit_cmd_bufs, cmd->chain);
++   cmd->chain = NULL;
++   cmd->chain_has_prior = false;
++}
++
++/* A draw that needs compute before it (predicates, unrolling, tessellation) records that compute
++ * in its own command buffer, submitted before the pass. With earlier passes in the chain it would
++ * run before them too, so the pass is split here and continued in a new chain. Same restart as
++ * kk_CmdPipelineBarrier2. */
++void
++kk_chain_split_for_draw(struct kk_cmd_buffer *cmd)
++{
++   if (!cmd->gfx.encoder || !cmd->chain_has_prior)
++      return;
++
++   cs_end(cmd);
++   kk_chain_flush(cmd);
++   kk_cmd_buffer_dirty_all_gfx(cmd);
++   cmd->state.gfx.need_to_start_render_pass = true;
++   atomic_fetch_add(&kk_chain_split, 1);
++}
++
+ static void
+ kk_stop_encoder(struct kk_cmd_buffer *cmd, struct kk_encoder_state *es)
+ {
+@@ -411,6 +511,14 @@ kk_stop_encoder(struct kk_cmd_buffer *cmd, struct kk_encoder_state *es)
+ 
+    util_dynarray_clear(&es->ts_resolves);
+ 
++   if (es->in_chain) {
++      assert(es->cmd_buf == cmd->chain);
++      es->in_chain = false;
++      es->cmd_buf = NULL;
++      cmd->chain_has_prior = true;
++      return;
++   }
++
+    mtl_end_command_buffer(es->cmd_buf);
+ 
+    util_dynarray_append(&cmd->submit_cmd_bufs, es->cmd_buf);
+@@ -429,6 +537,11 @@ cs_end(struct kk_cmd_buffer *cmd)
+        * the pre_gfx slot with its encoder still open, so it is submitted by a
+        * later cs_end() and therefore always ends up after gfx. This is why
+        * every flush site calls cs_end() twice. */
++      if (!cmd->gfx.encoder && !cmd->pre_gfx->in_chain) {
++         /* Compute recorded during the previous pass, in its own command
++          * buffer: it runs after the chain, so the chain goes first. */
++         kk_chain_flush(cmd);
++      }
+       kk_stop_encoder(cmd, cmd->pre_gfx);
+ 
+       SWAP(cmd->pre_gfx, cmd->post_gfx);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 19928d1..ad42a3a 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -210,6 +210,8 @@ struct kk_encoder_state {
+    mtl_command_encoder *encoder;
+    mtl_command_allocator *allocator;
+    mtl_command_buffer *cmd_buf;
++   /* cmd_buf is the command buffer's shared chain, not this state's own. */
++   bool in_chain;
+    /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
+    struct util_dynarray ts_resolves;
+ };
+@@ -217,6 +219,11 @@ struct kk_encoder_state {
+ struct kk_cmd_buffer {
+    struct vk_command_buffer vk;
+ 
++   /* Encoders share one Metal command buffer where ordering allows (see kk_chain_cmd_buf). */
++   mtl_command_buffer *chain;
++   /* The chain holds a finished encoder before the one being recorded. */
++   bool chain_has_prior;
++
+    struct kk_encoder_state gfx;
+    /* pre and post gfx encoder states swap after every gfx encoder is committed */
+    struct kk_encoder_state cmp[2];
+@@ -291,6 +298,10 @@ void cs_start_render(struct kk_cmd_buffer *cmd);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd, bool pre_gfx);
+ void cs_end(struct kk_cmd_buffer *cmd);
++bool kk_chain_enabled(void);
++mtl_command_buffer *kk_chain_cmd_buf(struct kk_cmd_buffer *cmd, struct kk_encoder_state *es);
++void kk_chain_flush(struct kk_cmd_buffer *cmd);
++void kk_chain_split_for_draw(struct kk_cmd_buffer *cmd);
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+                                         uint64_t addr);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 14072e3..a7b8828 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1901,16 +1901,10 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+ static void
+ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+-   kk_flush_gfx_state(cmd);
+-
+    data->restart = cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable;
+    data->restart_index =
+       cmd->vk.dynamic_graphics_state.ia.primitive_restart_index;
+ 
+-   /* Convert to indirect and process predicates. Skip draw if we fail. */
+-   if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
+-      return;
+-
+    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
+ 
+    /* Unroll geometry. Skip draw if we fail. No need to unroll if tessellation
+@@ -1919,6 +1913,21 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+                                     requires_index_promotion(data) ||
+                                     requires_unroll_robustness(cmd, data) ||
+                                     requires_unroll_restart(cmd, data));
++
++   /* Compute ahead of this draw goes in its own command buffer, before the
++    * pass: with earlier passes in the chain, the pass has to split first. */
++   if (tess || requires_unroll || data->predicate_count > 0) {
++      kk_chain_split_for_draw(cmd);
++      if (cmd->state.gfx.need_to_start_render_pass)
++         kk_force_attachment_load(cmd);
++   }
++
++   kk_flush_gfx_state(cmd);
++
++   /* Convert to indirect and process predicates. Skip draw if we fail. */
++   if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
++      return;
++
+    if (requires_unroll && !kk_unroll_geometry(cmd, data))
+       return;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 912901e..937d212 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -39,6 +39,7 @@ rerecord_cmd_buffer(struct kk_cmd_buffer *cmd)
+ 
+    cs_end(cmd);
+    cs_end(cmd);
++   kk_chain_flush(cmd);
+ 
+    /* Need to ensure the new buffers allocated at record are resident. */
+    kk_device_make_resources_resident(dev);

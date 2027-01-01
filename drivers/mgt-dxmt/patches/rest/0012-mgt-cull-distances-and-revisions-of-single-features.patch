@@ -1,0 +1,785 @@
+Cull distances; ray tracing is reported by default; the shader cache's keys carry revisions of single features, so a change of one feature converts only the shaders that use it.
+
+--- a/src/airconv/air_signature.hpp
++++ b/src/airconv/air_signature.hpp
+@@ -644,7 +644,9 @@
+   uint32_t DefineOutput(const FunctionOutput &output);
+   uint32_t DefineMeshVertexOutput(const MeshVertexOutput &output);
+   uint32_t DefineMeshPrimitiveOutput(const MeshPrimitiveOutput &output);
+-  void UseEarlyFragmentTests() { early_fragment_tests = true; }
++  void UseEarlyFragmentTests(bool use = true) { early_fragment_tests = use; }
++  bool EarlyFragmentTests() const { return early_fragment_tests; }
++  const std::vector<FunctionOutput> &Outputs() const { return outputs; }
+   void UseMaxWorkgroupSize(uint32_t size) { max_work_group_size = size; }
+   void UseMaxMeshWorkgroupSize(uint32_t size) { max_mesh_work_group_size = size; }
+ 
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -231,6 +231,8 @@
+    * pixel shader has each of its inputs in. DXC packs a mesh shader's vertex and primitive outputs apart and the pixel
+    * shader's inputs together, so the same value can be in other columns there. */
+   SM50_SHADER_MESH_VARYING_COLUMNS = 64,
++  /** MGT: the pixel shader culls by the cull distances of the stage before it (SM50_SHADER_CULL_DISTANCES_DATA) */
++  SM50_SHADER_CULL_DISTANCES = 65,
+ };
+ 
+ struct SM50_SHADER_COMPILATION_ARGUMENT_DATA {
+@@ -439,6 +441,22 @@
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+   uint32_t count;
+   const struct SM50_VARYING_MASK *entries;
++};
++
++/**
++ * MGT: SV_CullDistance of a vertex or domain shader, given to all of its pipeline's stages (after Mullion's
++ * SM50_CULL_VARYING, LGPL-2.1+). Direct3D drops a primitive when one distance is negative or NaN at all its vertices.
++ * The stage passes on, for each distance, a float: 1 at a vertex in front, 0 at one behind. The pixel shader discards
++ * a pixel where one of them and both its derivatives are 0: only a primitive that is behind with all its vertices has
++ * that. (A geometry or mesh shader marks its primitives itself.)
++ */
++struct SM50_SHADER_CULL_DISTANCES_DATA {
++  void *next;
++  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
++  uint32_t count;
++  /** Depth is clamped, not clipped: the pixel shader writes its depth itself, as Metal does not clamp the interpolated
++   * depth rightly for a shader that may discard. */
++  bool depth_clamp;
+ };
+ 
+ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -304,6 +304,24 @@
+   return RegisterComponentType::Unknown;
+ }
+ 
++/* MGT: 1 where the vertex is in front of cull distance `i`, 0 where it is behind it (negative or NaN) */
++llvm::Value *
++cull_distance_in_front(
++    const SM50ShaderInternal *shader, const io_binding_map &io, llvm::IRBuilder<> &builder, air::AirType &types, uint32_t i
++) {
++  auto one = llvm::ConstantFP::get(types._float, 1.0), zero = llvm::ConstantFP::get(types._float, 0.0);
++  if (i >= shader->cull_distance_scalars.size() || shader->cull_distance_scalars[i].reg >= io.output_element_count)
++    return one;
++  auto &scalar = shader->cull_distance_scalars[i];
++  auto distance = builder.CreateLoad(
++      types._float, builder.CreateGEP(
++                        io.output.ptr_float4->getType()->getNonOpaquePointerElementType(), io.output.ptr_float4,
++                        {builder.getInt32(0), builder.getInt32(scalar.reg), builder.getInt32(scalar.component)}
++                    )
++  );
++  return builder.CreateSelect(builder.CreateFCmpOGE(distance, zero), one, zero);
++}
++
+ llvm::Error convert_dxbc_pixel_shader(
+   SM50ShaderInternal *pShaderInternal, const char *name,
+   llvm::LLVMContext &context, llvm::Module &module,
+@@ -385,6 +403,33 @@
+     });
+   }
+ 
++  // MGT: the cull distances of the stage before, linear in the window (SM50_SHADER_CULL_DISTANCES_DATA)
++  std::vector<uint32_t> culls;
++  uint32_t cull_position = ~0u, cull_depth = ~0u;
++  SM50_SHADER_CULL_DISTANCES_DATA *cull_data = nullptr;
++  if (args_get_data<SM50_SHADER_CULL_DISTANCES, SM50_SHADER_CULL_DISTANCES_DATA>(pArgs, &cull_data)) {
++    for (uint32_t i = 0; i < cull_data->count; i++)
++      culls.push_back(func_signature.DefineInput(air::InputFragmentStageIn{
++          .user = "mgt_cull" + std::to_string(i), .type = air::msl_float,
++          .interpolation = air::Interpolation::center_no_perspective, .pull_mode = false
++      }));
++    bool writes_depth = false;
++    for (auto &output : func_signature.Outputs())
++      writes_depth |= std::holds_alternative<air::OutputDepth>(output);
++    // Metal's early test writes the depth of a pixel that is then discarded. A shader that writes neither memory nor
++    // depth looks the same with the test after it
++    bool writes_memory = false;
++    for (auto &[id, uav] : shader_info->uavMap)
++      writes_memory |= uav.written || uav.with_counter;
++    if (!writes_memory && !writes_depth)
++      func_signature.UseEarlyFragmentTests(false);
++    if (cull_data->depth_clamp && !writes_depth && !pso_disable_depth_output && !func_signature.EarlyFragmentTests()) {
++      cull_position =
++          func_signature.DefineInput(air::InputPosition{.interpolation = air::Interpolation::center_no_perspective});
++      cull_depth = func_signature.DefineOutput(air::OutputDepth{air::DepthArgument::any});
++    }
++  }
++
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D10_SB_PIXEL_SHADER, rootsig->bytecode,
+                                    rootsig->bytecode_length
+@@ -446,6 +491,31 @@
+ 
+   IOHelper io(air, function, types, resource_map);
+ 
++  // MGT: a pixel of a primitive that a cull distance drops is discarded before the shader does anything
++  if (culls.size()) {
++    auto zero = llvm::ConstantFP::get(types._float, 0.0);
++    llvm::Value *culled = builder.getFalse();
++    for (auto index : culls) {
++      auto in_front = function->getArg(index);
++      auto flat = builder.CreateAnd(
++          builder.CreateFCmpOEQ(air.CreateDerivative(in_front, false), zero),
++          builder.CreateFCmpOEQ(air.CreateDerivative(in_front, true), zero)
++      );
++      culled = builder.CreateOr(culled, builder.CreateAnd(builder.CreateFCmpOEQ(in_front, zero), flat));
++    }
++    auto discard = llvm::BasicBlock::Create(context, "cull_discard", function, epilogue_bb);
++    auto live = llvm::BasicBlock::Create(context, "cull_live", function, epilogue_bb);
++    builder.CreateCondBr(culled, discard, live);
++    builder.SetInsertPoint(discard);
++    air.CreateDiscard();
++    // and does nothing more: Metal keeps a discarded run's memory writes under multisampling
++    if (function->getReturnType()->isVoidTy())
++      builder.CreateRetVoid();
++    else
++      builder.CreateRet(llvm::Constant::getNullValue(function->getReturnType()));
++    builder.SetInsertPoint(live);
++  }
++
+   if (auto err = prologue.Run(io)) {
+     return err;
+   }
+@@ -463,6 +533,10 @@
+     return err;
+   }
+   auto value = epilogue_result.get();
++  if (cull_depth != ~0u && value) // MGT
++    value = builder.CreateInsertValue(
++        value, builder.CreateExtractElement(function->getArg(cull_position), (uint64_t)2), {cull_depth}
++    );
+   if (value == nullptr) {
+     builder.CreateRetVoid();
+   } else {
+@@ -683,6 +757,14 @@
+       air::OutputClipDistance{pShaderInternal->clip_distance_scalars.size()}
+     );
+   };
++  // MGT: whether each vertex is in front of each cull distance (SM50_SHADER_CULL_DISTANCES_DATA)
++  std::vector<uint32_t> cull_out_idx;
++  SM50_SHADER_CULL_DISTANCES_DATA *cull_data = nullptr;
++  if (args_get_data<SM50_SHADER_CULL_DISTANCES, SM50_SHADER_CULL_DISTANCES_DATA>(pArgs, &cull_data))
++    for (uint32_t i = 0; i < cull_data->count; i++)
++      cull_out_idx.push_back(
++          func_signature.DefineOutput(air::OutputVertex{.user = "mgt_cull" + std::to_string(i), .type = air::msl_float})
++      );
+ 
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D10_SB_VERTEX_SHADER, rootsig->bytecode,
+@@ -818,6 +900,10 @@
+       value, clip_distance_array, {clip_distance_out_idx}
+     );
+   };
++  for (uint32_t i = 0; value && i < cull_out_idx.size(); i++) // MGT
++    value = builder.CreateInsertValue(
++        value, cull_distance_in_front(pShaderInternal, resource_map, builder, types, i), {cull_out_idx[i]}
++    );
+ 
+   if (value == nullptr) {
+     builder.CreateRetVoid();
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -162,6 +162,7 @@
+     ViewportArrayIndex,     // per primitive
+     PrimitiveID,            // per primitive
+     CullPrimitive,          // per primitive
++    CullDistance,           // MGT: cull distances from `clip_index` on, and vertex data as well
+     Ignored,                // SV_ShadingRate: variable rate shading isn't offered
+   };
+   Kind kind = Unused;
+@@ -183,6 +184,8 @@
+   uint32_t vertex_slots = 0;
+   uint32_t primitive_slots = 0;
+   uint32_t clip_distances = 0;
++  uint32_t cull_distances = 0;  // MGT
++  bool culls_primitives = false; // MGT: it writes SV_CullPrimitive
+   // by signature element id, then row
+   std::vector<std::vector<MeshOutputElement>> vertex_elements;
+   std::vector<std::vector<MeshOutputElement>> primitive_elements;
+@@ -269,6 +272,11 @@
+   // Slots written in parts get one copy per vertex or primitive: slot | (primitive ? 0x80000000 : 0) to
+   // [max count x <4 x i32>].
+   std::unordered_map<uint32_t, llvm::Value *> mesh_whole_slots;
++  // MGT: a mesh shader with cull distances: what its threads leave for the end of the group (threadgroup memory)
++  llvm::GlobalVariable *mesh_cull_out = nullptr;     // [max_vertices x [cull_distances x i8]]: behind it
++  llvm::GlobalVariable *mesh_cull_corners = nullptr; // [max_primitives x [3 x i32]]
++  llvm::GlobalVariable *mesh_cull_flags = nullptr;   // [max_primitives x i8]: SV_CullPrimitive
++  llvm::GlobalVariable *mesh_cull_count = nullptr;   // i32: primitives
+ };
+ 
+ struct context {
+@@ -293,6 +301,11 @@
+   // shader). Only such a stage may let operations that don't feed its system-value outputs fuse.
+   bool feeds_rasterizer = false;
+ };
++
++llvm::Value *cull_distance_in_front(
++    const class SM50ShaderInternal *shader, const io_binding_map &io, llvm::IRBuilder<> &builder, air::AirType &types,
++    uint32_t i
++); // MGT
+ 
+ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
+   BasicBlock *entry, context &ctx, llvm::BasicBlock *return_bb
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -168,6 +168,9 @@
+         air::OutputClipDistance{.count = pShaderInternal->clip_distance_scalars.size()}
+     );
+   }
++  const bool culls = !pShaderInternal->cull_distance_scalars.empty(); // MGT
++  if (culls)
++    func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveCulled{});
+ 
+   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
+ 
+@@ -201,6 +204,14 @@
+   auto primitive_count = builder.CreateAlloca(types._int, nullptr, "primitive_count");
+   builder.CreateStore(zero_const, primitive_count);
+ 
++  // MGT: the cull distances (a bit each) the last two vertices of the strip are behind
++  llvm::Value *behind_before[2] = {};
++  for (auto &before : behind_before)
++    if (culls) {
++      before = builder.CreateAlloca(types._int, nullptr, "behind_before");
++      builder.CreateStore(zero_const, before);
++    }
++
+   auto mesh_ptr = function->getArg(mesh_idx);
+ 
+   resource_map.mesh = mesh_ptr;
+@@ -217,6 +228,31 @@
+     }
+   };
+ 
++  // MGT: a vertex ends the primitive that began `corners - 1` vertices before it in its strip. One whose corners are
++  // all behind the same cull distance is dropped (D3D11.3 15.4.2)
++  auto emit_culled = [&](llvm::Value *in_strip, llvm::Value *primitive, uint32_t corners) {
++    if (!culls)
++      return;
++    llvm::Value *behind = zero_const;
++    for (uint32_t i = 0; i < pShaderInternal->cull_distance_scalars.size(); i++) {
++      auto out = builder.CreateFCmpOEQ(
++          cull_distance_in_front(pShaderInternal, resource_map, builder, types, i), llvm::ConstantFP::get(types._float, 0.0)
++      );
++      behind = builder.CreateOr(behind, builder.CreateShl(builder.CreateZExt(out, types._int), i));
++    }
++    auto all = behind;
++    for (uint32_t i = 0; i + 1 < corners; i++)
++      all = builder.CreateAnd(all, builder.CreateLoad(types._int, behind_before[i]));
++    builder.CreateStore(builder.CreateLoad(types._int, behind_before[0]), behind_before[1]);
++    builder.CreateStore(behind, behind_before[0]);
++    // before that vertex there is no whole primitive: the one this vertex begins is marked as kept until its end
++    auto whole = builder.CreateICmpUGE(in_strip, builder.getInt32(corners - 1));
++    air.CreateSetMeshPrimitiveCulled(
++        builder.CreateSelect(whole, builder.CreateSub(primitive, builder.getInt32(corners - 1)), primitive),
++        builder.CreateAnd(whole, builder.CreateICmpNE(all, zero_const))
++    );
++  };
++
+   IOHelper io(air, function, types, resource_map);
+ 
+   if (topology == air::MeshOutputTopology::Triangle) {
+@@ -237,6 +273,7 @@
+         h(gs_out_ctx, io);
+       }
+       emit_clip_distances(current_vertex_with_offset);
++      emit_culled(current_write_vertex, current_primitive_idx, 3);
+ 
+       auto triple_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(3));
+       air.CreateSetMeshIndex(
+@@ -285,6 +322,7 @@
+         h(gs_out_ctx, io);
+       }
+       emit_clip_distances(current_vertex_with_offset);
++      emit_culled(current_write_vertex, current_primitive_idx, 2);
+ 
+       auto double_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(2));
+       air.CreateSetMeshIndex(
+@@ -322,6 +360,7 @@
+         h(gs_out_ctx, io);
+       }
+       emit_clip_distances(current_write_vertex);
++      emit_culled(current_write_vertex, current_write_vertex, 1);
+       air.CreateSetMeshPointSize(current_write_vertex, air.getFloat(1.0));
+       air.CreateSetMeshIndex(current_write_vertex, current_write_vertex);
+     };
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -953,6 +953,13 @@
+         air::OutputClipDistance{.count = pShaderInternal->clip_distance_scalars.size()}
+     );
+   }
++  // MGT: whether each vertex is in front of each cull distance (SM50_SHADER_CULL_DISTANCES_DATA)
++  SM50_SHADER_CULL_DISTANCES_DATA *cull_data = nullptr;
++  args_get_data<SM50_SHADER_CULL_DISTANCES, SM50_SHADER_CULL_DISTANCES_DATA>(pArgs, &cull_data);
++  for (uint32_t i = 0; cull_data && i < cull_data->count; i++)
++    func_signature.DefineMeshVertexOutput(air::OutputMeshData{
++        .user = "mgt_cull" + std::to_string(i), .type = air::msl_float, .index = pShaderInternal->num_mesh_vertex_data + i
++    });
+ 
+   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, rasterization_disabled);
+ 
+@@ -1108,6 +1115,11 @@
+         vertex_id, builder.getInt32(x.index()), builder.CreateLoad(types._float, src_ptr)
+     );
+   }
++  for (uint32_t i = 0; cull_data && i < cull_data->count; i++) // MGT
++    air.CreateSetMeshVertexData(
++        vertex_id, pShaderInternal->num_mesh_vertex_data + i,
++        cull_distance_in_front(pShaderInternal, resource_map, builder, types, i)
++    );
+ 
+   if (rta_idx_out != ~0u) {
+     auto src_ptr = builder.CreateGEP(
+--- a/src/airconv/dxil_converter_mesh.cpp
++++ b/src/airconv/dxil_converter_mesh.cpp
+@@ -110,7 +110,7 @@
+ bool
+ has_slot(const MeshOutputElement &element) {
+   return element.kind == MeshOutputElement::Position || element.kind == MeshOutputElement::Data ||
+-         element.kind == MeshOutputElement::ClipDistance;
++         element.kind == MeshOutputElement::ClipDistance || element.kind == MeshOutputElement::CullDistance;
+ }
+ 
+ uint32_t
+@@ -270,7 +270,13 @@
+         auto user = element_attribute_name(element, row);
+         if (auto err = user.takeError())
+           return err;
+-        out.kind = clip ? MeshOutputElement::ClipDistance : MeshOutputElement::Data;
++        out.kind = clip ? MeshOutputElement::ClipDistance
++                   : element.semantic_kind == SemanticKind::CullDistance ? MeshOutputElement::CullDistance // MGT
++                                                                         : MeshOutputElement::Data;
++        if (out.kind == MeshOutputElement::CullDistance) {
++          out.clip_index = stage->cull_distances;
++          stage->cull_distances += element.cols;
++        }
+         out.type = *type;
+         out.user = *user; // MGT
+         out.data_index = vertex_data++;
+@@ -295,6 +301,8 @@
+     return unsupported("dxil: more than 8 clip distances");
+   if (stage->clip_distances)
+     shader->func_signature.DefineMeshVertexOutput(air::OutputClipDistance{.count = stage->clip_distances});
++  if (stage->cull_distances) // MGT
++    shader->func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveCulled{});
+ 
+   // The per-primitive signature is the third one (where a hull shader has its patch constants).
+   stage->primitive_elements.resize(entry.patch_constants.size());
+@@ -342,6 +350,7 @@
+         break;
+       case SemanticKind::CullPrimitive:
+         out.kind = MeshOutputElement::CullPrimitive;
++        stage->culls_primitives = true; // MGT
+         shader->func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveCulled{});
+         break;
+       case SemanticKind::ShadingRate:
+@@ -474,6 +483,16 @@
+                      : nullptr;
+     if (!Flag)
+       return unsupported("dxil: unsupported SV_CullPrimitive type");
++    if (io.mesh_cull_flags) { // MGT: joined with the cull distances at the group's end
++      auto *Kept = ir.CreateSelect(
++          ir.CreateICmpULT(*Index, ir.getInt32(io.mesh_stage->max_primitives)), *Index, ir.getInt32(0)
++      );
++      ir.CreateStore(
++          ir.CreateZExt(Flag, ir.getInt8Ty()),
++          ir.CreateInBoundsGEP(io.mesh_cull_flags->getValueType(), io.mesh_cull_flags, {ir.getInt32(0), Kept})
++      );
++      return (llvm::Value *)nullptr;
++    }
+     air.CreateSetMeshPrimitiveCulled(*Index, Flag);
+     return (llvm::Value *)nullptr;
+   }
+@@ -505,7 +524,8 @@
+   if (TyStored->isFloatTy()) {
+     Bits = ir.CreateBitCast(Stored, ir.getInt32Ty());
+   } else if (TyStored->isHalfTy()) {
+-    if (Element->kind == MeshOutputElement::Position || Element->kind == MeshOutputElement::ClipDistance)
++    if (Element->kind == MeshOutputElement::Position || Element->kind == MeshOutputElement::ClipDistance ||
++        Element->kind == MeshOutputElement::CullDistance)
+       Bits = ir.CreateBitCast(air.CreateConvertToFloat(Stored), ir.getInt32Ty());
+     else
+       Bits = ir.CreateZExt(ir.CreateBitCast(Stored, ir.getInt16Ty()), ir.getInt32Ty());
+@@ -524,6 +544,19 @@
+         *Index, ir.getInt32(Element->clip_index + Col), ir.CreateBitCast(Bits, ir.getFloatTy())
+     );
+ 
++  if (Element->kind == MeshOutputElement::CullDistance && io.mesh_cull_out) { // MGT: negative or NaN is behind it
++    auto *Behind = ir.CreateFCmpULT(ir.CreateBitCast(Bits, ir.getFloatTy()), llvm::ConstantFP::get(ir.getFloatTy(), 0.0));
++    auto *Vertex =
++        ir.CreateSelect(ir.CreateICmpULT(*Index, ir.getInt32(io.mesh_stage->max_vertices)), *Index, ir.getInt32(0));
++    ir.CreateStore(
++        ir.CreateZExt(Behind, ir.getInt8Ty()),
++        ir.CreateInBoundsGEP(
++            io.mesh_cull_out->getValueType(), io.mesh_cull_out,
++            {ir.getInt32(0), Vertex, ir.getInt32(Element->clip_index + Col)}
++        )
++    );
++  }
++
+   if (!Last)
+     return (llvm::Value *)nullptr;
+ 
+@@ -571,6 +604,8 @@
+     if (!Primitives)
+       return Primitives.takeError();
+     air.CreateSetMeshPrimitiveCount(*Primitives);
++    if (io.mesh_cull_count) // MGT
++      ir.CreateStore(*Primitives, io.mesh_cull_count);
+     return (llvm::Value *)nullptr;
+   }
+   case kOpEmitIndices: {
+@@ -586,6 +621,16 @@
+       if (!Vertex)
+         return Vertex.takeError();
+       air.CreateSetMeshIndex(ir.CreateAdd(First, ir.getInt32(i)), *Vertex);
++      if (io.mesh_cull_corners) { // MGT
++        auto *Kept = ir.CreateSelect(
++            ir.CreateICmpULT(*Primitive, ir.getInt32(io.mesh_stage->max_primitives)), *Primitive, ir.getInt32(0)
++        );
++        ir.CreateStore(
++            *Vertex, ir.CreateInBoundsGEP(
++                         io.mesh_cull_corners->getValueType(), io.mesh_cull_corners, {ir.getInt32(0), Kept, ir.getInt32(i)}
++                     )
++        );
++      }
+     }
+     return (llvm::Value *)nullptr;
+   }
+@@ -684,6 +729,55 @@
+ }
+ 
+ /**
++ * MGT: the end of a mesh shader's group with cull distances: once every thread has written its vertices and indices,
++ * each takes the primitives a group's size apart from its own index and drops those whose corners are all behind one
++ * distance, or that the shader dropped itself (after Mullion's export_mesh, LGPL-2.1+).
++ */
++void
++mark_culled_primitives(
++    llvm::IRBuilder<> &ir, llvm::air::AIRBuilder &air, io_binding_map &io, const MeshStageInfo &stage,
++    llvm::Function *function, const uint32_t (&group)[3]
++) {
++  auto at = [&](llvm::GlobalVariable *array, std::initializer_list<llvm::Value *> index) {
++    llvm::SmallVector<llvm::Value *, 3> all{ir.getInt32(0)};
++    all.append(index);
++    return ir.CreateInBoundsGEP(array->getValueType(), array, all);
++  };
++  auto *byte = ir.getInt8Ty(), *word = ir.getInt32Ty();
++  air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
++  llvm::Value *set = ir.CreateLoad(word, io.mesh_cull_count), *most = ir.getInt32(stage.max_primitives);
++  auto *count = ir.CreateSelect(ir.CreateICmpULT(set, most), set, most);
++  auto *from = ir.GetInsertBlock();
++  auto *head = llvm::BasicBlock::Create(ir.getContext(), "cull_head", function);
++  auto *body = llvm::BasicBlock::Create(ir.getContext(), "cull_body", function);
++  auto *done = llvm::BasicBlock::Create(ir.getContext(), "cull_done", function);
++  ir.CreateBr(head);
++  ir.SetInsertPoint(head);
++  auto *primitive = ir.CreatePHI(word, 2);
++  primitive->addIncoming(io.mesh_thread_index, from);
++  ir.CreateCondBr(ir.CreateICmpULT(primitive, count), body, done);
++  ir.SetInsertPoint(body);
++  llvm::Value *corners[3] = {};
++  const uint32_t corner_count = stage.topology == 1 ? 2 : 3;
++  for (uint32_t i = 0; i < corner_count; i++) {
++    auto *vertex = ir.CreateLoad(word, at(io.mesh_cull_corners, {primitive, ir.getInt32(i)}));
++    corners[i] = ir.CreateSelect(ir.CreateICmpULT(vertex, ir.getInt32(stage.max_vertices)), vertex, ir.getInt32(0));
++  }
++  llvm::Value *culled = io.mesh_cull_flags ? (llvm::Value *)ir.CreateLoad(byte, at(io.mesh_cull_flags, {primitive}))
++                                           : ir.getInt8(0);
++  for (uint32_t distance = 0; distance < stage.cull_distances; distance++) {
++    llvm::Value *behind = ir.getInt8(1);
++    for (uint32_t i = 0; i < corner_count; i++)
++      behind = ir.CreateAnd(behind, ir.CreateLoad(byte, at(io.mesh_cull_out, {corners[i], ir.getInt32(distance)})));
++    culled = ir.CreateOr(culled, behind);
++  }
++  air.CreateSetMeshPrimitiveCulled(primitive, ir.CreateICmpNE(culled, ir.getInt8(0)));
++  primitive->addIncoming(ir.CreateAdd(primitive, ir.getInt32(group[0] * group[1] * group[2])), body);
++  ir.CreateBr(head);
++  ir.SetInsertPoint(done);
++}
++
++/**
+  * The body both stages share: the thread arguments, then the shader's blocks. `prepare` runs in the entry block
+  * before the blocks are converted.
+  */
+@@ -790,6 +884,24 @@
+       resource_map.mesh_whole_slots[key] =
+           builder.CreateAlloca(llvm::ArrayType::get(slot_type, std::max(count, 1u)));
+     }
++    if (stage.cull_distances && stage.max_vertices && stage.max_primitives) { // MGT
++      auto shared = [&](llvm::Type *type, const char *label) {
++        auto *variable = new llvm::GlobalVariable(
++            module, type, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(type), label, nullptr,
++            llvm::GlobalValue::NotThreadLocal, 3
++        );
++        variable->setAlignment(llvm::Align(4));
++        return variable;
++      };
++      auto *byte = builder.getInt8Ty();
++      resource_map.mesh_cull_out =
++          shared(llvm::ArrayType::get(llvm::ArrayType::get(byte, stage.cull_distances), stage.max_vertices), "mesh_cull_out");
++      resource_map.mesh_cull_corners =
++          shared(llvm::ArrayType::get(llvm::ArrayType::get(builder.getInt32Ty(), 3), stage.max_primitives), "mesh_cull_corners");
++      resource_map.mesh_cull_count = shared(builder.getInt32Ty(), "mesh_cull_count");
++      if (stage.culls_primitives)
++        resource_map.mesh_cull_flags = shared(llvm::ArrayType::get(byte, stage.max_primitives), "mesh_cull_flags");
++    }
+   }
+ 
+   struct context ctx{
+@@ -820,6 +932,8 @@
+   auto epilogue_result = epilogue.Run(function->getReturnType(), io);
+   if (auto err = epilogue_result.takeError())
+     return err;
++  if (resource_map.mesh_cull_out)
++    mark_culled_primitives(builder, air, resource_map, stage, function, pShaderInternal->threadgroup_size);
+   builder.CreateRetVoid();
+ 
+   module.getOrInsertNamedMetadata(is_mesh ? "air.mesh" : "air.object")->addOperand(function_metadata);
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -551,6 +551,50 @@
+   }
+ }
+ 
++// MGT: the cull distances of a pipeline whose last stage before the rasterizer is `stage`, a vertex or domain shader:
++// the pixel shader drops their primitives (SM50_SHADER_CULL_DISTANCES_DATA). A pipeline without a pixel shader gets one
++// that does nothing else.
++struct CullDistances {
++  SM50_SHADER_CULL_DISTANCES_DATA data{};
++  D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;
++
++  CullDistances(
++      const D3D12_GRAPHICS_PIPELINE_STATE_DESC *&pDesc, const D3D12_SHADER_BYTECODE &stage, bool off,
++      SM50_SHADER_COMMON_DATA &common
++  ) {
++    data.type = SM50_SHADER_CULL_DISTANCES;
++    data.count = off || pDesc->StreamOutput.NumEntries ? 0 : OutputCullDistances(stage);
++    if (!data.count)
++      return;
++    data.depth_clamp = !pDesc->RasterizerState.DepthClipEnable;
++    data.next = common.next;
++    common.next = &data;
++    if (pDesc->PS.pShaderBytecode)
++      return;
++    // ps_5_0: no inputs, no outputs, "ret"
++    static const uint32_t empty[] = {
++        0x43425844, 0, 0, 0, 0, 1, 96, 3, 44, 60, 76, // "DXBC", no digest, version, size, 3 parts at
++        0x4e475349, 8, 0, 8,                          // "ISGN"
++        0x4e47534f, 8, 0, 8,                          // "OSGN"
++        0x58454853, 12, 0x00000050, 3, 0x0100003e,    // "SHEX": ps_5_0, 3 words, ret
++    };
++    static_assert(sizeof(empty) == 96);
++    desc = *pDesc;
++    desc.PS = {empty, sizeof(empty)};
++    pDesc = &desc;
++  }
++
++  void
++  Hash(Sha1HashState &state) const {
++    if (!data.count)
++      return;
++    state.update(uint32_t(0x6c6c7563u)); // "cull"
++    state.update(kCullDistanceRevision);
++    state.update(data.count);
++    state.update(uint32_t(data.depth_clamp));
++  }
++};
++
+ HRESULT
+ ExtractMTLInputLayoutElements(
+     MTLD3D12Device *device, const void *pShaderBytecodeWithInputSignature,
+@@ -876,6 +920,8 @@
+   bool ps_inputs_retried_ = false;
+   uint8_t ps_zero_components_[32] = {};
+   uint8_t ps_input_types_[32] = {};
++  // MGT: set when Metal refused this pipeline with its cull distances (CullDistances); it is made without them.
++  bool no_culls_ = false;
+ 
+ private:
+ 
+@@ -1345,6 +1391,9 @@
+     ShaderOptStats opt_stats;
+     PrepareShaderOptions(common, opt_stats);
+ 
++    const auto *whole_desc = pDesc; // MGT
++    CullDistances culls(pDesc, pDesc->VS, no_culls_, common);
++
+     // Alloy shaderopt 0x40: both compiles get the same varying list (chained after common, which both chains end
+     // in); made again without it if a compile or the Metal pipeline refuses it.
+     VaryingList varying_list;
+@@ -1359,7 +1408,7 @@
+       WARN("CreatePipelineState: ", what, " with packed varyings; making it without them");
+       debug_stats::Add(debug_stats::ShaderOptVaryingPackRetry);
+       no_varying_pack_ = true;
+-      return MTLD3D12GraphicsPipelineStateImpl::Initialize(pDesc);
++      return MTLD3D12GraphicsPipelineStateImpl::Initialize(whole_desc);
+     };
+ 
+     auto &cache = D3D12ShaderCache::instance();
+@@ -1435,6 +1484,7 @@
+         variant_state.update(uint32_t(element.step_rate));
+       }
+       HashVaryingList(variant_state, varyings);
++      culls.Hash(variant_state);
+       if (has_so) {
+         variant_state.update(uint32_t(0x736f3132u)); // "so12"
+         variant_state.update(uint32_t(data_so.rasterize));
+@@ -1558,6 +1608,7 @@
+       variant_state.update(data_ps.unorm_output_reg_mask);
+       variant_state.update(data_ps.pixel_formats);
+       HashVaryingList(variant_state, varyings);
++      culls.Hash(variant_state);
+       // (only when set, so every pipeline Metal took as it was keeps its cached functions)
+       if (zero_inputs_on) {
+         variant_state.update(uint32_t(0x7a65726fu)); // "zero"
+@@ -1615,10 +1666,15 @@
+           ps_inputs_retried_ = true;
+           if (PixelInputsToRetry(pDesc->VS.pShaderBytecode, pDesc->PS.pShaderBytecode,
+                                  err.description().getUTF8String(), ps_zero_components_, ps_input_types_))
+-            return MTLD3D12GraphicsPipelineStateImpl::Initialize(pDesc);
++            return MTLD3D12GraphicsPipelineStateImpl::Initialize(whole_desc);
+         }
+         if (varyings)
+           return retry_without_varying_pack(err.description().getUTF8String());
++        if (culls.data.count) {
++          WARN("CreatePipelineState: ", err.description().getUTF8String(), " with cull distances; making it without");
++          no_culls_ = true;
++          return MTLD3D12GraphicsPipelineStateImpl::Initialize(whole_desc);
++        }
+         ERR("Failed to create PSO: ", err.description().getUTF8String());
+         return E_FAIL;
+       }
+@@ -1989,6 +2045,8 @@
+     common.next = nullptr;
+     ShaderOptStats opt_stats;
+     PrepareShaderOptions(common, opt_stats);
++    const auto *whole_desc = pDesc; // MGT
++    CullDistances culls(pDesc, pDesc->DS, no_culls_, common);
+ 
+     if (pDesc->VS.pShaderBytecode && pDesc->HS.pShaderBytecode && pDesc->DS.pShaderBytecode) {
+       if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
+@@ -2166,6 +2224,11 @@
+ 
+     pso = metal.newRenderPipelineState(info, err);
+ 
++    if (!pso && culls.data.count) { // MGT
++      WARN("CreatePipelineState: ", err.description().getUTF8String(), " with cull distances; making it without");
++      no_culls_ = true;
++      return Initialize(whole_desc);
++    }
+     if (!pso) {
+       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
+       return E_FAIL;
+--- a/src/d3d12/d3d12_raytracing.cpp
++++ b/src/d3d12/d3d12_raytracing.cpp
+@@ -13,6 +13,7 @@
+ #include "d3d12_buffer_versions.hpp"
+ #include "d3d12_device.hpp"
+ #include "dxmt_format.hpp"
++#include "config/config.hpp"
+ #include "log/log.hpp"
+ #include "util_env.hpp"
+ #include <algorithm>
+@@ -128,7 +129,14 @@
+ 
+ bool
+ RaytracingReported() {
+-  static const bool on = env::getEnvVar("MGT_DXMT_RAYTRACING") == "1";
++  static const bool on = [] {
++    auto set = env::getEnvVar("MGT_DXMT_RAYTRACING");
++    if (set == "0" || set == "1")
++      return set == "1";
++    // (text options that aren't set are empty: the default is above 6.5)
++    auto model = Config::getInstance().getOption<std::string>("d3d12.shaderModel");
++    return model.empty() || model >= "6.5";
++  }();
+   return on;
+ }
+ 
+--- a/src/d3d12/d3d12_raytracing.hpp
++++ b/src/d3d12/d3d12_raytracing.hpp
+@@ -9,7 +9,8 @@
+  * Everything is decided when the queue encodes a list, not when the game records it: which structure is at an address
+  * depends on what ran before, and lists may be recorded in any order.
+  *
+- * Off unless MGT_DXMT_RAYTRACING=1: ray tracing pipelines (CreateStateObject, DispatchRays) aren't there yet.
++ * Reported to every game, which turns rays on in its own settings. MGT_DXMT_RAYTRACING=0 hides it, and so does a
++ * d3d12.shaderModel below 6.5 (inline ray tracing is part of 6.5); MGT_DXMT_RAYTRACING=1 reports it all the same.
+  */
+ #pragma once
+ 
+--- a/src/d3d12/d3d12_shader_cache.cpp
++++ b/src/d3d12/d3d12_shader_cache.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "d3d12_shader_cache.hpp"
+ #include "alloy_debug.hpp"
++#include "DXBCParser/DXBCUtils.h"
+ #include "config/config.hpp"
+ #include "d3d12_debug_stats.hpp"
+ #include "log/log.hpp"
+@@ -37,6 +38,13 @@
+ // globals without a starting value are zero, 13 December 2026). Shaders saved by an older converter were otherwise
+ // used for good, so a converter fix never reached a game that had been run before.
+ // MGT: 6: the sampler's LOD bias and clamp, compute quads, helper lanes, 64-bit atomics (Shader Model 6.8).
++//
++// MGT: from here on this number stays as it is. Raising it throws away every converted shader and every warm-up mark of
++// every game, also of the shaders that convert as before (6 against 5: 34,117 of Hogwarts Legacy's 34,421 shaders came
++// out the same, byte for byte). A change to the converter that touches only shaders with some feature gets a number of
++// its own below instead, which goes into the keys of the shaders that have the feature, and of their pipelines, alone
++// (HashShaderBytecode). A change that has no such mark goes into the keys at its place (kMeshConverterRevision,
++// kRayShaderRevision).
+ constexpr uint64_t kD3D12ShaderCacheRevision = 6;
+ 
+ /** Disk keys: a kind, then the digest. */
+@@ -565,6 +573,21 @@
+   stats2.next = next;
+ }
+ 
++uint32_t
++OutputCullDistances(const D3D12_SHADER_BYTECODE &bytecode) {
++  using namespace microsoft;
++  CSignatureParser parser;
++  if (!bytecode.pShaderBytecode || bytecode.BytecodeLength < 32 || memcmp(bytecode.pShaderBytecode, "DXBC", 4) ||
++      FAILED(DXBCGetOutputSignature(bytecode.pShaderBytecode, &parser)))
++    return 0;
++  const D3D11_SIGNATURE_PARAMETER *params;
++  uint32_t count = 0;
++  for (UINT i = 0, n = parser.GetParameters(&params); i < n; i++)
++    if (params[i].SystemValue == D3D10_SB_NAME_CULL_DISTANCE)
++      count += __builtin_popcount(params[i].Mask & 0xf);
++  return count;
++}
++
+ void
+ HashShaderBytecode(Sha1HashState &state, const D3D12_SHADER_BYTECODE &bytecode) {
+   auto bytes = static_cast<const uint8_t *>(bytecode.pShaderBytecode);
+@@ -580,6 +603,11 @@
+     state.update(digest.data(), digest.size());
+   else
+     state.update(bytes, size);
++  // MGT: revisions of single features, for the shaders that have them (see kD3D12ShaderCacheRevision)
++  if (OutputCullDistances(bytecode)) {
++    state.update(uint32_t(0x6c6c7563u)); // "cull"
++    state.update(kCullDistanceRevision);
++  }
+ }
+ 
+ WMT::Reference<WMT::Function>
+--- a/src/d3d12/d3d12_shader_cache.hpp
++++ b/src/d3d12/d3d12_shader_cache.hpp
+@@ -130,6 +130,12 @@
+   std::vector<dxmt::thread> workers_;
+ };
+ 
++/** MGT: shaders that write SV_CullDistance, and the pixel shaders after them. 1: primitives behind one are dropped. */
++constexpr uint32_t kCullDistanceRevision = 1;
++
++/** MGT: how many cull distances (SV_CullDistance components) a shader writes. */
++uint32_t OutputCullDistances(const D3D12_SHADER_BYTECODE &bytecode);
++
+ /** Adds what identifies a shader's bytecode: a DXBC container's own digest and size, or else every byte. */
+ void HashShaderBytecode(Sha1HashState &state, const D3D12_SHADER_BYTECODE &bytecode);
+ 

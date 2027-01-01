@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Sun, 20 Dec 2026 19:00:00 +0300
+Subject: [PATCH] mgt xgameruntime: the game licence from the account licence
+
+XStoreQueryGameLicense answered every title with a fixed licence: active, the bare product id as skuStoreId, no end
+date, at once. Windows reports the SKU as "<product>/<sku>" and the date the right ends, both from the Store
+account's licence. Microsoft Flight Simulator (2020 and 2024) shows "A running process may be interfering with the
+correct operation of ..." with the fixed answer and starts with the account's.
+
+The answer now comes from the licence token Microsoft signs for the account, through the credential service (the
+request 0124 makes for add-ons): the entry of licensableProducts that names the title's StoreId gives the SKU and the
+end date. A product named more than once (a pre-order SKU beside the released one) answers with the entry that ends
+last, then the lowest SKU. The answer is kept for the process until that date. No service, no network, a title the
+token does not name or any error: the fixed answer, as before. XGR_STORE_GAME_LICENSE=0 gives the fixed answer.
+
+The trace names the SKU and the end date, never the token.
+---
+--- a/dlls/xgameruntime/xstore.c
++++ b/dlls/xgameruntime/xstore.c
+@@ -597,7 +597,9 @@
+ 
+ /* Ask for the account's licence token for ids[0..count) and mark each one the token names with an end date ahead
+  * (end and SKU filled in). Returns FALSE when there was no answer at all. */
+-static BOOL owned_check( struct owned_addon *addons, UINT32 count )
++/* With best, an id the token names more than once (a pre-order SKU beside the released one) keeps the entry that
++ * ends last, then the lowest SKU; without it, the first one, as before. */
++static BOOL owned_check( struct owned_addon *addons, UINT32 count, BOOL best )
+ {
+     struct license_token_params *params;
+     unsigned char *claims = NULL, *licence = NULL;
+@@ -633,10 +635,14 @@
+         if ((until = owned_end( obj, end )) <= now) continue;
+         for (i = 0; i < count; i++)
+         {
+-            if (addons[i].end || _strnicmp( q, addons[i].id, 12 ) || q[12] != '"') continue;
+-            addons[i].end = until;
++            char found[sizeof(addons[i].sku)] = {0};
++            if (_strnicmp( q, addons[i].id, 12 ) || q[12] != '"') continue;
+             if ((sku = owned_json_string( obj, end, "skuId" )))
+-                for (n = 0; n < (int)sizeof(addons[i].sku) - 1 && sku[n] && sku[n] != '"'; n++) addons[i].sku[n] = sku[n];
++                for (n = 0; n < (int)sizeof(found) - 1 && sku[n] && sku[n] != '"'; n++) found[n] = sku[n];
++            if (addons[i].end && !(best && (until > addons[i].end ||
++                                            (until == addons[i].end && strcmp( found, addons[i].sku ) < 0)))) continue;
++            addons[i].end = until;
++            memcpy( addons[i].sku, found, sizeof(found) );
+         }
+     }
+ done:
+@@ -709,7 +715,7 @@
+             if (!_stricmp( found[i].id, found[j].id )) { memmove( found + j, found + j + 1, (count - j - 1) * sizeof(*found) ); count--; }
+             else j++;
+ 
+-    if (!owned_check( found, count ))
++    if (!owned_check( found, count, FALSE ))
+     {
+         TRACE( "owned add-ons: no answer for %u candidates.\n", count );
+         AcquireSRWLockExclusive( &owned_lock );   /* an answer that has run out is not kept */
+@@ -828,10 +834,12 @@
+     return found;
+ }
+ 
+-enum owned_kind { OWNED_PRODUCTS, OWNED_ACQUIRE, OWNED_ADDON_LICENSES };
++enum owned_kind { OWNED_PRODUCTS, OWNED_ACQUIRE, OWNED_ADDON_LICENSES, OWNED_GAME_LICENSE };
++static const char owned_game_license_identity;
+ struct owned_operation
+ {
+     enum owned_kind kind;
++    XStoreGameLicense game;
+     BOOL with_current;
+     UINT32 page_size;
+     char acquire_id[13];
+@@ -862,6 +870,56 @@
+     }
+     ReleaseSRWLockShared( &owned_lock );
+     *size = n * sizeof(*op->licenses);
++    return S_OK;
++}
++
++/* XGR_STORE_GAME_LICENSE=0 keeps the fixed answer (active, the bare product id, no end). */
++static BOOL game_license_enabled(void)
++{
++    char value[8];
++    return !GetEnvironmentVariableA( "XGR_STORE_GAME_LICENSE", value, sizeof(value) ) || strcmp( value, "0" );
++}
++
++/* The game's own licence from the licence token Microsoft signs for the account: the SKU as "<product>/<sku>" and
++ * the date the right ends, as Windows reports them. The token's answer is kept for the process until that date. With
++ * no answer, or a token that does not name the game, the fixed answer stands and the trace says so. */
++static HRESULT owned_game_license( XStoreGameLicense *out )
++{
++    static XStoreGameLicense kept;
++    struct owned_addon game = {0};
++    BOOL have;
++    char id[64];
++
++    AcquireSRWLockShared( &owned_lock );
++    if ((have = kept.expirationDate > owned_now())) *out = kept;
++    ReleaseSRWLockShared( &owned_lock );
++    if (have) return S_OK;
++
++    memset( out, 0, sizeof(*out) );
++    out->isActive = TRUE;
++    store_sku_id( out->skuStoreId, sizeof(out->skuStoreId) );
++    if (!xgr_config_element( "StoreId", id, sizeof(id) ) || strlen( id ) != 12 || !owned_valid_id( id ))
++    {
++        TRACE( "game licence: no usable StoreId, fixed answer.\n" );
++        return S_OK;
++    }
++    lstrcpynA( game.id, id, sizeof(game.id) );
++    if (!owned_check( &game, 1, TRUE ))
++    {
++        TRACE( "game licence: no licence token, fixed answer.\n" );
++        return S_OK;
++    }
++    if (!game.end || !game.sku[0])
++    {
++        TRACE( "game licence: the token does not name %s with a SKU and an end ahead, fixed answer.\n", debugstr_a(id) );
++        return S_OK;
++    }
++    snprintf( out->skuStoreId, sizeof(out->skuStoreId), "%s/%s", game.id, game.sku );
++    out->expirationDate = game.end;
++    AcquireSRWLockExclusive( &owned_lock );
++    kept = *out;
++    ReleaseSRWLockExclusive( &owned_lock );
++    TRACE( "game licence: sku %s, ends %I64d.\n", debugstr_a(out->skuStoreId), (INT64)game.end );
+     return S_OK;
+ }
+ 
+@@ -877,9 +935,13 @@
+     case XAsyncOp_Begin:
+         return IXThreadingImpl_XAsyncSchedule( x_threading_impl, data->async, 0 );
+     case XAsyncOp_DoWork:
+-        owned_refresh();
++        if (op->kind != OWNED_GAME_LICENSE) owned_refresh();
+         switch (op->kind)
+         {
++        case OWNED_GAME_LICENSE:
++            hr = owned_game_license( &op->game );
++            size = sizeof(op->game);
++            break;
+         case OWNED_PRODUCTS:
+             hr = owned_snapshot( op->with_current, op->page_size, &op->result );
+             size = SUCCEEDED(hr) ? sizeof(op->result) : 0;
+@@ -888,7 +950,7 @@
+             if (!owned_lookup( op->acquire_id, &one ))
+             {
+                 lstrcpynA( one.id, op->acquire_id, sizeof(one.id) );
+-                owned_check( &one, 1 );
++                owned_check( &one, 1, FALSE );
+             }
+             TRACE( "durable licence %s: granted %u.\n", debugstr_a(op->acquire_id), !!one.end );
+             if (!one.end) hr = HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+@@ -904,6 +966,7 @@
+     case XAsyncOp_GetResult:
+         if (op->kind == OWNED_PRODUCTS) { memcpy( data->buffer, &op->result, sizeof(op->result) ); op->result = NULL; }
+         else if (op->kind == OWNED_ACQUIRE) { memcpy( data->buffer, &op->license, sizeof(op->license) ); op->license = NULL; }
++        else if (op->kind == OWNED_GAME_LICENSE) memcpy( data->buffer, &op->game, sizeof(op->game) );
+         else if (op->licenses) memcpy( data->buffer, op->licenses, data->bufferSize );
+         return S_OK;
+     case XAsyncOp_Cleanup:
+@@ -915,9 +978,11 @@
+ 
+ static HRESULT owned_begin( XAsyncBlock *async, enum owned_kind kind, BOOL with_current, UINT32 page_size, const char *acquire_id )
+ {
+-    static const char *const names[] = { "StoreOwnedAddOns", "StoreDurableLicense", "StoreAddOnLicenses" };
++    static const char *const names[] = { "StoreOwnedAddOns", "StoreDurableLicense", "StoreAddOnLicenses", "StoreGameLicense" };
+     const void *identity = kind == OWNED_PRODUCTS ? (const void *)&store_catalog_identity :
+-                           kind == OWNED_ACQUIRE ? (const void *)&owned_license_identity : (const void *)&owned_addon_licenses_identity;
++                           kind == OWNED_ACQUIRE ? (const void *)&owned_license_identity :
++                           kind == OWNED_GAME_LICENSE ? (const void *)&owned_game_license_identity :
++                           (const void *)&owned_addon_licenses_identity;
+     struct owned_operation *op;
+     HRESULT hr;
+ 
+@@ -1245,6 +1310,7 @@
+     {
+         return role_store_begin(async,ROLE_GAME_LICENSE);
+     }
++    if (game_license_enabled()) return owned_begin( async, OWNED_GAME_LICENSE, FALSE, 0, NULL );
+     if (!async) return E_INVALIDARG;
+     xgr_async_complete( async, S_OK, NULL );
+     return S_OK;
+@@ -1259,6 +1325,8 @@
+     if (!license) return E_INVALIDARG;
+     if (account_roles_enabled()) return IXThreadingImpl_XAsyncGetResult(x_threading_impl,async,
+         &role_game_license_identity,sizeof(*license),license,NULL);
++    if (game_license_enabled()) return IXThreadingImpl_XAsyncGetResult( x_threading_impl, async,
++        &owned_game_license_identity, sizeof(*license), license, NULL );
+     if (!xgr_async_completed( async, &hr, NULL )) return E_PENDING;
+     if (FAILED( hr )) return hr;
+     memset( license, 0, sizeof(*license) );

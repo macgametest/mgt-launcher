@@ -1,0 +1,85 @@
+From c8eece86442a470ff2e7a6e521a7627922c8a8a3 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:50 +0300
+Subject: [PATCH 30/80] main Wine
+ 1035-ms0134-ntdll-wineboot-Report-the-emulated-TSC-s-frequency-a
+
+Carried unchanged from our earlier Wine series, patch 1035-ms0134-ntdll-wineboot-Report-the-emulated-TSC-s-frequency-a.patch.
+
+2026-12-03: one fixed frequency, as FEX 0028 (GuestTSCMHz): the counter times the whole factor nearest to
+FEX_GUESTTSCMHZ (3000 MHz when unset), in power information and the registry's ~MHz. Before, the counter was doubled
+up to 1 GHz, so the result followed the counter rate macOS gives the loader (1536 MHz on 11.22, 1000 MHz on 11.23).
+FEX_GUESTTSCMHZ=0 is that old doubling.
+
+2026-12-14: 1000 MHz when unset, not 3000. RDTSC counts at 1000 MHz on Apple's CrossArchitecture, which can't be
+changed, and on FEX since it reports the same processor (FEX 0023). A game that divides RDTSC by ~MHz ran at a third
+of its speed (Assassin's Creed Mirage).
+---
+ dlls/ntdll/unix/system.c     | 22 ++++++++++++++++++++++
+ programs/wineboot/wineboot.c | 15 ++++++++++++++-
+ 2 files changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 7fc4723..3e8241d 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -4874,8 +4874,30 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input,
+             valSize = sizeof(currentMhz);
+             if (!sysctlbyname("hw.cpufrequency", &currentMhz, &valSize, NULL, 0))
+                 currentMhz /= 1000000;
++#ifdef __aarch64__
++            else
++            {
++                /* Apple silicon has no hw.cpufrequency. The clock x86 code is shown here is its TSC's, one fixed
++                 * frequency whatever the Mac's counter rate (macOS gives a program 24MHz or 1GHz by its SDK): the
++                 * counter times the whole factor nearest to FEX_GUESTTSCMHZ (1000 when unset), as FEX scales RDTSC
++                 * and names it in CPUID, and as the registry's ~MHz names it (wineboot). FEX_GUESTTSCMHZ=0 is the
++                 * counter doubled until it reaches 1GHz (FEX's SmallTSCScale). A canned 1000MHz disagreed with all. */
++                UINT64 freq, mhz = 1000;
++                const char *env = getenv( "FEX_GUESTTSCMHZ" );
++                if (env && *env) mhz = strtoull( env, NULL, 10 );
++                __asm__ volatile( "mrs %0, CNTFRQ_EL0" : "=r" (freq) );
++                if (freq && mhz)
++                {
++                    UINT64 mult = (mhz * 1000000 + freq / 2) / freq;
++                    freq *= mult ? mult : 1;
++                }
++                else if (freq) while (freq < 1000000000) freq <<= 1;
++                currentMhz = freq ? freq / 1000000 : cannedMHz;
++            }
++#else
+             else
+                 currentMhz = cannedMHz;
++#endif
+ 
+             valSize = sizeof(maxMhz);
+             if (!sysctlbyname("hw.cpufrequency_max", &maxMhz, &valSize, NULL, 0))
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index 7dda9ec..7c842ba 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -301,8 +301,21 @@ static UINT64 read_tsc_frequency(void)
+ 
+ static UINT64 read_tsc_frequency(void)
+ {
+-    UINT64 tsc_frequency;
++    UINT64 tsc_frequency, mhz = 1000;
++    char env[32];
+     __asm__ volatile( "mrs %[Res], CNTFRQ_EL0" : [Res] "=r" (tsc_frequency) );
++    /* The x86 code an emulator runs here reads RDTSC as this counter times the whole factor nearest to
++     * FEX_GUESTTSCMHZ (1000 when unset: 24MHz x 42, 1GHz x 1), one frequency whatever counter rate macOS gives, and
++     * the CPU it is shown names that frequency (CPUID 0x15, 0x16 and the brand string). ~MHz names the same one, as on
++     * x86 hardware, where it is the TSC's rate: the counter's own rate disagreed with everything the program
++     * measured, which protectors take for a VM. FEX_GUESTTSCMHZ=0: the counter doubled until it reaches 1GHz. */
++    if (GetEnvironmentVariableA( "FEX_GUESTTSCMHZ", env, sizeof(env) ) && env[0]) mhz = strtoull( env, NULL, 10 );
++    if (tsc_frequency && mhz)
++    {
++        UINT64 mult = (mhz * 1000000 + tsc_frequency / 2) / tsc_frequency;
++        tsc_frequency *= mult ? mult : 1;
++    }
++    else if (tsc_frequency) while (tsc_frequency < 1000000000) tsc_frequency <<= 1;
+     return tsc_frequency;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)

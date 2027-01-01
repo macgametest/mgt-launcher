@@ -1,0 +1,54 @@
+From 18814b950885704a91039738bf68cdf65d6cae73 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:37:14 +0300
+Subject: [PATCH 63/80] main Wine
+ 1089-ms0099-winemac.drv-Bring-Wine-to-the-front-when-it-shows-a-window
+
+Carried unchanged from our earlier Wine series, patch 1089-ms0099-winemac.drv-Bring-Wine-to-the-front-when-it-shows-a-window.patch.
+---
+ dlls/winemac.drv/cocoa_window.m | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index ff55dfd8..23302532 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1720,6 +1720,7 @@ - (void) orderBelow:(WineWindow*)prev orAbove:(WineWindow*)next activate:(BOOL)a
+         {
+             BOOL needAdjustWindowLevels = FALSE;
+             BOOL wasVisible;
++            BOOL bringToFront;
+             WineWindow* parent;
+             WineWindow* child;
+ 
+@@ -1728,6 +1729,14 @@ - (void) orderBelow:(WineWindow*)prev orAbove:(WineWindow*)next activate:(BOOL)a
+                 [NSApp unhide:nil];
+             wasVisible = [self isVisible];
+ 
++            /* MetalSharp: bring Wine to the front whenever one of its windows
++               is shown, so a game or launcher doesn't open behind the app that
++               started it. Windows that don't take the foreground (tooltips,
++               WS_EX_NOACTIVATE) still don't. */
++            bringToFront = !wasVisible && !self.noForeground && !self.preventsAppActivation;
++            if (bringToFront)
++                activate = TRUE;
++
+             if (activate)
+                 [controller tryToActivateIgnoringOtherApps:YES];
+ 
+@@ -1801,6 +1810,12 @@ - (void) orderBelow:(WineWindow*)prev orAbove:(WineWindow*)next activate:(BOOL)a
+             }
+             pendingOrderOut = FALSE;
+ 
++            /* MetalSharp: since macOS 14 activation is cooperative, and the
++               application in front (Finder, the launcher) doesn't give it up,
++               so put the window above other applications' windows anyway. */
++            if (bringToFront && ![NSApp isActive] && !self.parentWindow)
++                [self orderFrontRegardless];
++
+             if ([self becameEligibleParentOrChild])
+                 needAdjustWindowLevels = TRUE;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

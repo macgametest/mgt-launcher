@@ -1,0 +1,2 @@
+inputs=89ef8e7f4152f2650415c50c995a27e2daef4360ff3a84e7619292636bd6cbb8
+decision=keep: 0025 (ID3D12GraphicsCommandList10, 2026-12-26) changes no converted shader; the first build of this slot raised: upstream main 71baf66 converts shaders as AIRCONV_VERSION 200 (Mullion Next 2026-12-13: 181) and keys them by the GPU's name instead of ours, so its saved shaders are files of that version beside the others (0015 keeps them all). Every game makes its shaders once on this driver.

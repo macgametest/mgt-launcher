@@ -1,0 +1,249 @@
+From ba49df6fa32a742ead5a289004ea4a46ba25de8b Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:35:46 +0300
+Subject: [PATCH 43/80] main Wine
+ 1061-ms0152-ntdll-Give-socket-options-their-Windows-values-and-s (fitted)
+
+From our earlier Wine series, patch 1061. Eight hunks as they are. The two that rejected (IP_TTL, IP_MULTICAST_TTL, IP_MULTICAST_LOOP call sites, which MetalHorizon 0101 moved to do_get_ipv4_option / do_set_ipv4_option for dual-stack sockets): the byte/int handling is done inside those two helpers before the host call, and IP_TOS uses our two helpers directly.
+---
+ dlls/ntdll/unix/socket.c | 159 +++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 151 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index e31b1ea488..e1653ab261 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -1792,6 +1792,25 @@ static NTSTATUS do_getsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
+ }
+ 
+ 
++static socklen_t host_optlen( int level, int option, socklen_t optlen )
++{
++#ifdef __APPLE__
++    /* macOS takes an integer IPv6 option only in a buffer exactly the size of an int,
++     * where Windows and Linux read the int from the start of a longer one */
++    if (level == IPPROTO_IPV6 && optlen > sizeof(int)
++#ifdef IPV6_JOIN_GROUP
++        && option != IPV6_JOIN_GROUP
++#endif
++#ifdef IPV6_LEAVE_GROUP
++        && option != IPV6_LEAVE_GROUP
++#endif
++        )
++        return sizeof(int);
++#endif
++    return optlen;
++}
++
++
+ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
+                                int option, const void *optval, socklen_t optlen )
+ {
+@@ -1802,7 +1821,7 @@ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
+     if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+         return status;
+ 
+-    ret = setsockopt( fd, level, option, optval, optlen );
++    ret = setsockopt( fd, level, option, optval, host_optlen( level, option, optlen ) );
+     if (needs_close) close( fd );
+     if (ret) return sock_errno_to_status( errno );
+     if (io) io->Status = STATUS_SUCCESS;
+@@ -1888,6 +1907,21 @@ static NTSTATUS do_set_ipv4_option( HANDLE handle, IO_STATUS_BLOCK *io, int opti
+     int fd, needs_close = FALSE, option6, value, err = 0;
+     unsigned char byte;
+     NTSTATUS status;
++#ifdef __APPLE__
++    int host_value;
++
++    /* main Wine 1061 (fitted here): IP_TTL, IP_MULTICAST_TTL and IP_MULTICAST_LOOP hold a byte. Windows, like Linux,
++     * reads a value shorter than an int as one unsigned byte; macOS wants an int and keeps only the low byte of the
++     * int it is given for IP_MULTICAST_LOOP. */
++    if (optlen && (option == IP_TTL || option == IP_MULTICAST_TTL || option == IP_MULTICAST_LOOP))
++    {
++        if (optlen >= sizeof(host_value)) memcpy( &host_value, optval, sizeof(host_value) );
++        else host_value = *(const unsigned char *)optval;
++        if (option == IP_MULTICAST_LOOP) host_value = !!host_value;
++        optval = &host_value;
++        optlen = sizeof(host_value);
++    }
++#endif
+ 
+     if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+         return status;
+@@ -1939,6 +1973,28 @@ static NTSTATUS do_get_ipv4_option( HANDLE handle, IO_STATUS_BLOCK *io, int opti
+     if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+         return status;
+ 
++#ifdef __APPLE__
++    /* main Wine 1061 (fitted here): the byte options are read as an int (a one-byte answer lands in the low byte of
++     * the zeroed int), and one byte is returned when the caller asked for less than an int, as Windows does. */
++    if (out_size && (option == IP_TTL || option == IP_MULTICAST_TTL || option == IP_MULTICAST_LOOP))
++    {
++        int host_value = 0;
++        socklen_t host_len = sizeof(host_value);
++
++        if (getsockopt( fd, IPPROTO_IP, option, &host_value, &host_len )) err = errno;
++        else if (out_size < sizeof(host_value) && host_value >= 0 && host_value <= 255)
++        {
++            *(unsigned char *)out_buffer = host_value;
++            len = 1;
++        }
++        else
++        {
++            len = min( out_size, sizeof(host_value) );
++            memcpy( out_buffer, &host_value, len );
++        }
++    }
++    else
++#endif
+     if (getsockopt( fd, IPPROTO_IP, option, out_buffer, &len )) err = errno;
+     if (err == EINVAL && (option6 = ipv4_option_counterpart( option )) != -1
+         && out_size >= 1 && is_inet6_socket( fd ))
+@@ -1974,6 +2030,83 @@ static NTSTATUS do_get_ipv4_option( HANDLE handle, IO_STATUS_BLOCK *io, int opti
+ }
+ 
+ 
++/* A boolean option reads as 1 when set. BSD kernels report the option's flag bit
++ * instead (8 for SO_KEEPALIVE, 4 for TCP_NODELAY). */
++static NTSTATUS do_getsockopt_bool( HANDLE handle, IO_STATUS_BLOCK *io, int level,
++                                    int option, void *out_buffer, ULONG out_size )
++{
++#ifdef __APPLE__
++    /* read the whole int: a shorter read keeps only the low bytes of the flag bit
++     * (SO_OOBINLINE is 0x100) */
++    IO_STATUS_BLOCK host_io;
++    NTSTATUS status;
++    int value = 0;
++
++    if (!out_size) return do_getsockopt( handle, io, level, option, out_buffer, out_size );
++    if ((status = do_getsockopt( handle, &host_io, level, option, &value, sizeof(value) )))
++        return status;
++    value = !!value;
++    io->Information = min( out_size, sizeof(value) );
++    memcpy( out_buffer, &value, io->Information );
++    io->Status = STATUS_SUCCESS;
++    return STATUS_SUCCESS;
++#else
++    return do_getsockopt( handle, io, level, option, out_buffer, out_size );
++#endif
++}
++
++
++/* IPv4 options holding a byte (IP_TOS, IP_TTL, IP_MULTICAST_TTL, IP_MULTICAST_LOOP).
++ * Windows, like Linux, reads a value shorter than an int as one unsigned byte and
++ * returns one byte when asked for less than an int. macOS wants an int, and keeps
++ * only the low byte of the int it is given for IP_MULTICAST_LOOP. */
++static NTSTATUS do_setsockopt_ip_byte( HANDLE handle, IO_STATUS_BLOCK *io, int option,
++                                       const void *in_buffer, ULONG in_size )
++{
++#ifdef __APPLE__
++    int value;
++
++    if (!in_size) return do_setsockopt( handle, io, IPPROTO_IP, option, in_buffer, in_size );
++    if (in_size >= sizeof(value)) memcpy( &value, in_buffer, sizeof(value) );
++    else value = *(const unsigned char *)in_buffer;
++    if (option == IP_MULTICAST_LOOP) value = !!value;
++    return do_setsockopt( handle, io, IPPROTO_IP, option, &value, sizeof(value) );
++#else
++    return do_setsockopt( handle, io, IPPROTO_IP, option, in_buffer, in_size );
++#endif
++}
++
++
++static NTSTATUS do_getsockopt_ip_byte( HANDLE handle, IO_STATUS_BLOCK *io, int option,
++                                       void *out_buffer, ULONG out_size )
++{
++#ifdef __APPLE__
++    IO_STATUS_BLOCK host_io;
++    NTSTATUS status;
++    int value = 0;
++
++    if (!out_size) return do_getsockopt( handle, io, IPPROTO_IP, option, out_buffer, out_size );
++    /* a one-byte answer lands in the low byte of the zeroed int */
++    if ((status = do_getsockopt( handle, &host_io, IPPROTO_IP, option, &value, sizeof(value) )))
++        return status;
++    if (out_size < sizeof(value) && value >= 0 && value <= 255)
++    {
++        *(unsigned char *)out_buffer = value;
++        io->Information = 1;
++    }
++    else
++    {
++        io->Information = min( out_size, sizeof(value) );
++        memcpy( out_buffer, &value, io->Information );
++    }
++    io->Status = STATUS_SUCCESS;
++    return STATUS_SUCCESS;
++#else
++    return do_getsockopt( handle, io, IPPROTO_IP, option, out_buffer, out_size );
++#endif
++}
++
++
+ static int get_sock_type( HANDLE handle )
+ {
+     int sock_type;
+@@ -2538,13 +2671,13 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+             break;
+ 
+         case IOCTL_AFD_WINE_GET_SO_BROADCAST:
+-            return do_getsockopt( handle, io, SOL_SOCKET, SO_BROADCAST, out_buffer, out_size );
++            return do_getsockopt_bool( handle, io, SOL_SOCKET, SO_BROADCAST, out_buffer, out_size );
+ 
+         case IOCTL_AFD_WINE_SET_SO_BROADCAST:
+             return do_setsockopt( handle, io, SOL_SOCKET, SO_BROADCAST, in_buffer, in_size );
+ 
+         case IOCTL_AFD_WINE_GET_SO_KEEPALIVE:
+-            return do_getsockopt( handle, io, SOL_SOCKET, SO_KEEPALIVE, out_buffer, out_size );
++            return do_getsockopt_bool( handle, io, SOL_SOCKET, SO_KEEPALIVE, out_buffer, out_size );
+ 
+         case IOCTL_AFD_WINE_SET_SO_KEEPALIVE:
+             return do_setsockopt( handle, io, SOL_SOCKET, SO_KEEPALIVE, in_buffer, in_size );
+@@ -2584,7 +2717,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+         }
+ 
+         case IOCTL_AFD_WINE_GET_SO_OOBINLINE:
+-            return do_getsockopt( handle, io, SOL_SOCKET, SO_OOBINLINE, out_buffer, out_size );
++            return do_getsockopt_bool( handle, io, SOL_SOCKET, SO_OOBINLINE, out_buffer, out_size );
+ 
+         case IOCTL_AFD_WINE_SET_SO_OOBINLINE:
+             return do_setsockopt( handle, io, SOL_SOCKET, SO_OOBINLINE, in_buffer, in_size );
+@@ -2776,10 +2909,10 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ #endif
+ 
+         case IOCTL_AFD_WINE_GET_IP_TOS:
+-            return do_getsockopt( handle, io, IPPROTO_IP, IP_TOS, out_buffer, out_size );
++            return do_getsockopt_ip_byte( handle, io, IP_TOS, out_buffer, out_size );
+ 
+         case IOCTL_AFD_WINE_SET_IP_TOS:
+-            return do_setsockopt( handle, io, IPPROTO_IP, IP_TOS, in_buffer, in_size );
++            return do_setsockopt_ip_byte( handle, io, IP_TOS, in_buffer, in_size );
+ 
+         case IOCTL_AFD_WINE_GET_IP_TTL:
+             return do_get_ipv4_option( handle, io, IP_TTL, out_buffer, out_size );
+@@ -3070,7 +3203,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ #endif
+ 
+         case IOCTL_AFD_WINE_GET_TCP_NODELAY:
+-            return do_getsockopt( handle, io, IPPROTO_TCP, TCP_NODELAY, out_buffer, out_size );
++            return do_getsockopt_bool( handle, io, IPPROTO_TCP, TCP_NODELAY, out_buffer, out_size );
+ 
+         case IOCTL_AFD_WINE_SET_TCP_NODELAY:
+             return do_setsockopt( handle, io, IPPROTO_TCP, TCP_NODELAY, in_buffer, in_size );
+@@ -3104,6 +3237,16 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+             return do_getsockopt( handle, io, IPPROTO_TCP, TCP_KEEPCNT, out_buffer, out_size );
+ 
+         case IOCTL_AFD_WINE_SET_TCP_KEEPCNT:
++#ifdef __APPLE__
++            /* Windows refuses a count above 255 (Linux one above 127); macOS takes any */
++            if (in_size >= sizeof(int))
++            {
++                unsigned int count;
++
++                memcpy( &count, in_buffer, sizeof(count) );
++                if (count > 255) return STATUS_INVALID_PARAMETER;
++            }
++#endif
+             return do_setsockopt( handle, io, IPPROTO_TCP, TCP_KEEPCNT, in_buffer, in_size );
+ #endif
+ 

@@ -1,0 +1,5 @@
+# The shader converter's id and the fingerprint of the files it stands for (build.sh, src/convcache.cpp). A new id makes
+# every game convert all its shaders once more; tools/compare-converter.sh says whether that is needed.
+# This id is MGT Kiln 1.83's, so what 1.83 converted stays good.
+id 419582ff92f9ce80e4e42aaf7f1067e5
+fingerprint 4fa0009f678dcd11b96efa441baa5eb2

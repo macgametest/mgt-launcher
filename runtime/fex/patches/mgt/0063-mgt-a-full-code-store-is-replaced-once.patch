@@ -1,0 +1,92 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: a full code store is replaced once
+
+Threads that translate at the same time meet a full shared code buffer together, and each started a new one, also when
+another thread had done so just before: the new buffer was given up nearly empty and everything in it translated again
+(ARC Raiders loading its shaders with ten threads: 81 new buffers in 10 seconds with 22 MB written for each of
+128 MB, 1.7 million of 2 million translations made again). A thread now takes the buffer another one started, if there
+is a newer one than the full one. The pointer to the newest buffer is read and written under a lock.
+---
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -315,7 +315,7 @@ namespace CPU {
+     }
+ 
+     // Resize the code buffer and reallocate our code size
+-    CurrentCodeBuffer = PrivateCodeBuffer ? SharedCodeBuffers.AllocatePrivateCodeBuffer() : SharedCodeBuffers.StartLargerCodeBuffer();
++    CurrentCodeBuffer = PrivateCodeBuffer ? SharedCodeBuffers.AllocatePrivateCodeBuffer() : SharedCodeBuffers.StartLargerCodeBuffer(PrevCodeBuffer.get());
+ 
+     RegisterForSignalHandler(std::move(PrevCodeBuffer));
+     return CurrentCodeBuffer.get();
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -138,24 +138,30 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
++  std::scoped_lock lk {LatestLock};
+   if (!Latest) {
+     AllocateNew(INITIAL_CODE_SIZE);
+   }
+   return Latest;
+ }
+ 
+-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
++fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(const CodeBuffer* Full) {
++  std::scoped_lock lk {LatestLock};
+   if (!Latest) {
+     // Allocate initial CodeBuffer and return it
+-    return GetLatest();
++    return AllocateNew(INITIAL_CODE_SIZE);
++  }
++  if (Full && Latest.get() != Full) {
++    return Latest;
+   }
+ 
+-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
++  auto NewCodeBufferSize = Latest->TotalAllocationSize();
+   NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
+   return AllocateNew(NewCodeBufferSize);
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
++  std::scoped_lock lk {LatestLock};
+   return AllocateNew(MAX_CODE_SIZE);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -19,6 +19,8 @@ namespace FEXCore {
+ struct GuestToHostMap;
+ }
+ 
++#include <mutex>
++
+ namespace FEXCore::CPU {
+ struct CodeBuffer {
+   fextl::unique_ptr<GuestToHostMap> LookupCache;
+@@ -134,7 +136,8 @@ public:
+ 
+   // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
++  // MGT: Full is the buffer that had no room. If another thread replaced it already, that newer one is returned.
++  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(const CodeBuffer* Full);
+ 
+   // Allocate a new CodeBuffer with maximum internal size.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+@@ -147,8 +150,11 @@ public:
+   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+ 
+ private:
++  // MGT: guards Latest. Taken before CodeBufferListLock (OnCodeBufferAllocated), never after it.
++  std::mutex LatestLock;
+   fextl::shared_ptr<CodeBuffer> Latest;
+ 
++  // With LatestLock held
+   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+ 
+   bool NameJITBuffers {true};

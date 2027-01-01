@@ -1,0 +1,23 @@
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 7c17503..b7b3506 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -946,11 +946,17 @@ kk_get_device_properties(
+           vk_shaderModuleIdentifierAlgorithmUUID,
+           sizeof(properties->shaderModuleIdentifierAlgorithmUUID));
+ 
++   /* MGT Launcher: always the same id. Metal's registry id is given out anew
++    * at each start of the Mac, and Detroit keeps this id in its pipeline cache
++    * file: with another one it throws the file away and compiles every shader
++    * again. The value is the one the prepared files carry. There is one GPU
++    * on an Apple silicon Mac, so nothing has to be told apart by it.
++    */
+    const struct {
+       uint64_t registry_id;
+       uint64_t pad;
+    } dev_uuid = {
+-      .registry_id = mtl_device_get_registry_id(pdev->mtl_dev_handle),
++      .registry_id = 0x1000006aaull,
+    };
+    STATIC_ASSERT(sizeof(dev_uuid) == VK_UUID_SIZE);
+    memcpy(properties->deviceUUID, &dev_uuid, VK_UUID_SIZE);

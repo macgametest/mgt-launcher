@@ -1,0 +1,84 @@
+Subject: prereq: private code buffers per thread
+
+prereq: private code buffers per thread
+The part of base/0017 that base/0033 (PRIVATE_CHURN) needs; 0017's own fit leaves it out.
+---
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index ac39051ed034328c7a08ef684c5aaea5f3bada86..117aa3e3fcdac4ebcf0ab9d81a98ee8747703a3e 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -312,7 +312,7 @@ namespace CPU {
+     auto PrevCodeBuffer = CurrentCodeBuffer;
+ 
+     // Resize the code buffer and reallocate our code size
+-    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer();
++    CurrentCodeBuffer = PrivateCodeBuffer ? SharedCodeBuffers.AllocatePrivateCodeBuffer() : SharedCodeBuffers.StartLargerCodeBuffer();
+ 
+     RegisterForSignalHandler(std::move(PrevCodeBuffer));
+     return CurrentCodeBuffer.get();
+@@ -330,6 +330,9 @@ namespace CPU {
+   }
+ 
+   fextl::shared_ptr<CodeBuffer> CPUBackend::CheckCodeBufferUpdate() {
++    if (PrivateCodeBuffer) {
++      return nullptr;
++    }
+     auto NewCodeBuffer = SharedCodeBuffers.GetLatest();
+     if (CurrentCodeBuffer != NewCodeBuffer) {
+       RegisterForSignalHandler(CurrentCodeBuffer);
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index 1d19bc12338777d37b3fabd889022a2f56279abf..b1b3183e085a06514eee979d7b8cdb454b6f6dd9 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -138,6 +138,12 @@ namespace CPU {
+     [[nodiscard]]
+     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+ 
++    // From the next ClearCache on, this thread compiles into code buffers of its own instead of the shared ones
++    // (code of its own: rewritten often, or carrying its debug breakpoints). Never leaves them again.
++    void SetPrivateCodeBuffer(bool Private) {
++      PrivateCodeBuffer = Private;
++    }
++
+   protected:
+     // Max spill slot size in bytes. We need at most 32 bytes
+     // to be able to handle a 256-bit vector store to a slot.
+@@ -158,6 +164,8 @@ namespace CPU {
+ 
+     SharedCodeBufferManager& SharedCodeBuffers;
+ 
++    bool PrivateCodeBuffer {};
++
+   private:
+     void RegisterForSignalHandler(fextl::shared_ptr<CodeBuffer>);
+   };
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index eee5023649e327b86a63dc63a7472585eac9c103..3ea59b7c3026e1aed5883b621da27f60536280d8 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -109,4 +109,10 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
+   return AllocateNew(MAX_CODE_SIZE);
+ }
++
++fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocatePrivateCodeBuffer() {
++  auto Buffer = fextl::make_shared<CodeBuffer>(GetLatest()->TotalAllocationSize(), NameJITBuffers);
++  OnCodeBufferAllocated(Buffer);
++  return Buffer;
++}
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index be7de210bcdf7b5542e072959fa0141da423f8fc..58c5c719e8d5f7606c097019c027ff4a21d2cfce 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -126,6 +126,10 @@ public:
+   // Subsequent calls to GetLatest will point to the returned buffer.
+   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
+ 
++  // Allocate a CodeBuffer that stays out of the sharing: GetLatest keeps returning the shared one, so no other
++  // thread compiles into it or runs its blocks. For a thread whose code is its own.
++  fextl::shared_ptr<CodeBuffer> AllocatePrivateCodeBuffer();
++
+   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+ 
+ private:

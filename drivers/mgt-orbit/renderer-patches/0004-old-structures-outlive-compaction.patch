@@ -1,0 +1,79 @@
+--- a/src/render/rn_rt.m
++++ b/src/render/rn_rt.m
+@@ -175,6 +175,7 @@
+     void *inst; uint32_t inst_cap;          // a TLAS's converted instance descriptors (id<MTLBuffer>)
+     uint32_t gen;                           // counts the builds and copies into the slot (compaction: is it still that one?)
+     bool upd;                               // built to be updated: never compacted
++    bool top; uint64_t tl_seq;              // (MGT) a top-level structure, and how many compactions were committed when its last build was recorded
+     uint8_t cstate;                         // compaction: 0 not looked at, 1 its size is being measured, 2 compacted, 3 left as is
+     bool has_box; float box[6];             // (RT_RN_RT_TIME=1) a BLAS's bounds as the input check measured them (min, max)
+     double built_t;                         // when a build or copy into it was last encoded (seconds)
+@@ -407,9 +408,35 @@
+     as_bytes += (int64_t)m.size;
+     rn_resident(s->mtl, true);
+     return true;
++}
++// (MGT) What a compaction replaced. A top-level structure names its bottom-level ones by their Metal resource, so one
++// built before the compaction still names the old structure: a game that builds a top level once and traces it for good
++// (Kitten Space Agency's ground, which its grass is placed on) hit nothing after its bottom level was compacted. So the
++// old one lives until every top level alive was built again after the compaction, or the slot itself is built anew or
++// gone (Vulkan then wants those top levels built again too).
++typedef struct { void *mtl; RtSlot *slot; uint64_t seq; } Kept;
++static Kept *kept; static uint32_t nkept, ckept; static uint64_t comp_seq; static int64_t kept_bytes;
++static void kept_drop(uint32_t i) {
++    kept_bytes -= (int64_t)RN_OBJ(id<MTLAccelerationStructure>, kept[i].mtl).size;
++    rn_defer_retire(kept[i].mtl); kept[i] = kept[--nkept];
++}
++static void kept_of(RtSlot *s) { for (uint32_t i = 0; i < nkept;) if (kept[i].slot == s) kept_drop(i); else i++; }   // (rt_mu held)
++static void kept_add(RtSlot *s, void *mtl) {   // (rt_mu held) s's compaction was committed
++    if (nkept == ckept) { ckept = ckept ? ckept * 2 : 256; kept = realloc(kept, ckept * sizeof *kept); }
++    kept[nkept++] = (Kept){mtl, s, ++comp_seq};
++    kept_bytes += (int64_t)RN_OBJ(id<MTLAccelerationStructure>, mtl).size;
+ }
++static void kept_step(void) {   // (rt_mu held) those no top level alive can name any more go
++    static uint64_t last; uint64_t now = rn_now(), least = UINT64_MAX;
++    if (!nkept || now - last < 250000000ull) return;
++    last = now;
++    for (uint32_t h = 0; h < NSLOT; h++) for (RtSlot *s = slot_map[h]; s; s = s->next) if (s->top && s->built && s->tl_seq < least) least = s->tl_seq;
++    for (uint32_t i = 0; i < nkept;) if (kept[i].seq <= least) kept_drop(i); else i++;
++    static uint32_t said; if (nkept && said < 3 && nkept > said * 64) { said++; RN_LOG("rt: %u structures (%.1f MB) kept beside their compacted copies: a top level built before may still name them\n", nkept, kept_bytes / 1048576.0); }
++}
+ // (rt_mu held) the last handle on it is gone
+ static void slot_free(RtSlot *s) {
++    kept_of(s);
+     for (uint32_t i = 0; i < npend;) if (pend[i].slot == s) pend[i] = pend[--npend]; else i++;
+     if (s->va) for (RtSlot **p = &slot_map[slot_hash(s->va)]; *p; p = &(*p)->next) if (*p == s) { *p = s->next; break; }
+     if (s->listed) nlisted--;
+@@ -453,7 +480,7 @@
+         if (committed) {
+             if (!s->listed) nlisted++;
+             s->listed = pend[i].rid;
+-            if (s->prev && rid_of(s->prev) != s->listed) { rn_defer_retire(s->prev); s->prev = NULL; }
++            if (s->prev && rid_of(s->prev) != s->listed) { if (s->cstate == 2) kept_add(s, s->prev); else rn_defer_retire(s->prev); s->prev = NULL; }
+         }
+         pend[i] = pend[--npend];
+     }
+@@ -1149,6 +1176,7 @@
+     id<MTLAccelerationStructure> c_old[N], c_new[N], m_as[N]; uint32_t nc = 0, nm = 0;
+     CRes *ms = NULL;
+     pthread_mutex_lock(&rt_mu);
++    kept_step();
+     while (ncres && nc < N) {   // measured: a smaller structure and a compacting copy, if it is still the same build
+         CRes r = cres[--ncres];
+         RtSlot *s = slot_find(r.va);
+@@ -1927,6 +1955,7 @@
+         id<MTLBuffer> scratch = RN_OBJ(id<MTLBuffer>, D->scratch);
+         D->shape = shape; D->need = sz.accelerationStructureSize;
+         slot_built(D, cb);
++        if (top) { D->top = true; D->tl_seq = comp_seq; } else kept_of(D);
+         D->gen++; D->cstate = 0; D->upd = (bi[i].flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+         if (!top && !D->upd) compact_queue(D);
+         if (from) refits++; else { builds++; tlas_builds += top; }
+@@ -2025,6 +2054,7 @@
+         free(D->blob); D->blob = NULL; D->blob_len = 0; D->usage = S->usage;
+         if (S->blob) { D->blob = malloc(S->blob_len); memcpy(D->blob, S->blob, S->blob_len); D->blob_len = S->blob_len; }
+         slot_built(D, cmd->mtl);
++        D->top = dh->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR || S->top; D->tl_seq = S->tl_seq; kept_of(D);   // (a copied top level names what its source does)
+         D->gen++; D->cstate = 0; D->upd = S->upd;
+         if (dh->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR && !D->upd) compact_queue(D);
+     }

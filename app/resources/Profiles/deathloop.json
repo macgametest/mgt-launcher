@@ -1,0 +1,32 @@
+{
+  "id": "deathloop",
+  "name": "DEATHLOOP",
+  "order": 35,
+  "stores": [
+    {
+      "store": "epic",
+      "id": "3206dba3f9b14fd3b01c18f9dcbc864a",
+      "namespace": "7dee3ddeac7d427eb35def472be64d9c"
+    }
+  ],
+  "exeNames": [
+    "Deathloop.exe"
+  ],
+  "defaultDriver": "d3dmetal",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [
+    "Saved Games/Arkane Studios/Deathloop"
+  ],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, on D3DMetal; MGT DXMT is the alternative. The profile shows the game an NVIDIA GeForce RTX 4080, with DLSS on or off: shown an AMD card (what the app shows otherwise) the game starts AMD's own library, which cannot work on a Mac, and stops about 90 seconds in. With the DLSS switch on, as it is here, DLSS is offered in the game's video settings with this card too; FSR is offered either way. Upscaling is chosen in the game's own video settings.",
+  "shortNote": "Direct3D 12, with DLSS. Needs an NVIDIA PC. MGT DXMT is the alternative.",
+  "checkedByDefault": false,
+  "windowsPC": "high-end-nvidia",
+  "folderNames": [
+    "DEATHLOOP"
+  ],
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture"
+}

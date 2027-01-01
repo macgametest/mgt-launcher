@@ -1,0 +1,26 @@
+{
+  "id": "doom-3",
+  "name": "DOOM 3",
+  "order": 59,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9NSL68D814GC"
+    }
+  ],
+  "exeNames": [
+    "Doom3.exe"
+  ],
+  "folderNames": [
+    "DOOM 3"
+  ],
+  "defaultDriver": "winemetalgl",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "OpenGL, from the Xbox store, on WineMetalGL.",
+  "shortNote": "OpenGL.",
+  "checkedByDefault": false
+}

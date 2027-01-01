@@ -1,0 +1,36 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: winemetal: the saved shaders of another version stay
+
+A store of saved shaders and the pipeline archives are one file per shader converter version (AIRCONV_VERSION), and the
+version that runs removed the files of every other one. A trial of a newer Mullion then removed what the one in use had
+saved, at each game's first start, and going back meant to prepare the shaders again. They stay now.
+MULLION_REMOVE_OTHER_VERSIONS=1 removes them as before. The MetalSharp fork's 6283fb2a keeps only newer versions' files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Refitted 2026-12-26 to upstream main 71baf66: upstream also collects the archives' numbers in that function: only the removal is off.
+---
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index 9fcaca716808a4a8497d99238a5e2c847e126c95..e0e9b7a42374d3854cbccdffd8c14e3cd064a9e0 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -144,6 +144,10 @@ name_version(NSString *name, NSString *stem) {
+ // one open keeps it until it ends. `archives`, when given, takes the numbers of `kept`'s archive files
+ static void
+ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
++  // MGT: they stay, so going back to the version before finds what it saved (MULLION_REMOVE_OTHER_VERSIONS=1: as
++  // without this change)
++  const char *remove_them = getenv("MULLION_REMOVE_OTHER_VERSIONS");
++  bool remove = remove_them && !strcmp(remove_them, "1");
+   NSString *directory = [stem stringByDeletingLastPathComponent];
+   NSString *stem_name = [stem lastPathComponent], *kept_name = [kept lastPathComponent];
+   uint64_t version = name_version(kept_name, stem_name);
+@@ -160,7 +164,7 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
+       uint64_t file = strtoull(digits, &end, 10);
+       if (!errno && !strcmp(end, ".metallib"))
+         [archives appendBytes:&file length:sizeof(file)];
+-    } else if ([name hasPrefix:stem_name] && name_version(name, stem_name) < version) {
++    } else if (remove && [name hasPrefix:stem_name] && name_version(name, stem_name) < version) {
+       unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
+     }
+   }

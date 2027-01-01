@@ -1,0 +1,352 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: watched views: two writers at once, and the program's own protection
+
+MGT_FEX_SHARED_VIEWS=track (0033) write-protects the other views of code. Four faults of it, with many threads:
+
+- Two threads write to a watched chunk at the same time: the first opens it, the second found nothing watched there and
+  the program got an access violation for a write it may do. An opened chunk now stays known until the program changes
+  a protection there itself, and such a write is tried again.
+- The program asks for a page's protection, or changes it and gets the old one, while another thread opens the chunk or
+  holds the list's lock: it got FEX's "read only" for its own page, and could put that back later. The known protection
+  answers now, and the lock is waited for.
+- The program changes a protection while another thread translates: FEX's write protection could land after the
+  program's own, unknown to the list; or a chunk of two protections was neither watched nor checked. The program's
+  protection is set again, and the translations are always decided anew.
+- Code that rewrites itself was looked for in one of the section's views, now in all of them.
+---
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1203,11 +1203,13 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     }
+     // MGT_FEX_SHARED_VIEWS=track: a write to a page of a section view that is watched because code was translated from
+     // the same bytes in another view. Those translations are gone and the page is writable again: the write is retried.
+-    if (uint64_t CodeChunk = 0; InvalidationTracker && Exception->ExceptionInformation[0] == 1 &&
+-                                InvalidationTracker->HandleSharedViewWriteFault(FaultAddress, &CodeChunk)) {
++    if (std::vector<uint64_t> CodeChunks; InvalidationTracker && Exception->ExceptionInformation[0] == 1 &&
++                                InvalidationTracker->HandleSharedViewWriteFault(FaultAddress, CodeChunks)) {
+       FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::SharedWriteFaults);
+-      if (CodeChunk && CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
+-          CTX->IsAddressInCurrentBlock(Thread, CodeChunk, FEX::Windows::InvalidationTracker::SharedChunkSize)) {
++      if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
++          std::any_of(CodeChunks.begin(), CodeChunks.end(), [&](uint64_t Chunk) {
++            return CTX->IsAddressInCurrentBlock(Thread, Chunk, FEX::Windows::InvalidationTracker::SharedChunkSize);
++          })) {
+         // The block that wrote may be one of them (code that rewrites itself through the other view): as for inline
+         // self-modifying code below, go back to before the write and run that one instruction alone.
+         Exception::ReconstructThreadState(Thread, *NativeContext);
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -22,6 +22,8 @@
+ 
+ extern "C" NTSTATUS WINAPI NtCompareObjects(HANDLE, HANDLE);
+ 
++extern "C" NTSTATUS NTAPI NtYieldExecution(void); // not in winternl.h here
++
+ namespace FEX::Windows {
+ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads)
+   : CTX {CTX}
+@@ -854,16 +856,35 @@ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t S
+   return ProtectRWXIntervalsInternal(Address, Size, true);
+ }
+ 
++// For ntdll's question which protection the program gave a page. FEX's own memory calls ask it too, some with the lock
++// held by the same thread: those get no answer. Another thread holds it for a moment only, so that is waited for: with
++// no answer the program would take FEX's protection for its own and put it back later. Bounded, for a thread that holds
++// the lock shared while a writer waits.
++bool InvalidationTracker::LockForQuery(std::shared_lock<std::shared_mutex>& Lock) {
++  if (IntervalsLockOwner.load(std::memory_order_relaxed) == GetCurrentThreadId()) {
++    return false;
++  }
++  for (int i = 0; i < 2000; i++) {
++    if (Lock.try_lock()) {
++      return true;
++    }
++    if (i >= 100) {
++      NtYieldExecution();
++    }
++  }
++  return false;
++}
++
+ ULONG InvalidationTracker::GuestProtection(uint64_t Address, ULONG Prot) {
+-  std::shared_lock Lock(IntervalsLock, std::try_to_lock);
+-  if (!Lock.owns_lock() || SMCDetectionDisabled) {
++  std::shared_lock Lock(IntervalsLock, std::defer_lock);
++  if (!LockForQuery(Lock) || SMCDetectionDisabled) {
+     return Prot;
+   }
+   // The modifiers (PAGE_GUARD, PAGE_NOCACHE, PAGE_WRITECOMBINE) stay as they are
+   constexpr ULONG Modifiers = PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE;
+   // A chunk of a shared section view that FEX write-protects (ArmSharedViewChunk)
+   if (const auto It = AliasTraps.find(Address & ~(SharedChunkSize - 1)); It != AliasTraps.end() && (Prot & ~Modifiers) == PAGE_READONLY) {
+-    return It->second | (Prot & Modifiers);
++    return It->second.Prot | (Prot & Modifiers);
+   }
+   if (!RWXIntervals.Query(Address).Enclosed) {
+     return Prot;
+@@ -875,8 +896,8 @@ ULONG InvalidationTracker::GuestProtection(uint64_t Address, ULONG Prot) {
+ }
+ 
+ bool InvalidationTracker::GuestProtectionRange(uint64_t Address, ULONG& Prot, SIZE_T& Size) {
+-  std::shared_lock Lock(IntervalsLock, std::try_to_lock);
+-  if (!Lock.owns_lock()) {
++  std::shared_lock Lock(IntervalsLock, std::defer_lock);
++  if (!LockForQuery(Lock)) {
+     return false;
+   }
+   if (SMCDetectionDisabled) {
+@@ -890,10 +911,10 @@ bool InvalidationTracker::GuestProtectionRange(uint64_t Address, ULONG& Prot, SI
+     const uint64_t Chunk = Address & ~(SharedChunkSize - 1);
+     if (const auto It = AliasTraps.find(Chunk); It != AliasTraps.end() && (Prot & ~Modifiers) == PAGE_READONLY) {
+       uint64_t End = Chunk + SharedChunkSize;
+-      for (auto Next = std::next(It); Next != AliasTraps.end() && Next->first == End && Next->second == It->second; ++Next) {
++      for (auto Next = std::next(It); Next != AliasTraps.end() && Next->first == End && Next->second.Prot == It->second.Prot && Next->second.Armed == It->second.Armed; ++Next) {
+         End += SharedChunkSize;
+       }
+-      Prot = It->second | (Prot & Modifiers);
++      Prot = It->second.Prot | (Prot & Modifiers);
+       Size = std::min<SIZE_T>(Size, End - Address);
+       return true;
+     }
+@@ -1033,7 +1054,7 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
+         std::vector<uint64_t> Siblings;
+         SiblingChunksLocked(Chunk, Siblings);
+         for (auto Sibling : Siblings) {
+-          if (!AliasTraps.contains(Sibling) && ClassifyChunk(Sibling) < 0) {
++          if (!TrapArmedLocked(Sibling) && ClassifyChunk(Sibling) < 0) {
+             Info.Validate = true;
+             break;
+           }
+@@ -1196,32 +1217,53 @@ void InvalidationTracker::ArmSharedViewChunk(uint64_t Address) {
+     }
+   }
+   std::unique_lock Lock(IntervalsLock);
++  IntervalsLockOwner.store(GetCurrentThreadId(), std::memory_order_relaxed);
+   std::vector<uint64_t> Siblings;
+   SiblingChunksLocked(Chunk, Siblings);
+   for (auto Sibling : Siblings) {
+-    if (AliasTraps.contains(Sibling) || ClassifyChunk(Sibling) != 1) {
++    if (TrapArmedLocked(Sibling) || ClassifyChunk(Sibling) != 1) {
+       continue;
+     }
+     void* TmpAddress = reinterpret_cast<void*>(Sibling);
+     SIZE_T TmpSize = SharedChunkSize;
+     ULONG TmpProt;
+     if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, PAGE_READONLY, &TmpProt)) {
+-      AliasTraps.emplace(Sibling, PAGE_READWRITE);
++      AliasTraps.insert_or_assign(Sibling, AliasTrap {PAGE_READWRITE, true});
+       FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::SharedChunksArmed);
+     }
+   }
++  IntervalsLockOwner.store(0, std::memory_order_relaxed);
++}
++
++bool InvalidationTracker::SharedPageWritableLocked(uint64_t Address) const {
++  if (FEXCore::SharedViewsMode() != FEXCore::SharedViews::Track) {
++    return false;
++  }
++  for (const auto& View : SectionViews) {
++    if (Address >= View.Base && Address < View.Base + View.Size) {
++      MEMORY_BASIC_INFORMATION Info {};
++      return !NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) &&
++             Info.State == MEM_COMMIT && Info.Protect == PAGE_READWRITE;
++    }
++  }
++  return false;
+ }
+ 
+-bool InvalidationTracker::HandleSharedViewWriteFault(uint64_t FaultAddress, uint64_t* CodeChunk) {
++bool InvalidationTracker::HandleSharedViewWriteFault(uint64_t FaultAddress, std::vector<uint64_t>& CodeChunks) {
+   const uint64_t Chunk = FaultAddress & ~(SharedChunkSize - 1);
+   {
+     std::shared_lock Lock(IntervalsLock);
+-    if (!AliasTraps.contains(Chunk)) {
+-      return false;
++    const auto It = AliasTraps.find(Chunk);
++    if (It == AliasTraps.end()) {
++      // The program changed a protection in the chunk since this write faulted, and all of it is the program's again
++      return SharedPageWritableLocked(FaultAddress);
++    }
++    if (!It->second.Armed) {
++      // Another thread wrote to the chunk at the same time and opened it: the program may write there, try again
++      return true;
+     }
+   }
+ 
+-  *CodeChunk = 0;
+   // As for a page of code itself: invalidate, then unprotect, with the compilation lock held throughout
+   std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+   std::vector<uint64_t> Targets;
+@@ -1229,11 +1271,11 @@ bool InvalidationTracker::HandleSharedViewWriteFault(uint64_t FaultAddress, uint
+   {
+     std::unique_lock Lock(IntervalsLock);
+     const auto It = AliasTraps.find(Chunk);
+-    if (It == AliasTraps.end()) {
++    if (It == AliasTraps.end() || !It->second.Armed) {
+       // another thread opened it while this one waited
+       return true;
+     }
+-    Prot = It->second;
++    Prot = It->second.Prot;
+     SiblingChunksLocked(Chunk, Targets);
+ 
+     // A code chunk whose bytes are written again and again while it is translated costs a fault and a translation
+@@ -1260,11 +1302,11 @@ bool InvalidationTracker::HandleSharedViewWriteFault(uint64_t FaultAddress, uint
+   NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Prot, &TmpProt);
+   {
+     std::unique_lock Lock(IntervalsLock);
+-    AliasTraps.erase(Chunk);
+-  }
+-  if (!Targets.empty()) {
+-    *CodeChunk = Targets.front();
++    if (const auto It = AliasTraps.find(Chunk); It != AliasTraps.end()) {
++      It->second.Armed = false;
++    }
+   }
++  CodeChunks = std::move(Targets);
+   return true;
+ }
+ 
+@@ -1275,7 +1317,10 @@ void InvalidationTracker::OpenSharedViewChunksLocked(uint64_t Address, uint64_t
+     std::shared_lock Lock(IntervalsLock);
+     const auto End = AliasTraps.lower_bound(Address + Size);
+     for (auto It = AliasTraps.lower_bound(Address & ~(SharedChunkSize - 1)); It != End; ++It) {
+-      Open.emplace_back(It->first, It->second);
++      if (!It->second.Armed) {
++        continue;
++      }
++      Open.emplace_back(It->first, It->second.Prot);
+       SiblingChunksLocked(It->first, Targets);
+     }
+   }
+@@ -1293,7 +1338,9 @@ void InvalidationTracker::OpenSharedViewChunksLocked(uint64_t Address, uint64_t
+   }
+   std::unique_lock Lock(IntervalsLock);
+   for (auto [Chunk, Prot] : Open) {
+-    AliasTraps.erase(Chunk);
++    if (const auto It = AliasTraps.find(Chunk); It != AliasTraps.end()) {
++      It->second.Armed = false;
++    }
+   }
+ }
+ 
+@@ -1316,7 +1363,8 @@ void InvalidationTracker::SharedViewCodeRanges(uint64_t Address, uint64_t Size,
+         continue;
+       }
+       const uint64_t A = std::max(OffsetFrom, Other.Offset), B = std::min(OffsetTo, Other.Offset + Other.Size);
+-      if (A < B) {
++      // Pages that cannot run hold no translations
++      if (A < B && (DEPDisabled || XIntervals.Intersect({Other.Base + (A - Other.Offset), Other.Base + (B - Other.Offset)}))) {
+         Targets.push_back({Other.Base + (A - Other.Offset), B - A, 0});
+       }
+     }
+@@ -1330,32 +1378,35 @@ void InvalidationTracker::SharedViewProtectionChanged(uint64_t Address, uint64_t
+   }
+   const uint64_t Begin = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const uint64_t End = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+-  bool Opened = false;
+   {
+     std::unique_lock Lock(IntervalsLock);
+     if (SectionViews.empty()) {
+       return;
+     }
+     // The program's protection replaced FEX's on these pages. The rest of each chunk gets its own back: one
+-    // writable page makes the whole host page writable, so the chunk no longer traps anything.
++    // writable page makes the whole host page writable, so the chunk no longer traps anything. The program's own is set
++    // again too: a translation on another thread may have write-protected the chunk after the program's call and before
++    // this notification.
+     auto It = AliasTraps.lower_bound(Begin & ~(SharedChunkSize - 1));
+     while (It != AliasTraps.end() && It->first < End) {
+       const uint64_t Chunk = It->first;
+-      if (Chunk < Begin) {
+-        Restore.push_back({Chunk, Begin - Chunk, It->second});
+-      }
+-      if (Chunk + SharedChunkSize > End) {
+-        Restore.push_back({End, Chunk + SharedChunkSize - End, It->second});
++      if (It->second.Armed) {
++        if (Chunk < Begin) {
++          Restore.push_back({Chunk, Begin - Chunk, It->second.Prot});
++        }
++        const uint64_t From = std::max(Chunk, Begin), To = std::min(Chunk + SharedChunkSize, End);
++        Restore.push_back({From, To - From, Prot});
++        if (Chunk + SharedChunkSize > End) {
++          Restore.push_back({End, Chunk + SharedChunkSize - End, It->second.Prot});
++        }
+       }
+       It = AliasTraps.erase(It);
+-      Opened = true;
+     }
+   }
+-  // Code translated from the same bytes elsewhere is thrown away when these pages can be written now: translating it
+-  // again protects them again.
+-  if (Opened || ProtIsWritable(Prot)) {
+-    SharedViewCodeRanges(Begin, End - Begin, Targets);
+-  }
++  // Code translated from the same bytes elsewhere is thrown away, whatever the pages are now: a translation made while
++  // the program's call ran may have found a chunk of two protections, which it can neither watch nor (any more) check.
++  // Translating it again decides anew.
++  SharedViewCodeRanges(Begin, End - Begin, Targets);
+ }
+ 
+ void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc) {
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -107,16 +107,16 @@ public:
+   // the same bytes. Called where the page's own SMC protection is put in place.
+   void ArmSharedViewChunk(uint64_t Address);
+   // A write fault. True: the fault was on a chunk ArmSharedViewChunk protected; the translations made from its bytes
+-  // are thrown away, the chunk is writable again and the write can be retried. CodeChunk gets one code chunk that lost
+-  // translations (0: none). CodeInvalidationMutex must not be held; ThreadCreationMutex must be.
+-  bool HandleSharedViewWriteFault(uint64_t FaultAddress, uint64_t* CodeChunk);
++  // are thrown away, the chunk is writable again and the write can be retried. CodeChunks gets the code chunks that lost
++  // translations (none: another thread opened it). CodeInvalidationMutex must not be held; ThreadCreationMutex must be.
++  bool HandleSharedViewWriteFault(uint64_t FaultAddress, std::vector<uint64_t>& CodeChunks);
+   // Before something other than translated code writes to [Address, Address + Size) (a file read): the same for every
+   // protected chunk there. CodeInvalidationMutex must be held exclusive.
+   void OpenSharedViewChunksLocked(uint64_t Address, uint64_t Size);
+   // The code ranges in other views that hold the bytes of [Address, Address + Size)
+   void SharedViewCodeRanges(uint64_t Address, uint64_t Size, std::vector<SharedViewRange>& Targets);
+   // The program changed the protection of [Address, Address + Size) to Prot: chunks protected here are the program's
+-  // again. Restore gets the parts of those chunks outside the range, with the protection to put back; Targets the code
++  // again. Restore gets those chunks in parts, each with the protection to put (back); Targets the code
+   // ranges whose translations must go (the caller does both).
+   void SharedViewProtectionChanged(uint64_t Address, uint64_t Size, ULONG Prot, std::vector<SharedViewRange>& Restore,
+                                    std::vector<SharedViewRange>& Targets);
+@@ -162,18 +162,33 @@ private:
+   void CountSharedViewsLocked() const;
+ 
+   // All protected by IntervalsLock:
+-  std::map<uint64_t, ULONG> AliasTraps;              // chunk FEX write-protected -> the protection the program gave it
++  // A chunk FEX write-protected, or did before (Armed false, open again), with the protection the program gave it. The
++  // entry stays until the program changes a protection there itself: meanwhile a write fault on an open chunk is one
++  // that was raised before it was opened, and a read-only protection read before that is FEX's, not the program's.
++  struct AliasTrap {
++    ULONG Prot;
++    bool Armed;
++  };
++  std::map<uint64_t, AliasTrap> AliasTraps;
++  bool TrapArmedLocked(uint64_t Chunk) const {
++    const auto It = AliasTraps.find(Chunk);
++    return It != AliasTraps.end() && It->second.Armed;
++  }
+   std::unordered_set<uint64_t> SharedCheckChunks;    // code chunks of shared views that keep the byte check
+   struct ChunkFaults {
+     uint64_t WindowStart;
+     uint32_t Count;
+   };
+   std::unordered_map<uint64_t, ChunkFaults> SharedChunkFaults; // by code chunk
++  bool LockForQuery(std::shared_lock<std::shared_mutex>& Lock);
++  std::atomic<DWORD> IntervalsLockOwner {}; // The thread that makes memory calls with IntervalsLock held exclusive
+   // The chunks of other views of the section that hold the same bytes as Chunk
+   void SiblingChunksLocked(uint64_t Chunk, std::vector<uint64_t>& Out) const;
+   // What a write to Chunk would do now: 1 it is plainly read-write (it can be write-protected), 0 it cannot be
+   // written, -1 anything else (it cannot be tracked)
+   int ClassifyChunk(uint64_t Chunk) const;
++  // Address is in a section view and plainly read-write now
++  bool SharedPageWritableLocked(uint64_t Address) const;
+   uint64_t NextSectionGroup {1};         // Protected by IntervalsLock
+ 
+   bool MonoBackpatcherDetectionPending {false};

@@ -1,0 +1,277 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: d3d12, airconv: a typed buffer slot given a structured or raw view reads the view's memory
+
+A program can give a structured or raw buffer view to a slot its shader declares as a typed buffer (Buffer<float4>
+over a view of stride 16); a Windows driver reads the view's memory. The converted shader took the view's descriptor
+for a typed one: its address as a Metal texture's handle and no elements, so it read a texture that is not there at
+index -1. With little mapped for the GPU that reads zero; with gigabytes mapped, as a game has, it can hang the GPU
+("Caused GPU Hang Error", a compute job that does not end). The other direction, a typed view in a structured or raw
+slot, is read through the view's memory already.
+
+A structured or raw view's descriptor now keeps its element size in its last word (a raw view: 4), which such views
+left unused. A read of a typed buffer slot (ld, and a load of a typed unordered access view) whose descriptor has no
+element count in the upper half of its metadata and an element size of 4 to 65532 bytes in whole 32-bit values reads
+the element through the view's address: as many 32-bit values as the element holds, at most four, as the slot's type,
+then 0, 0 and 1; past the view's byte length, zero. A typed view is read as before.
+
+Not in this: writes of a typed slot to such a view, and the element count a shader asks for, stay as they were; the
+DXIL converter.
+
+Converted shaders change: the version in StableGPUKey goes from 2 to 3, so saved shaders and pipelines are made again.
+Test: a program whose Buffer<float4> reads a typed view and structured views of stride 16, 8 and 4 and a raw view
+(the buffer's values, 0 past the end); the dispatches of a game that hung the GPU, run again with much mapped.
+
+Refit 2026-12-09 to upstream main 203cd3f, whose TexelAddress takes a multisample UAV's `Sample` as its fifth
+argument: `Read` is the sixth, and the two reads pass a null `Sample` as they did.
+
+Refitted 2026-12-11 to dttdrv/mullion main 9fa542e: applies by a three-way merge (Metal.hpp moved by 26 lines);
+the code is the same.
+
+Refitted 2026-12-26 to upstream main 71baf66: upstream's converter is 200 and no longer has our key: a later change of this patch must give its shaders a number of their own.
+---
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index fab753ef0d65c25187cd30b5c91dbcfb633f1ec5..3fdff4e0ebf76bf9fd2f06d2c89e6571cfbadcf9 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -1486,7 +1486,7 @@ Converter::operator()(const InstLoad &load) {
+   auto Coord = LoadOperand(load.src_address, kMaskAll);
+   auto SampleIndex = load.src_sample_index ? LoadOperand(load.src_sample_index.value(), kMaskComponentX) : nullptr;
+   auto LOD = ir.CreateExtractElement(Coord, 3);
+-  auto [Address, ArrayIndex] = TexelAddress(*Tex, Coord, load.offsets, SampleIndex ? nullptr : LOD);
++  auto [Address, ArrayIndex] = TexelAddress(*Tex, Coord, load.offsets, SampleIndex ? nullptr : LOD, nullptr, true);
+ 
+   mask_t Used = 0;
+   for (uint8_t i = 0; i < 4; i++)
+@@ -1725,6 +1725,51 @@ Converter::ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *
+   return ir.CreateCall(Function, {BaseAddr, Fmt, Address});
+ }
+ 
++llvm::Value *
++Converter::ReadPlainTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Size, llvm::Value *Address) {
++  auto TexelTy = air.getTexelType(Tex.Texture);
++  bool IsFloat = Tex.Texture.sample_type == llvm::air::Texture::sample_float;
++  auto Module = air.getModule();
++  const char *FnName = IsFloat ? "mullion.plain_texel_read.f32" : "mullion.plain_texel_read.i32";
++  auto Function = Module->getFunction(FnName);
++  if (!Function) {
++    auto I64 = ir.getInt64Ty();
++    auto I32 = ir.getInt32Ty();
++    llvm::Type *ElemTy = IsFloat ? ir.getFloatTy() : (llvm::Type *)I32;
++    Function = llvm::Function::Create(
++        llvm::FunctionType::get(TexelTy, {I64, I32, I32}, false), llvm::GlobalValue::InternalLinkage, FnName, Module
++    );
++    auto Entry = llvm::BasicBlock::Create(ctx.llvm, "entry", Function);
++    auto Read = llvm::BasicBlock::Create(ctx.llvm, "read", Function);
++    auto None = llvm::BasicBlock::Create(ctx.llvm, "none", Function);
++    llvm::IRBuilder<> B(Entry);
++    auto Base = Function->getArg(0);
++    auto Stride = Function->getArg(1);
++    auto Idx = Function->getArg(2);
++    // past the view, or no view: zero, as a typed view reads there
++    B.CreateCondBr(B.CreateOr(B.CreateICmpEQ(Idx, B.getInt32(~0u)), B.CreateICmpEQ(Base, B.getInt64(0))), None, Read);
++    B.SetInsertPoint(None);
++    B.CreateRet(llvm::ConstantAggregateZero::get(TexelTy));
++    B.SetInsertPoint(Read);
++    auto At = B.CreateAdd(Base, B.CreateMul(B.CreateZExt(Idx, I64), B.CreateZExt(Stride, I64)));
++    llvm::Value *Texel = llvm::UndefValue::get(TexelTy);
++    for (unsigned i = 0; i < 4; i++) {
++      // a value the element does not have is read where its first is, and not used
++      auto Has = B.CreateICmpUGT(Stride, B.getInt32(4 * i));
++      auto Ptr = B.CreateIntToPtr(
++          B.CreateAdd(At, B.CreateSelect(Has, B.getInt64(4 * i), B.getInt64(0))), llvm::PointerType::get(ElemTy, 1)
++      );
++      llvm::Value *Missing = IsFloat ? (llvm::Value *)llvm::ConstantFP::get(ElemTy, i == 3 ? 1.0 : 0.0)
++                                     : (llvm::Value *)B.getInt32(i == 3 ? 1 : 0);
++      Texel = B.CreateInsertElement(
++          Texel, B.CreateSelect(Has, B.CreateAlignedLoad(ElemTy, Ptr, llvm::Align(4)), Missing), uint64_t(i)
++      );
++    }
++    B.CreateRet(Texel);
++  }
++  return ir.CreateCall(Function, {ir.CreatePtrToInt(Tex.Handle, ir.getInt64Ty()), Size, Address});
++}
++
+ void
+ Converter::WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *Value) {
+   if (air.DiscardWrites)
+@@ -1911,15 +1956,26 @@ Converter::ReadTexel(
+     auto From = ir.GetInsertBlock();
+     auto Done = SplitAtInsertPoint(ir, From);
+     auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
++    auto TypedBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
++    auto PlainBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+     auto HWBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+     ir.SetInsertPoint(From);
+-    ir.CreateCondBr(DecodeTextureBufferSparse(Tex.Metadata), SparseBB, HWBB);
++    ir.CreateCondBr(DecodeTextureBufferSparse(Tex.Metadata), SparseBB, TypedBB);
+ 
+     ir.SetInsertPoint(SparseBB);
+     auto SparseVal = ReadSparseTexelBuffer(Tex, Address);
+     auto SparseEnd = ir.GetInsertBlock();
+     ir.CreateBr(Done);
+ 
++    // MGT: a structured or raw view in the typed slot is read through its address, not as a texture it is not
++    ir.SetInsertPoint(TypedBB);
++    auto [Plain, PlainSize] = DecodeTextureBufferPlain(Tex);
++    ir.CreateCondBr(Plain, PlainBB, HWBB);
++    ir.SetInsertPoint(PlainBB);
++    auto PlainVal = ReadPlainTexelBuffer(Tex, PlainSize, Address);
++    auto PlainEnd = ir.GetInsertBlock();
++    ir.CreateBr(Done);
++
+     ir.SetInsertPoint(HWBB);
+     auto [HWVal, HWRes] =
+         air.CreateRead(Tex.Texture, Tex.Handle, Address, ArrayIndex, SampleIndex, Level, Tex.GlobalCoherent);
+@@ -1951,13 +2007,15 @@ Converter::ReadTexel(
+     ir.CreateBr(Done);
+ 
+     ir.SetInsertPoint(Done, Done->begin());
+-    auto Merged = ir.CreatePHI(SparseVal->getType(), 2);
++    auto Merged = ir.CreatePHI(SparseVal->getType(), 3);
+     Merged->addIncoming(SparseVal, SparseEnd);
++    Merged->addIncoming(PlainVal, PlainEnd);
+     Merged->addIncoming(HWOut, HWEnd);
+     llvm::Value *MergedRes = nullptr;
+     if (HWRes) {
+-      auto ResPhi = ir.CreatePHI(HWRes->getType(), 2);
++      auto ResPhi = ir.CreatePHI(HWRes->getType(), 3);
+       ResPhi->addIncoming(llvm::ConstantInt::get(HWRes->getType(), 0), SparseEnd);
++      ResPhi->addIncoming(llvm::ConstantInt::get(HWRes->getType(), 0), PlainEnd);
+       ResPhi->addIncoming(HWRes, HWEnd);
+       MergedRes = ResPhi;
+     }
+@@ -2003,7 +2061,7 @@ Converter::operator()(const InstLoadUAVTyped &load) {
+   if (!Tex)
+     return;
+   const int32_t NoOffset[3] = {};
+-  auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(load.src_address, kMaskAll), NoOffset, nullptr);
++  auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(load.src_address, kMaskAll), NoOffset, nullptr, nullptr, true);
+ 
+   auto [Value, Residency] = ReadTexel(*Tex, Address, ArrayIndex, nullptr, air.getInt(0));
+ 
+@@ -2027,7 +2085,7 @@ Converter::operator()(const InstStoreUAVTyped &store) {
+ std::pair<llvm::Value *, llvm::Value *>
+ Converter::TexelAddress(
+     const TextureResourceHandle &Tex, llvm::Value *Coord, const int32_t Offset[3], llvm::Value *Level,
+-    llvm::Value *Sample
++    llvm::Value *Sample, bool Read
+ ) {
+   auto &Info = llvm::air::AIRBuilder::getTextureInfo(Tex.Logical);
+   unsigned Dimension = Info.coord_dimension;
+@@ -2053,7 +2111,17 @@ Converter::TexelAddress(
+     auto Sparse = DecodeTextureBufferSparse(Tex.Metadata);
+     auto Texels = ir.CreateSelect(DecodeTextureBufferRGB32(Tex.Metadata), air.getInt(3), air.getInt(1));
+     auto HWAddr = ir.CreateAdd(ir.CreateMul(Address, Texels), DecodeTextureBufferOffset(Tex.Metadata));
++    auto Element = Address;
+     Address = ir.CreateSelect(Sparse, Address, HWAddr);
++    if (Read && Tex.Range) {
++      // MGT: a structured or raw view in the typed slot has its byte length where a typed view has its place in its
++      // texture, and no element count: its elements are its bytes by its element size
++      auto [Plain, Size] = DecodeTextureBufferPlain(Tex);
++      auto Elements =
++          ir.CreateUDiv(ir.CreateTrunc(Tex.Metadata, air.getIntTy()), ir.CreateSelect(Plain, Size, air.getInt(1)));
++      OOB = ir.CreateSelect(Plain, ir.CreateICmpUGE(ir.CreateAdd(Element, OffsetValue), Elements), OOB);
++      Address = ir.CreateSelect(Plain, Element, Address);
++    }
+   } else if (!Tex.IsUAV && Level && Info.is_mipmaped) {
+     // the view keeps the mip that holds its min-LOD clamp and every smaller one, and has no mip past its last ("out
+     // of the range [0...(num miplevels in resource-1)]", ld): Metal reads a texture of one mip at any level as that mip
+diff --git a/src/airconv/nt/dxbc_converter_base.hpp b/src/airconv/nt/dxbc_converter_base.hpp
+index 3b1865fd30f68d8140b6f07d87c2c99370f299f9..dd3fe28ed15e7294671d35a4db265c29741c8139 100644
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -642,10 +642,12 @@ public:
+   // a D3D texel address (texel coordinates, then the array slice) as Metal's position and array index. texel
+   // buffers are addressed inside their view. a position past the view, or at a `Level` below the view's min-LOD
+   // clamp (D3D11.3 5.8.5), becomes all ones: Metal reads zero there and drops the write. a multisample UAV's address
+-  // is its `Sample`'s layer, sample 0 where it is null
++  // is its `Sample`'s layer, sample 0 where it is null. `Read` (MGT): for a read, where a typed buffer slot that was
++  // given a structured or raw view is addressed by that view's elements (DecodeTextureBufferPlain); a write to such a
++  // view stays past it
+   std::pair<llvm::Value *, llvm::Value *> TexelAddress(
+       const TextureResourceHandle &Tex, llvm::Value *Coord, const int32_t Offset[3], llvm::Value *Level,
+-      llvm::Value *Sample = nullptr
++      llvm::Value *Sample = nullptr, bool Read = false
+   );
+ 
+   // D3D converts float to half toward zero, with overflow to the largest finite half (D3D11.3 3.2.2)
+@@ -668,6 +670,9 @@ public:
+       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Value
+   );
+   llvm::Value *ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address);
++  // MGT: the element at `Address` of a structured or raw view of elements of `Size` bytes, read through the view's
++  // address as the slot's type: as many 32-bit values as the element has, at most four, then 0, 0 and 1
++  llvm::Value *ReadPlainTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Size, llvm::Value *Address);
+   void WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *Value);
+   llvm::Value *ExtractBits(llvm::Value *Width, llvm::Value *Offset, llvm::Value *Src, bool Signed);
+   llvm::Value *InsertBits(llvm::Value *Width, llvm::Value *Offset, llvm::Value *Src, llvm::Value *Dst);
+@@ -809,6 +814,24 @@ public:
+     return ir.CreateICmpNE(ir.CreateAnd(Metadata, uint64_t(SM50_TEXEL_BUFFER_METADATA_SPARSE)), ir.getInt64(0));
+   }
+ 
++  // MGT: whether a typed buffer slot was given a structured or raw view, as programs give one (a Windows driver reads
++  // the view's memory), and that view's element size. Such a view's descriptor is its address, then its byte length,
++  // which leaves the upper half of the metadata 0 where a typed view has its element count, and in its last word its
++  // element size (d3d12_descriptor_heap's PlainElementSize), where a typed view has an address. Sizes of whole 32-bit
++  // values only
++  std::pair<llvm::Value *, llvm::Value *>
++  DecodeTextureBufferPlain(const TextureResourceHandle &Tex) {
++    auto Size = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1));
++    auto Plain = ir.CreateAnd(
++        ir.CreateICmpEQ(ir.CreateLShr(Tex.Metadata, 32uLL), ir.getInt64(0)),
++        ir.CreateAnd(
++            ir.CreateICmpULT(ir.CreateSub(Size, ir.getInt64(4)), ir.getInt64((1 << 16) - 4)),
++            ir.CreateICmpEQ(ir.CreateAnd(Size, ir.getInt64(3)), ir.getInt64(0))
++        )
++    );
++    return {Plain, ir.CreateTrunc(Size, ir.getInt32Ty())};
++  }
++
+   llvm::Value *ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata);
+ 
+   // an operand in the form a sampler of this texture kind takes it: its X in a vec2 for a 1D kind, its XY
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 8c463bbf71d35c37326dde6d7a0ad45992cb8657..da6578c4896201afb3fef15c50cfc5d8a6748e56 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -74,6 +74,15 @@ ResidencyTile(WMT::Device device, Texture *texture) {
+ 
+ using UAVTextureGPUStorage = SRVTextureGPUStorage;
+ 
++// MGT: a structured or raw view's element size, kept in its descriptor's last word for a shader that declares the
++// slot a typed buffer, as programs give such a view to one (a Windows driver reads the view's memory): the shader
++// then reads the view's elements through its address (dxbc_converter_base's DecodeTextureBufferPlain). 0 where the
++// view has no elements
++static uint64_t
++PlainElementSize(const BufferSlice &Slice) {
++  return Slice.elementCount ? Slice.byteLength / Slice.elementCount : 0;
++}
++
+ // a typed buffer view: its texture, then (element count << 32) | its first element in the texture. padding[1] is
+ // the view's first byte in memory, for a shader that declares the slot structured or raw, as games give a typed
+ // R32 view to a StructuredBuffer<uint> (Hogwarts Legacy's tile lists; dxbc_binding_rootsig's GetBufferDescriptor
+@@ -367,10 +376,12 @@ public:
+         gpu_storage.UAVBuffer.pointer = UAVBuffer->current()->gpuAddress() + Slice.byteOffset;
+         gpu_storage.UAVBuffer.metadata = Slice.byteLength;
+         gpu_storage.UAVBuffer.counter_pointer = Counter ? Counter->current()->gpuAddress() + CounterOffsetInBytes : 0;
++        gpu_storage.UAVBuffer.padding = PlainElementSize(Slice);
+       } else {
+         gpu_storage.UAVBuffer.pointer = device_->GetNullBuffer();
+         gpu_storage.UAVBuffer.metadata = 0;
+         gpu_storage.UAVBuffer.counter_pointer = 0;
++        gpu_storage.UAVBuffer.padding = 0;
+       }
+     }
+     return S_OK;
+@@ -428,9 +439,11 @@ public:
+       if (Buffer) {
+         gpu_storage.SRVBuffer.pointer = Buffer->current()->gpuAddress() + Slice.byteOffset;
+         gpu_storage.SRVBuffer.metadata = Slice.byteLength;
++        gpu_storage.SRVBuffer.padding = PlainElementSize(Slice);
+       } else {
+         gpu_storage.SRVBuffer.pointer = device_->GetNullBuffer();
+         gpu_storage.SRVBuffer.metadata = 0;
++        gpu_storage.SRVBuffer.padding = 0;
+       }
+     }
+     return S_OK;

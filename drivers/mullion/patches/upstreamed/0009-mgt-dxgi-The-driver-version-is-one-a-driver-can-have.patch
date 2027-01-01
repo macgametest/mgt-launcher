@@ -1,0 +1,42 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: dxgi: The driver version is one a driver can have
+
+IDXGIAdapter::CheckInterfaceSupport gave the user-mode driver version as all ones (65535.65535.65535.65535): "we
+can't really reconstruct the version numbers returned by Windows drivers from Metal". Programs decode it. GTA V
+Enhanced on Mullion stopped before its window with ERR_SYS_SYSREQ_GPU ("Your video card does not meet the system
+requirements ... DirectX 12 Agility SDK, or update your graphics driver"), with an NVIDIA card shown and with an AMD
+one. The call logs of the diagnosis builds (patches/mullion-gtav/0008, patches/mgt-proton-gtav), one run on each with
+the same card (1002:73bf), show the same DXGI calls with the same answers up to this one; after Mullion's all ones
+the game asks nothing more and shows the error, after DXVK's 0x00230000ffffffff (35.0.65535.65535) it goes on.
+
+Here the version is DXVK's: 35.0 in the high part for every vendor; the low part 0xffffffff, or for NVIDIA
+0x0013270f (35.0.1999.99, which reads as the public version 999.99, as Mullion's NVAPI reports when no driver version
+is set). The adapter's vendor is the configured one (dxgi.customVendorId).
+Test: the GTA V Enhanced run on this build; GetDesc is otherwise unchanged.
+
+---
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index de14d82..70f07b0 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -283,10 +283,16 @@ public:
+         guid == __uuidof(ID3D10Device1))
+       hr = S_OK;
+ 
+-    // We can't really reconstruct the version numbers
+-    // returned by Windows drivers from Metal
+-    if (SUCCEEDED(hr) && umd_version)
+-      umd_version->QuadPart = ~0ull;
++    // MGT: the driver version as DXVK reports it (src/dxgi/dxgi_adapter.cpp): Windows drivers report about
++    // 35.0.xxxxx.yyyy, and programs decode it. All ones (65535.65535.65535.65535, as before) is no version a
++    // driver has: GTA V Enhanced, given it, stops with "Your video card does not meet the system requirements
++    // ... or update your graphics driver" and goes on with DXVK's 35.0.65535.65535. NVIDIA's public version is
++    // the low five digits of the last two fields (32.0.15.7628 is 576.28), so 35.0.1999.99 there reads 999.99,
++    // as Mullion's NVAPI reports when no driver version is set.
++    if (SUCCEEDED(hr) && umd_version) {
++      umd_version->HighPart = 0x00230000;
++      umd_version->LowPart = desc_.VendorId == 0x10DE ? 0x0013270f : 0xffffffff;
++    }
+ 
+     if (FAILED(hr)) {
+       Logger::err("DXGI: CheckInterfaceSupport: Unsupported interface");

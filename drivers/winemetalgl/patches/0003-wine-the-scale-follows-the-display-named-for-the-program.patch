@@ -1,0 +1,47 @@
+Subject: [PATCH] wine: The picture's scale follows the display named for the program.
+
+content_rect divided the primary screen's width as Windows programs see it by the width of the Mac's first
+screen. With MGT_GAME_DISPLAY (our Wine's patch 0159) another display is the program's primary one, so the
+picture came out too small or too large in a window of the right size. Its width is taken now, by the rule
+winemac uses; without the variable, or with a display that is not there, nothing changes.
+---
+--- a/src/wine/unix/unix_window.m
++++ b/src/wine/unix/unix_window.m
+@@ -16,6 +16,7 @@
+ #import <Metal/Metal.h>
+ #import <QuartzCore/QuartzCore.h>
+ #include <dlfcn.h>
++#include <stdlib.h>
+ #include <time.h>
+ #include <objc/message.h>
+ #include <objc/runtime.h>
+@@ -106,6 +107,20 @@
+     return (__bridge void *)MTLCreateSystemDefaultDevice();
+ }
+ 
++/* The width on the Mac's desktop of the display that is the primary screen for
++ * Windows programs: the one MGT Launcher's Wine is told to use
++ * (MGT_GAME_DISPLAY, a CGDirectDisplayID), by winemac's own rule (online,
++ * with a picture of its own), or the Mac's main one. */
++static CGFloat primary_screen_width( void )
++{
++    const char *name = getenv( "MGT_GAME_DISPLAY" );
++    CGDirectDisplayID display = name ? (CGDirectDisplayID)strtoul( name, NULL, 10 ) : kCGNullDirectDisplay;
++
++    if (display && CGDisplayIsOnline( display ) && CGDisplayMirrorsDisplay( display ) == kCGNullDirectDisplay)
++        return CGDisplayBounds( display ).size.width;
++    return NSScreen.screens.firstObject.frame.size.width;
++}
++
+ /* A rectangle of the top-level window's client area in the content view,
+  * which is the top-level window less what Cocoa draws around it; what Wine
+  * draws there itself is a border as wide below as beside the client area,
+@@ -113,7 +128,7 @@
+ static NSRect content_rect( NSView *content, const struct wmgl_placement *placement, int x, int y, int width,
+                             int height )
+ {
+-    CGFloat scale = placement->screen_width ? placement->screen_width / NSScreen.screens.firstObject.frame.size.width : 1.0;
++    CGFloat scale = placement->screen_width ? placement->screen_width / primary_screen_width() : 1.0;
+     CGFloat border, above;
+     NSRect rect;
+ 

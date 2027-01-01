@@ -1,0 +1,27 @@
+{
+  "id": "gta-v-enhanced",
+  "name": "Grand Theft Auto V Enhanced",
+  "order": 52,
+  "stores": [],
+  "launcherGames": [
+    "rockstar-games-launcher/GTAV Enhanced"
+  ],
+  "exeNames": [
+    "GTA5_Enhanced.exe"
+  ],
+  "folderNames": [
+    "Grand Theft Auto V Enhanced"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, from the Rockstar Games Launcher, with DLSS: install it there and start it from the launcher's tab. MGT DXMT runs it too, but slower.",
+  "shortNote": "Direct3D 12, with DLSS. MGT DXMT works too, but is slower.",
+  "checkedByDefault": false
+}

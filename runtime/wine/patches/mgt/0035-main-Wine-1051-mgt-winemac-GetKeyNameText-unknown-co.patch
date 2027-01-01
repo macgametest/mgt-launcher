@@ -1,0 +1,29 @@
+From 07978db74f6d8b2be3c9b0806d8583a276c8f414 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:35:09 +0300
+Subject: [PATCH 35/80] main Wine
+ 1051-mgt-winemac-GetKeyNameText-unknown-codes-at-TRACE
+
+Carried unchanged from our earlier Wine series, patch 1051-mgt-winemac-GetKeyNameText-unknown-codes-at-TRACE.patch.
+---
+ dlls/winemac.drv/keyboard.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+index 61519e42..df7478f5 100644
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -1301,7 +1301,9 @@ INT macdrv_GetKeyNameText(LONG lparam, LPWSTR buffer, INT size)
+         }
+     }
+ 
+-    WARN("found no name for lparam 0x%08x\n", (unsigned int)lparam);
++    /* No key of the current layout has this scan code. Windows returns 0 without complaint too, and
++       games that name every code each frame would otherwise log tens of thousands of lines a second. */
++    TRACE("found no name for lparam 0x%08x\n", (unsigned int)lparam);
+     return 0;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

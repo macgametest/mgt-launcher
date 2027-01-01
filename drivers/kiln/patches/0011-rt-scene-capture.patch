@@ -1,0 +1,340 @@
+idtech-metal: capture the ray tracing scene for a replay without the game (RT_RN_RT_CAPTURE=1) (MGT)
+
+With the timing and RT_RN_RT_CAPTURE on, the input check's pass also writes each bottom-level geometry's triangles
+(through its transform, as built) to a ring; once run, each build's are kept with its slot (copies carry them). After
+a report of a fast frame (under 6 ns per ray) and of a slow one (over 20), the next trace copies its top-level
+structure's instances out (as Metal has them) and its kernel writes every ray it casts; then the instances, the rays
+and the triangles of every structure they name go to one file (MGT_LOGS/idtech-metal/rt-capture-<fast|slow>-<pid>.bin,
+or RT_RN_RT_CAPTURE_DIR). RT_RN_RT_CAPTURE_NOW captures the first trace (tests). RtCtx gains the ray buffer's address
+(rtconv.cpp). The instance check's overlap is logged with four decimals.
+
+diff -ru a/src/render/rn_rt.m b/src/render/rn_rt.m
+--- a/src/render/rn_rt.m	2026-12-08 21:58:05
++++ b/src/render/rn_rt.m	2026-12-08 21:59:33
+@@ -177,6 +177,9 @@
+     uint8_t cstate;                         // compaction: 0 not looked at, 1 its size is being measured, 2 compacted, 3 left as is
+     bool has_box; float box[6];             // (RT_RN_RT_TIME=1) a BLAS's bounds as the input check measured them (min, max)
+     double built_t;                         // when a build or copy into it was last encoded (seconds)
++    void *blob; size_t blob_len;            // (RT_RN_RT_CAPTURE=1) what its last build read: rt_cap_blob's layout
++    uint32_t usage;                         // the Metal usage of its last build (a capture's)
++    uint32_t inst_n;                        // a TLAS: the instances of its last build
+ } RtSlot;
+ typedef struct RnAccel { uint32_t type; uint64_t size, va; RtSlot *slot; } RnAccel;   // a VkAccelerationStructureKHR
+ typedef struct { uint64_t va, rid; } AsRef;                      // a table entry (the conversion kernel's)
+@@ -219,6 +222,20 @@
+ static struct { uint64_t samples, inst, hidden, nos, badm, unknown, old, quarter; double overlap, scene, largest; } rt_i;
+ static double rt_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+ static double rt_last_trace_t, rt_level_prev_end;   // the last trace; when the traces stopped before this run of them
++// The capture (RT_RN_RT_CAPTURE=1 with RT_RN_RT_TIME=1): every bottom-level build's triangles are kept with its slot (read
++// by the input check's pass, through the geometry's transform), and the first trace after a report of a fast (under 6
++// ns per ray) and of a slow (over 20) frame writes its scene to a file: the top level's instances as Metal has them,
++// every structure they name (its build's triangles), and the rays the trace cast. tests/vulkan/idm/rt_replay.m builds
++// and traces it again without the game. RT_RN_RT_CAPTURE_NOW=1 captures the first trace (the tests).
++static bool rt_time_on(void);
++static int rt_cap_on(void) {
++    static int on = -1;
++    if (on < 0) on = getenv("RT_RN_RT_CAPTURE") && rt_time_on() && !rn_m4;
++    return on;
++}
++static _Atomic int rt_cap_want;          // 0 none, 1 a fast scene, 2 a slow one, 3 the first trace (RT_RN_RT_CAPTURE_NOW)
++static _Atomic bool rt_cap_done[4], rt_cap_busy;
++static double rt_cap_nspr;               // the report's ns per ray that asked for it
+ static pthread_mutex_t rt_c_mu = PTHREAD_MUTEX_INITIALIZER;
+ static struct { double ratio, ext; uint64_t va; uint32_t tris, fmt, bad; } rt_c_worst;
+ static bool rt_time_on(void) {
+@@ -304,6 +321,11 @@
+            ns[RT_T_TRACE] / f / 1e6, n[RT_T_TRACE] / f);
+     uint64_t w[RT_S_N]; for (int i = 0; i < RT_S_N; i++) w[i] = atomic_exchange(&rt_s_sum[i], 0);
+     double r = w[0] ? (double)w[0] : 1;
++    if (rt_cap_on() && w[0] && w[0] / f > 50000) {   // (a frame of real tracing: over 50 000 rays)
++        double nspr = ns[RT_T_TRACE] / r;
++        int k = nspr < 6 ? 1 : nspr > 20 ? 2 : 0;
++        if (k && !rt_cap_done[k] && !rt_cap_want) { rt_cap_nspr = nspr; rt_cap_want = k; }
++    }
+     RN_LOG("rt: kernel work %s: %.3f M rays; per ray %.2f candidates, %.2f any hit calls (%.0f %% of them ignored), "
+            "%.2f closest hits, %.2f misses; %.1f ns of trace time per ray\n", frames ? "per frame" : "since the last report",
+            w[0] / f / 1e6, w[1] / r, w[2] / r, w[2] ? 100.0 * w[3] / w[2] : 0.0, w[4] / r, w[5] / r, w[0] ? ns[RT_T_TRACE] / r : 0.0);
+@@ -325,7 +347,7 @@
+         double k = (double)is.samples;
+         RN_LOG("rt: instances %s (%llu top-level builds sampled, per build): %.0f instances, %.0f hidden, %.0f of no structure, "
+                "%.0f with bad transforms, %.0f of unknown size, %.0f naming structures built before these traces began; scene size "
+-               "%.4g, largest instance %.4g, %.1f over a quarter of the scene; overlap %.1f (the instance boxes' area over the scene's)\n",
++               "%.4g, largest instance %.4g, %.1f over a quarter of the scene; overlap %.4f (the instance boxes' area over the scene's)\n",
+                "since the last report", (unsigned long long)is.samples, is.inst / k, is.hidden / k, is.nos / k, is.badm / k,
+                is.unknown / k, is.old / k, is.scene / k, is.largest / k, is.quarter / k, is.overlap / k);
+     }
+@@ -379,6 +401,7 @@
+     if (s->prev) rn_defer_retire(s->prev);
+     if (s->scratch) { scratch_bytes -= (int64_t)s->scratch_size; rn_defer_retire(s->scratch); }
+     if (s->inst) rn_defer_retire(s->inst);
++    free(s->blob);
+     nslot--;
+     free(s);
+ }
+@@ -650,7 +673,7 @@
+ // found in (a range past it is not read here).
+ static const char RT_CHECK_SRC[] = R"(#include <metal_stdlib>
+ using namespace metal;
+-struct P { ulong vb, ib; uint stride, fmt, isz, tris, maxv, pad; ulong out; };
++struct P { ulong vb, ib; uint stride, fmt, isz, tris, maxv, pad; ulong out, tri, tf; };
+ static float3 vtx(constant P& p, uint i) {
+     device const uchar* b = reinterpret_cast<device const uchar*>(p.vb) + ulong(i) * p.stride;
+     switch (p.fmt) {
+@@ -673,6 +696,14 @@
+             else if (p.isz == 4u) ix = reinterpret_cast<device const uint*>(p.ib)[j];
+             if (ix > p.maxv) { bidx++; ix = 0u; }
+             v[k] = vtx(p, ix);
++            if (p.tf != 0ul) {   // the geometry's transform (3x4, rows), as the build applies it
++                device const float4* m = reinterpret_cast<device const float4*>(p.tf);
++                v[k] = float3(dot(m[0].xyz, v[k]) + m[0].w, dot(m[1].xyz, v[k]) + m[1].w, dot(m[2].xyz, v[k]) + m[2].w);
++            }
++            if (p.tri != 0ul) {   // (the capture: the triangle as built)
++                device float* o = reinterpret_cast<device float*>(p.tri) + 9u * t + 3u * k;
++                o[0] = v[k].x; o[1] = v[k].y; o[2] = v[k].z;
++            }
+             if (any(isnan(v[k])) || any(isinf(v[k]))) { bad++; v[k] = float3(0.0f); }
+             else if (any(abs(v[k]) > 1e6f)) { bhuge++; v[k] = float3(0.0f); }
+             lo = min(lo, v[k]); hi = max(hi, v[k]);
+@@ -692,7 +723,27 @@
+     atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(p.out + 28), e, memory_order_relaxed);
+ }
+ )";
+-typedef struct { uint64_t vb, ib; uint32_t stride, fmt, isz, tris, maxv, pad; uint64_t out; } RtCheckP;
++typedef struct { uint64_t vb, ib; uint32_t stride, fmt, isz, tris, maxv, pad; uint64_t out, tri, tf; } RtCheckP;
++// (the capture) the ring the check pass writes triangles to; its completed handler copies them to the slot's blob
++#define RT_CAP_RING (1ull << 30)
++static id<MTLBuffer> rt_cap_ring;
++static uint64_t rt_cap_head;
++static int64_t rt_cap_alloc(uint64_t bytes) {   // an offset in the ring, -1 if there is none
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        rt_cap_ring = [dev() newBufferWithLength:RT_CAP_RING options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
++        if (rt_cap_ring) { rn_resident((__bridge void *)rt_cap_ring, true); rn_resident_commit(); }
++        else RN_LOG("rt: capture: no ring of %llu MB\n", RT_CAP_RING >> 20);
++    });
++    if (!rt_cap_ring || bytes > RT_CAP_RING / 4) return -1;
++    pthread_mutex_lock(&rt_c_mu);
++    if (rt_cap_head + bytes > RT_CAP_RING) rt_cap_head = 0;
++    int64_t at = (int64_t)rt_cap_head; rt_cap_head += (bytes + 255) & ~255ull;
++    pthread_mutex_unlock(&rt_c_mu);
++    return at;
++}
++// A blob: {uint32 usage, geometries; per geometry {uint32 triangles, flags (1 opaque, 2 any hit once), float[9] per
++// triangle}}; a geometry the build had no data for (or past its buffer) has 0 triangles
+ #define RT_C_SLOTS 8192
+ static id<MTLBuffer> rt_c_buf;
+ static _Atomic uint32_t rt_c_next;
+@@ -752,12 +803,22 @@
+     id<MTLComputeCommandEncoder> ce = nil;
+     typedef struct { uint32_t *o; uint64_t va; uint32_t tris, fmt, build; } Ck;
+     Ck *ck = NULL; uint32_t nck = 0, cap = 0;
++    // (the capture) per geometry of every bottom-level build: {build, triangles, flags, ring offset or -1}
++    typedef struct { uint64_t va; uint32_t build, tris, flags, usage, ngeom; int64_t at; } Cg;
++    bool capt = rt_cap_on();
++    Cg *cg = NULL; uint32_t ncg = 0, ccg = 0;
+     for (uint32_t i = 0; i < n; i++) {
+         RnAccel *dh = (RnAccel *)(uintptr_t)bi[i].dstAccelerationStructure;
+         if (bi[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR || !dh) continue;
+         for (uint32_t g = 0; g < bi[i].geometryCount; g++) {
+             const VkAccelerationStructureGeometryKHR *ge = geom(&bi[i], g);
+             Geo G = geo_of(ge, 0, &rr[i][g]);
++            Cg *cge = NULL;
++            if (capt) {
++                if (ncg == ccg) { ccg = ccg ? ccg * 2 : 64; cg = realloc(cg, ccg * sizeof *cg); }
++                cge = &cg[ncg++];
++                *cge = (Cg){dh->va, i, 0, (G.opaque ? 1u : 0u) | (G.once ? 2u : 0u), (uint32_t)usage_of(bi[i].flags), bi[i].geometryCount, -1};
++            }
+             if (!G.tris) continue;
+             const VkAccelerationStructureGeometryTrianglesDataKHR *t = &ge->geometry.triangles;
+             uint32_t fmt = check_fmt(t->vertexFormat), isz = !G.indexed ? 0 : t->indexType == VK_INDEX_TYPE_UINT16 ? 2 : 4;
+@@ -776,22 +837,46 @@
+                 rn_order_begin((__bridge void *)ce, RN_ENC_COMPUTE);
+                 [ce setComputePipelineState:pso];
+             }
++            int64_t at = cge ? rt_cap_alloc((uint64_t)G.tris * 36) : -1;
++            if (cge && at >= 0) { cge->tris = G.tris; cge->at = at; }
+             uint32_t k = rt_c_next++ % RT_C_SLOTS;
+             uint32_t *o = (uint32_t *)rt_c_buf.contents + k * 16;
+             for (int j = 0; j < 3; j++) { o[j] = 0xffffffffu; o[3 + j] = 0; }
+             for (int j = 6; j < 16; j++) o[j] = 0;
+             RtCheckP p = {G.vb.gpuAddress + G.vo, G.indexed ? G.ib.gpuAddress + G.io : 0, G.stride, fmt, isz, G.tris, (uint32_t)(nv - 1), 0,
+-                          rt_c_buf.gpuAddress + (uint64_t)k * 64};
++                          rt_c_buf.gpuAddress + (uint64_t)k * 64, at >= 0 ? rt_cap_ring.gpuAddress + (uint64_t)at : 0,
++                          G.tb ? G.tb.gpuAddress + G.to : 0};
+             [ce setBytes:&p length:sizeof p atIndex:0];
+             [ce dispatchThreads:MTLSizeMake(G.tris, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+             if (nck == cap) { cap = cap ? cap * 2 : 16; ck = realloc(ck, cap * sizeof *ck); }
+             ck[nck++] = (Ck){o, dh->va, G.tris, fmt, i};
+         }
+     }
+-    if (!ce) return;
++    // (the capture) each build's blob, made once its triangles are in the ring
++    void (^keep)(void) = ^{
++        for (uint32_t j = 0; j < ncg;) {
++            uint32_t b = cg[j].build, e = j; size_t len = 8;
++            while (e < ncg && cg[e].build == b) { len += 8 + (size_t)cg[e].tris * 36; e++; }
++            uint8_t *blob = malloc(len), *w = blob;
++            memcpy(w, &cg[j].usage, 4); memcpy(w + 4, &cg[j].ngeom, 4); w += 8;
++            for (uint32_t q = j; q < e; q++) {
++                memcpy(w, &cg[q].tris, 4); memcpy(w + 4, &cg[q].flags, 4); w += 8;
++                if (cg[q].tris) { memcpy(w, (uint8_t *)rt_cap_ring.contents + cg[q].at, (size_t)cg[q].tris * 36); w += (size_t)cg[q].tris * 36; }
++            }
++            pthread_mutex_lock(&rt_mu);
++            RtSlot *sl = slot_find(cg[j].va);
++            if (sl) { free(sl->blob); sl->blob = blob; sl->blob_len = len; sl->usage = cg[j].usage; blob = NULL; }
++            pthread_mutex_unlock(&rt_mu);
++            free(blob);
++            j = e;
++        }
++        free(cg);
++    };
++    if (!ce) { if (capt) keep(); else free(cg); return; }
+     rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding];
+     [RN_OBJ(id<MTLCommandBuffer>, cb) addCompletedHandler:^(id<MTLCommandBuffer> done) {
+         (void)done;
++        if (capt) keep();
+         for (uint32_t j = 0; j < nck;) {
+             float box[6] = {INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
+             uint32_t b = ck[j].build; uint64_t va = ck[j].va;
+@@ -1097,6 +1182,7 @@
+             rn_resident(D->inst, true);
+         }
+         id<MTLBuffer> inst = RN_OBJ(id<MTLBuffer>, D->inst);
++        D->inst_n = cnt; D->usage = (uint32_t)usage_of(bi[i].flags);
+         pthread_mutex_unlock(&rt_mu);
+         if (!cnt) continue;
+         if (!ce) {
+@@ -1257,6 +1343,8 @@
+         to = RN_OBJ(id<MTLAccelerationStructure>, D->mtl);
+         D->shape = S->shape; D->need = S->need;
+         D->has_box = S->has_box; memcpy(D->box, S->box, sizeof D->box);
++        free(D->blob); D->blob = NULL; D->blob_len = 0; D->usage = S->usage;
++        if (S->blob) { D->blob = malloc(S->blob_len); memcpy(D->blob, S->blob, S->blob_len); D->blob_len = S->blob_len; }
+         slot_built(D, cmd->mtl);
+         D->gen++; D->cstate = 0; D->upd = S->upd;
+         if (dh->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR && !D->upd) compact_queue(D);
+@@ -1297,7 +1385,87 @@
+ //   buffer 1   RtCtx: the table regions, the launch size
+ //   buffer 2   the pipeline's groups: {closest hit, any hit, general} module indices
+ uint64_t rn_rt_set(void *enc, const RnShaderInfo *si, uint32_t s, RnSet *set);   // rn_draw.m
+-typedef struct RtCtx { uint64_t raygen, miss, miss_stride, hit, hit_stride; uint32_t size_x, size_y, size_z, ngroup; uint64_t stats; } RtCtx;   // rt.metal's
++typedef struct RtCtx { uint64_t raygen, miss, miss_stride, hit, hit_stride; uint32_t size_x, size_y, size_z, ngroup; uint64_t stats, cap; } RtCtx;   // rt.metal's
++// ---------------- the capture's trace (RT_RN_RT_CAPTURE=1) ----------------
++#define RT_CAP_RAYS (4u << 20)
++typedef struct { void *tlas; uint32_t inst_n; uint32_t usage; } CapT;
++// before the trace (no encoder open): the bound TLAS's instances copied out; the ray buffer's address for the kernel
++static uint64_t rt_cap_begin(void *cb, RtSlot *T) {
++    static id<MTLBuffer> rays; static dispatch_once_t once;
++    int want = rt_cap_want;
++    if (!want || rt_cap_busy || !T || !T->inst || !T->inst_n) return 0;
++    dispatch_once(&once, ^{
++        rays = [dev() newBufferWithLength:16 + (NSUInteger)RT_CAP_RAYS * 40 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
++        if (rays) { rn_resident((__bridge void *)rays, true); rn_resident_commit(); }
++    });
++    if (!rays) return 0;
++    rt_cap_busy = true; rt_cap_want = 0;
++    uint32_t *h = rays.contents; h[0] = 0; h[1] = RT_CAP_RAYS;
++    uint32_t ni = T->inst_n, usage = T->usage; double nspr = rt_cap_nspr;
++    size_t isz = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
++    id<MTLBuffer> ib = [dev() newBufferWithLength:ni * isz options:MTLResourceStorageModeShared];
++    id<MTLBlitCommandEncoder> be = (__bridge_transfer id<MTLBlitCommandEncoder>)rn_cb_encoder(cb, RN_ENC_BLIT, nil, NULL);
++    rn_order_begin((__bridge void *)be, RN_ENC_BLIT);
++    [be copyFromBuffer:RN_OBJ(id<MTLBuffer>, T->inst) sourceOffset:0 toBuffer:ib destinationOffset:0 size:ni * isz];
++    rn_order_end((__bridge void *)be, RN_ENC_BLIT); [be endEncoding];
++    [RN_OBJ(id<MTLCommandBuffer>, cb) addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        (void)done;
++        const MTLIndirectAccelerationStructureInstanceDescriptor *in = ib.contents;
++        uint32_t nr = MIN(((uint32_t *)rays.contents)[0], RT_CAP_RAYS);
++        // the structures the instances name, by resource id: the slot's current or previous one, or what it lists
++        typedef struct { uint64_t rid; void *blob; size_t len; } B;
++        uint32_t cap = 1024, nb = 0, unknown = 0; B *bl = malloc(cap * sizeof *bl);
++        pthread_mutex_lock(&rt_mu);
++        typedef struct { uint64_t rid; RtSlot *s; } R;
++        uint32_t nr_ = 0, cr = 4096; R *rs = malloc(cr * sizeof *rs);
++        for (uint32_t hh = 0; hh < NSLOT; hh++) for (RtSlot *x = slot_map[hh]; x; x = x->next) {
++            if (!x->blob) continue;
++            uint64_t ids[3] = {rid_of(x->mtl), rid_of(x->prev), x->listed};
++            for (int q = 0; q < 3; q++) if (ids[q]) { if (nr_ == cr) { cr *= 2; rs = realloc(rs, cr * sizeof *rs); } rs[nr_++] = (R){ids[q], x}; }
++        }
++        for (uint32_t i = 0; i < ni; i++) {
++            uint64_t rid = in[i].accelerationStructureID._impl;
++            bool have = false; for (uint32_t q = 0; q < nb && !have; q++) have = bl[q].rid == rid;
++            if (have) continue;
++            RtSlot *x = NULL; for (uint32_t q = 0; q < nr_ && !x; q++) if (rs[q].rid == rid) x = rs[q].s;
++            if (!x) { unknown++; continue; }
++            if (nb == cap) { cap *= 2; bl = realloc(bl, cap * sizeof *bl); }
++            void *c = malloc(x->blob_len); memcpy(c, x->blob, x->blob_len);
++            bl[nb++] = (B){rid, c, x->blob_len};
++        }
++        pthread_mutex_unlock(&rt_mu);
++        free(rs);
++        // the file, written off the GPU's completion thread
++        void *rcopy = malloc((size_t)nr * 40); memcpy(rcopy, (uint8_t *)rays.contents + 16, (size_t)nr * 40);
++        void *icopy = malloc(ni * isz); memcpy(icopy, in, ni * isz);
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++            char dir[1024], path[1200];
++            const char *d = getenv("RT_RN_RT_CAPTURE_DIR"), *logs = getenv("MGT_LOGS");
++            if (d && *d) snprintf(dir, sizeof dir, "%s", d);
++            else if (logs && *logs) snprintf(dir, sizeof dir, "%s/kiln", logs);
++            else snprintf(dir, sizeof dir, ".");
++            const char *kind = want == 1 ? "fast" : want == 2 ? "slow" : "first";
++            snprintf(path, sizeof path, "%s/rt-capture-%s-%d.bin", dir, kind, (int)getpid());
++            FILE *f = fopen(path, "wb");
++            uint64_t bytes = 0;
++            if (f) {
++                struct { char magic[8]; uint32_t version, kind; float nspr; uint32_t tlas_usage, ninst, inst_stride, nrays, nblas; } hd =
++                    {{'M', 'G', 'T', 'R', 'T', 'C', 'A', 'P'}, 1, (uint32_t)want, (float)nspr, usage, ni, (uint32_t)isz, nr, nb};
++                fwrite(&hd, sizeof hd, 1, f);
++                fwrite(icopy, isz, ni, f); fwrite(rcopy, 40, nr, f);
++                for (uint32_t q = 0; q < nb; q++) { uint64_t len = bl[q].len; fwrite(&bl[q].rid, 8, 1, f); fwrite(&len, 8, 1, f); fwrite(bl[q].blob, 1, len, f); }
++                bytes = (uint64_t)ftell(f);
++                fclose(f);
++            }
++            RN_LOG("rt: capture: the %s scene (%.1f ns per ray) %s %s: %u instances, %u structures (%u named by no kept build), %u rays, %.1f MB\n",
++                   kind, nspr, f ? "saved to" : "NOT saved to", path, ni, nb, unknown, nr, bytes / 1048576.0);
++            for (uint32_t q = 0; q < nb; q++) free(bl[q].blob);
++            free(bl); free(rcopy); free(icopy);
++            rt_cap_done[want] = true; rt_cap_busy = false;
++        });
++    }];
++    return rays.gpuAddress;
++}
+ 
+ // the pipeline's group table for rt.metal: per group {closest hit, any hit, general, 0} module indices, -1 none
+ static id<MTLBuffer> group_table(RnRtPipeline *rp) {
+@@ -1340,12 +1508,14 @@
+     // every acceleration structure in the bound sets has to hold a build: tracing an empty one hangs the GPU
+     pthread_mutex_lock(&rt_mu);
+     bool ready = true;
++    RtSlot *tlas = NULL;   // (the capture's: the first bound top-level structure)
+     for (uint32_t s = 0; s < 8 && ready; s++) {
+         RnSet *set = cmd->rt_sets[s];
+         for (uint32_t k = 0; set && k < set->nslot && ready; k++) {
+             if (set->slot[k].type != VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) continue;
+             RnAccel *a = set->slot[k].obj;
+             ready = a && a->slot && a->slot->mtl && a->slot->built;
++            if (ready && !tlas && a->slot->inst) tlas = a->slot;
+         }
+     }
+     pthread_mutex_unlock(&rt_mu);
+@@ -1365,6 +1535,11 @@
+             if (rt_last_trace_t > 0 && now - rt_last_trace_t > 1.0) rt_level_prev_end = rt_last_trace_t;
+             rt_last_trace_t = now;
+         }
++        uint64_t capr = 0;
++        if (rt_cap_on() && (rt_cap_want || (getenv("RT_RN_RT_CAPTURE_NOW") && !rt_cap_done[3] && !rt_cap_busy && (rt_cap_want = 3)))) {
++            rn_enc_end(cmd);
++            capr = rt_cap_begin(cmd->mtl, tlas);
++        }
+         if ((cmd->enc || cmd->pend_rp) && (timed || cmd->enc_kind != RN_ENC_COMPUTE)) rn_enc_end(cmd);
+         if (!cmd->enc) {
+             cmd->enc = rt_encoder(cmd->mtl, RN_ENC_COMPUTE, cmd->at, RT_T_TRACE); cmd->enc_kind = RN_ENC_COMPUTE;
+@@ -1381,7 +1556,7 @@
+         }
+         id<MTLBuffer> ring = (__bridge id<MTLBuffer>)rn_ring_buffer();
+         RtCtx ctx = {rg->deviceAddress, ms ? ms->deviceAddress : 0, ms ? ms->stride : 0, ht ? ht->deviceAddress : 0, ht ? ht->stride : 0, w, h, d, rp->ngroup,
+-                     timed ? rt_stats_slot(cmd->mtl) : 0};
++                     timed ? rt_stats_slot(cmd->mtl) : 0, capr};
+         [e setComputePipelineState:pso];
+         rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, ring, table - ring.gpuAddress, 0);
+         rn_bind_bytes((__bridge void *)e, cmd->at, RN_COMP, &ctx, sizeof ctx, 1);

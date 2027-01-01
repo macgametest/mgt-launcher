@@ -1,0 +1,604 @@
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 22f4bf7..d5e483c 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -214,6 +214,9 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
+    cmd->one_time_submit =
+       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++   KK_PERF(cmd_begins);
++   if (!cmd->one_time_submit)
++      KK_PERF(cmd_begins_reusable);
+ 
+    /* vk_command_buffer_begin will reset the command buffer meaning the
+     * allocator may be returned to the pool. Request a new one. */
+@@ -270,6 +273,17 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
+ 
++   if (kk_perf_on) {
++      uint32_t loads =
++         cmd->perf.first ? cmd->perf.first_loads : cmd->perf.atts;
++      KK_PERF(render_starts);
++      KK_PERF_N(att_loads, loads);
++      KK_PERF_N(load_px, loads * cmd->perf.px);
++      if (!cmd->perf.first)
++         KK_PERF_N(att_loads_restart, cmd->perf.atts);
++      cmd->perf.first = false;
++   }
++
+    kk_encoder_update_debug(cmd, cmd->metal.render);
+    /* Starting a new render pass means we already flushed and no barrier is
+     * needed. */
+@@ -315,6 +329,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+ {
+    /* If we are inside render, we need to force a restart later */
+    if (cmd->metal.render) {
++      KK_PERF(restart_compute);
+       kk_apply_attachment_store_ops(cmd, true);
+       cs_end(cmd);
+       kk_cmd_buffer_dirty_all_gfx(cmd);
+@@ -322,6 +337,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+    }
+ 
+    if (cmd->metal.compute == NULL) {
++      KK_PERF(compute_starts);
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
+@@ -464,13 +480,16 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+    /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
+     * barrier. To take advantage of this we need to remove the chaining of
+     * encoders. */
++   KK_PERF(barriers);
+    if (cmd->metal.render) {
++      KK_PERF(barriers_in_render);
+       /* Multisample attachments require render pass split always. Then based on
+        * the barrier and if we are using depth/stencil or not, we may have to
+        * break the render pass. See comment in kk_barrier_requires_encoder_split
+        */
+       if (cmd->state.gfx.render.samples > 1 ||
+           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
++         KK_PERF(restart_barrier);
+          kk_apply_attachment_store_ops(cmd, true);
+          cs_end(cmd);
+          cs_start_render(cmd);
+@@ -922,6 +941,19 @@ kk_get_attachment_store_op(const struct kk_attachment *attachment,
+    return store_action;
+ }
+ 
++static void
++kk_perf_store(struct kk_cmd_buffer *cmd, const struct kk_attachment *att,
++              enum mtl_store_action action)
++{
++   if (action != MTL_STORE_ACTION_STORE &&
++       action != MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE)
++      return;
++   KK_PERF(att_stores);
++   KK_PERF_N(store_px, cmd->perf.px);
++   if (att->store_op != VK_ATTACHMENT_STORE_OP_STORE)
++      KK_PERF(att_stores_forced);
++}
++
+ void
+ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+ {
+@@ -944,6 +976,8 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+ 
+          mtl_render_set_color_store_action(encoder, store_action,
+                                            logical_index);
++         if (kk_perf_on)
++            kk_perf_store(cmd, &render->color_att[i], store_action);
+       }
+    }
+    enum mtl_store_action depth_store_action = MTL_STORE_ACTION_UNKNOWN;
+@@ -975,6 +1009,8 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+          depth_store_action = MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
+ 
+       mtl_render_set_depth_store_action(encoder, depth_store_action);
++      if (kk_perf_on)
++         kk_perf_store(cmd, &render->depth_att, depth_store_action);
+    }
+    if (render->stencil_att.iview) {
+       if (stencil_store_action == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE &&
+@@ -982,6 +1018,8 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+          stencil_store_action = MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
+ 
+       mtl_render_set_stencil_store_action(encoder, stencil_store_action);
++      if (kk_perf_on && render->stencil_att.iview != render->depth_att.iview)
++         kk_perf_store(cmd, &render->stencil_att, stencil_store_action);
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 46dfa33..08a6cae 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -10,6 +10,8 @@
+ 
+ #include "kk_private.h"
+ 
++#include "kk_perf.h"
++
+ #include "kk_descriptor_set.h"
+ #include "kk_image.h"
+ #include "kk_nir_lower_vbo.h"
+@@ -258,6 +260,13 @@ struct kk_cmd_buffer {
+    /* Owned large BOs */
+    struct util_dynarray large_bos;
+ 
++   struct {
++      uint64_t px;
++      uint32_t atts;
++      uint32_t first_loads;
++      bool first;
++   } perf;
++
+    /* Does the command buffer use the geometry heap? */
+    bool uses_heap;
+    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+index 4df22e7..ad7d74b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -63,6 +63,7 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
+                    uint32_t groupCountX, uint32_t groupCountY,
+                    uint32_t groupCountZ)
+ {
++   KK_PERF(dispatches);
+    /* Metal validation dislikes empty disptaches */
+    if (groupCountX * groupCountY * groupCountZ == 0)
+       return;
+@@ -117,6 +118,7 @@ kk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+                            const VkDispatchIndirect2InfoKHR *pInfo)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   KK_PERF(dispatches);
+ 
+    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
+    desc->root_dirty |= desc->root.cs.base_group[0] != 0;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 3c02971..b880fff 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -371,6 +371,48 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    render->force_attachment_store =
+       !is_whole_framebuffer || (render->flags & VK_RENDERING_SUSPENDING_BIT);
+ 
++   if (kk_perf_on) {
++      const struct kk_attachment *atts[KK_MAX_RTS + 2];
++      uint32_t att_count = 0, first_loads = 0;
++      for (uint32_t i = 0; i < render->color_att_count; i++) {
++         if (render->color_att[i].iview)
++            atts[att_count++] = &render->color_att[i];
++      }
++      if (render->depth_att.iview)
++         atts[att_count++] = &render->depth_att;
++      if (render->stencil_att.iview &&
++          render->stencil_att.iview != render->depth_att.iview)
++         atts[att_count++] = &render->stencil_att;
++      for (uint32_t i = 0; i < att_count; i++) {
++         bool asked_load = atts[i]->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
++                           atts[i]->load_op == VK_ATTACHMENT_LOAD_OP_NONE;
++         if (asked_load)
++            KK_PERF(att_asked_load);
++         else if (atts[i]->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
++            KK_PERF(att_asked_clear);
++         else
++            KK_PERF(att_asked_dontcare);
++         if (atts[i]->store_op == VK_ATTACHMENT_STORE_OP_STORE)
++            KK_PERF(att_asked_store);
++         if (asked_load || force_attachment_load)
++            first_loads++;
++         if (!asked_load && force_attachment_load)
++            KK_PERF(att_loads_forced);
++      }
++      cmd->perf.px =
++         (uint64_t)framebuffer_extent.width * framebuffer_extent.height;
++      cmd->perf.atts = att_count;
++      cmd->perf.first_loads = first_loads;
++      cmd->perf.first = true;
++      KK_PERF(begin_rendering);
++      if (!is_whole_framebuffer)
++         KK_PERF(begin_not_whole);
++      if (render->flags & VK_RENDERING_RESUMING_BIT)
++         KK_PERF(begin_resuming);
++      if (no_framebuffer)
++         KK_PERF(begin_no_fb);
++   }
++
+    kk_set_color_attachments(pass_descriptor, render, dyn, force_attachment_load,
+                             is_whole_framebuffer);
+ 
+@@ -515,6 +557,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       clear_count++;
+ 
+    if (clear_count > 0) {
++      KK_PERF(forced_clear_draws);
+       const VkClearRect clear_rect = {
+          .rect = render->area,
+          .baseArrayLayer = 0,
+@@ -965,6 +1008,7 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+     * current encoder and prepare to restart it */
+    bool active_render = cmd->metal.render != NULL;
+    if (needs_restart && active_render) {
++      KK_PERF(restart_attmap);
+       if (!color_attachment_map_changed) {
+          /* Sample locations changed and color attachment map didn't. */
+          kk_apply_attachment_store_ops(cmd, true);
+@@ -2059,6 +2103,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+ 
++   KK_PERF(draws);
+    kk_flush_gfx_state(cmd);
+ 
+    data->restart = dyn->ia.primitive_restart_enable;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 11513a5..be5a43a 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -7,6 +7,8 @@
+ 
+ #include "kk_device.h"
+ 
++#include "kk_perf.h"
++
+ #include "kk_buffer.h"
+ #include "kk_buffer_view.h"
+ #include "kk_cmd_buffer.h"
+@@ -259,6 +261,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+                 const VkAllocationCallbacks *pAllocator, VkDevice *pDevice)
+ {
+    VK_FROM_HANDLE(kk_physical_device, pdev, physicalDevice);
++   kk_perf_init();
+    VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    struct kk_device *dev;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index e658bd7..a12d2ef 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -9,6 +9,7 @@
+ 
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
++#include "kk_perf.h"
+ #include "kk_physical_device.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -167,7 +168,7 @@ kk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
+       return;
+ 
+    /* According to spec, memory is implicitly unmapped upon free */
+-   if (mem->map)
++   if (mem->map && mem->map != mem->bo->cpu)
+       kk_bo_unmap(dev, mem->bo, mem->map, false);
+ 
+    kk_destroy_bo(dev, mem->bo);
+@@ -224,6 +225,18 @@ kk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
+                        "Memory object already mapped.");
+    }
+ 
++   KK_PERF(maps);
++   KK_PERF_N(map_bytes, mem->bo->size_B);
++   if (fixed_addr)
++      KK_PERF(maps_placed);
++
++   if (!fixed_addr && mem->bo->cpu && kk_plain_map()) {
++      KK_PERF(maps_plain);
++      mem->map = mem->bo->cpu;
++      *ppData = mem->map + offset;
++      return VK_SUCCESS;
++   }
++
+    void *mapped_addr = fixed_addr;
+    result = kk_bo_map_placed(dev, mem->bo, &mapped_addr);
+    if (result != VK_SUCCESS)
+@@ -249,6 +262,15 @@ kk_UnmapMemory2KHR(VkDevice device,
+ 
+    bool reserved = pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT;
+ 
++   KK_PERF(unmaps);
++   if (reserved)
++      KK_PERF(unmaps_reserved);
++
++   if (mem->map == mem->bo->cpu) {
++      mem->map = NULL;
++      return VK_SUCCESS;
++   }
++
+    result = kk_bo_unmap(dev, mem->bo, mem->map, reserved);
+    if (result != VK_SUCCESS)
+       return result;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 5509318..1f6081f 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -10,6 +10,7 @@
+ #include "kk_cmd_buffer.h"
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
++#include "kk_perf.h"
+ #include "kk_physical_device.h"
+ #include "kk_sync.h"
+ 
+@@ -199,6 +200,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
+ 
+       if (cmd_buffer->drawable) {
++         KK_PERF(presents);
+          mtl_command_queue_wait_for_drawable(queue->mtl_handle,
+                                              cmd_buffer->drawable);
+       }
+@@ -206,10 +208,12 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+       /* Metal's command buffers are one time use, re-record multiple
+        * submissions. */
+       if (cmd_buffer->submitted) {
++         KK_PERF(cmd_rerecords);
+          VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
+          if (result != VK_SUCCESS)
+             return result;
+       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
++         KK_PERF(cmd_commits);
+          kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
+       }
+ 
+@@ -231,6 +235,9 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+                        signal->signal_value);
+    }
+ 
++   KK_PERF(submits);
++   kk_perf_tick();
++
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index f82e80f..ae1aa20 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -52,6 +52,8 @@ idep_kk_device_dispatch_table = declare_dependency(
+ kk_files = files(
+   'kk_bo.h',
+   'kk_bo.c',
++  'kk_perf.h',
++  'kk_perf.c',
+   'kk_buffer_view.h',
+   'kk_buffer_view.c',
+   'kk_buffer.h',
+diff --git a/src/kosmickrisp/vulkan/kk_perf.c b/src/kosmickrisp/vulkan/kk_perf.c
+new file mode 100644
+index 0000000..b41e2b3
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_perf.c
+@@ -0,0 +1,143 @@
++#include "kk_perf.h"
++
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++bool kk_perf_on;
++uint64_t kk_perf_values[KK_PERF_COUNT];
++
++static const char *const kk_perf_names[KK_PERF_COUNT] = {
++#define X(name) #name,
++   KK_PERF_LIST(X)
++#undef X
++};
++
++static pthread_once_t kk_perf_once = PTHREAD_ONCE_INIT;
++static pthread_mutex_t kk_perf_lock = PTHREAD_MUTEX_INITIALIZER;
++static FILE *kk_perf_file;
++static uint64_t kk_perf_start_ns;
++static uint64_t kk_perf_last_ns;
++static uint64_t kk_perf_period_ns = 5000000000ull;
++static int kk_plain_map_value;
++static int kk_light_barrier_value;
++static uint32_t kk_batch_submit_value;
++
++static uint64_t
++kk_perf_now(void)
++{
++   return clock_gettime_nsec_np(CLOCK_MONOTONIC);
++}
++
++static void
++kk_perf_setup(void)
++{
++   const char *plain = getenv("MGT_KK_PLAIN_MAP");
++   kk_plain_map_value = !plain || !plain[0] || plain[0] != '0';
++   const char *light = getenv("MGT_KK_LIGHT_BARRIER");
++   kk_light_barrier_value = !light || !light[0] || light[0] != '0';
++   const char *batch = getenv("MGT_KK_BATCH_SUBMIT");
++   long batch_size = batch ? strtol(batch, NULL, 10) : 0;
++   kk_batch_submit_value = batch_size > 1 ? (uint32_t)batch_size : 0u;
++
++   const char *where = getenv("KK_DETROIT_PERF");
++   if (!where || !where[0] || !strcmp(where, "0"))
++      return;
++
++   char folder[1024];
++   if (!strcmp(where, "1")) {
++      const char *home = getenv("HOME");
++      if (!home)
++         return;
++      snprintf(folder, sizeof(folder),
++               "%s/Library/Application Support/MGT Launcher/Logs", home);
++   } else {
++      snprintf(folder, sizeof(folder), "%s", where);
++   }
++
++   const char *period = getenv("KK_DETROIT_PERF_SECONDS");
++   if (period && atof(period) > 0.0)
++      kk_perf_period_ns = (uint64_t)(atof(period) * 1e9);
++
++   time_t now = time(NULL);
++   struct tm tm;
++   localtime_r(&now, &tm);
++   char stamp[32];
++   strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
++
++   char path[1200];
++   snprintf(path, sizeof(path), "%s/kkperf-%s-%d.tsv", folder, stamp,
++            (int)getpid());
++   kk_perf_file = fopen(path, "w");
++   if (!kk_perf_file)
++      return;
++
++   fprintf(kk_perf_file, "# plain_map=%d light_barrier=%d batch_submit=%u\n",
++           kk_plain_map_value, kk_light_barrier_value, kk_batch_submit_value);
++   fprintf(kk_perf_file, "time\tseconds");
++   for (unsigned i = 0; i < KK_PERF_COUNT; i++)
++      fprintf(kk_perf_file, "\t%s", kk_perf_names[i]);
++   fprintf(kk_perf_file, "\n");
++   fflush(kk_perf_file);
++
++   kk_perf_start_ns = kk_perf_last_ns = kk_perf_now();
++   kk_perf_on = true;
++}
++
++void
++kk_perf_init(void)
++{
++   pthread_once(&kk_perf_once, kk_perf_setup);
++}
++
++bool
++kk_plain_map(void)
++{
++   pthread_once(&kk_perf_once, kk_perf_setup);
++   return kk_plain_map_value;
++}
++
++bool
++kk_light_barrier(void)
++{
++   pthread_once(&kk_perf_once, kk_perf_setup);
++   return kk_light_barrier_value;
++}
++
++uint32_t
++kk_batch_submit(void)
++{
++   pthread_once(&kk_perf_once, kk_perf_setup);
++   return kk_batch_submit_value;
++}
++
++void
++kk_perf_tick(void)
++{
++   if (!kk_perf_on)
++      return;
++
++   uint64_t now = kk_perf_now();
++   if (now - __atomic_load_n(&kk_perf_last_ns, __ATOMIC_RELAXED) <
++       kk_perf_period_ns)
++      return;
++
++   pthread_mutex_lock(&kk_perf_lock);
++   if (now - kk_perf_last_ns >= kk_perf_period_ns) {
++      fprintf(kk_perf_file, "%.1f\t%.2f",
++              (double)(now - kk_perf_start_ns) / 1e9,
++              (double)(now - kk_perf_last_ns) / 1e9);
++      for (unsigned i = 0; i < KK_PERF_COUNT; i++) {
++         uint64_t value =
++            __atomic_exchange_n(&kk_perf_values[i], 0, __ATOMIC_RELAXED);
++         fprintf(kk_perf_file, "\t%llu", (unsigned long long)value);
++      }
++      fprintf(kk_perf_file, "\n");
++      fflush(kk_perf_file);
++      __atomic_store_n(&kk_perf_last_ns, now, __ATOMIC_RELAXED);
++   }
++   pthread_mutex_unlock(&kk_perf_lock);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_perf.h b/src/kosmickrisp/vulkan/kk_perf.h
+new file mode 100644
+index 0000000..3afc4ba
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_perf.h
+@@ -0,0 +1,80 @@
++#ifndef KK_PERF_H
++#define KK_PERF_H 1
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define KK_PERF_LIST(X)                                                        \
++   X(presents)                                                                 \
++   X(submits)                                                                  \
++   X(cmd_commits)                                                              \
++   X(commit_calls)                                                             \
++   X(submit_waits)                                                             \
++   X(submit_signals)                                                           \
++   X(flush_wait)                                                               \
++   X(flush_sync)                                                               \
++   X(flush_present)                                                            \
++   X(flush_cap)                                                                \
++   X(flush_reset)                                                              \
++   X(cmd_rerecords)                                                            \
++   X(cmd_begins)                                                               \
++   X(cmd_begins_reusable)                                                      \
++   X(begin_rendering)                                                          \
++   X(begin_not_whole)                                                          \
++   X(begin_resuming)                                                           \
++   X(begin_no_fb)                                                              \
++   X(forced_clear_draws)                                                       \
++   X(render_starts)                                                            \
++   X(restart_compute)                                                          \
++   X(restart_barrier)                                                          \
++   X(restart_attmap)                                                           \
++   X(compute_starts)                                                           \
++   X(att_asked_load)                                                           \
++   X(att_asked_clear)                                                          \
++   X(att_asked_dontcare)                                                       \
++   X(att_loads)                                                                \
++   X(att_loads_forced)                                                         \
++   X(att_loads_restart)                                                        \
++   X(load_px)                                                                  \
++   X(att_asked_store)                                                          \
++   X(att_stores)                                                               \
++   X(att_stores_forced)                                                        \
++   X(store_px)                                                                 \
++   X(draws)                                                                    \
++   X(dispatches)                                                               \
++   X(barriers)                                                                 \
++   X(barriers_in_render)                                                       \
++   X(maps)                                                                     \
++   X(maps_placed)                                                              \
++   X(maps_plain)                                                               \
++   X(map_bytes)                                                                \
++   X(unmaps)                                                                   \
++   X(unmaps_reserved)
++
++enum kk_perf_counter {
++#define X(name) KK_PERF_##name,
++   KK_PERF_LIST(X)
++#undef X
++   KK_PERF_COUNT
++};
++
++extern bool kk_perf_on;
++extern uint64_t kk_perf_values[KK_PERF_COUNT];
++
++static inline void
++kk_perf_add(enum kk_perf_counter counter, uint64_t n)
++{
++   if (__builtin_expect(kk_perf_on, 0))
++      __atomic_fetch_add(&kk_perf_values[counter], n, __ATOMIC_RELAXED);
++}
++
++#define KK_PERF(name)        kk_perf_add(KK_PERF_##name, 1)
++#define KK_PERF_N(name, n)   kk_perf_add(KK_PERF_##name, (n))
++
++void kk_perf_init(void);
++void kk_perf_tick(void);
++bool kk_plain_map(void);
++bool kk_light_barrier(void);
++uint32_t kk_batch_submit(void);
++
++#endif

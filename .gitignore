@@ -1,0 +1,41 @@
+# Never in git: private files (signing, the NGX key, Detroit's lists, game files)
+/private/
+# Not in git: files nobody can rebuild, downloads, build output, apps, test runs
+/vendor/
+/downloads/
+# The drivers' original sources: kept (only a driver update replaces one), but too large for git
+/sources/
+/build/
+/out/
+/apps/
+/scratch/
+# Repositories of their own, and local files
+/docs/
+/tests/
+/CLAUDE.md
+/prompts
+.claude/
+
+# Secrets, wherever they are
+.env
+.env.*
+*.p12
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+credentials.json
+gog-auth.json
+
+# Built files
+*.app
+*.dmg
+*.zip
+*.dylib
+*.exe
+*.iconset/
+__pycache__/
+*.pyc
+.DS_Store
+# SwiftPM cache folder
+/app/.build/

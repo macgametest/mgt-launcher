@@ -1,0 +1,519 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: d3d12: MGT_DISPATCH_LOG logs and keeps what a named compute pipeline's dispatches are given
+
+For a compute pass the GPU does not finish though its code can: the pass is known (MULLION_D3D12_ISOLATE names it),
+what it was given is not, and a Metal 4 command buffer's error says nothing of its passes.
+
+MGT_DISPATCH_LOG=<a compute pipeline's name, or its first characters> writes a line for each Dispatch of that pipeline,
+in the trace log while MULLION_TRACE_GPU is on and as a warning otherwise: the groups, the Metal pipeline and what it
+leaves out of the device's sampler emulations, and each root parameter as the command list has it when the call is
+made (a constant buffer's first 8 words, a descriptor table's first 12 descriptors as the heap holds them and what the
+heap keeps of each view: kind, place, size, a texture's type, format and size; root constants; the buffer and length
+an address is in).
+
+So that the dispatch can be run again by itself, the memory it is given (its root constant buffers, up to 4096 bytes,
+and what its tables' buffer views read, up to 128 KiB each and 1 MiB a dispatch) is written as the call finds it to dispatch/call-NN.bin
+beside the trace log, a ring of 64 files; when the pipeline is made, its bytecode and its root signature are written
+to shaders/<digest>.dxbc and .rootsig. A removed device, whichever way it is removed, writes the memory of the last
+eight logged dispatches again as it is then (dispatch/error-NN.bin): the GPU reads it when it runs, not at the call.
+A sampler that widens the device's sampler emulations, after which pipelines are made again, has a line too.
+Only what the CPU has mapped is read, within a buffer the device knows now, and by a read that cannot fault: a view a
+shader does not read may name a buffer or texture the program has released.
+
+Without the variable: one check for each Dispatch, each SetDescriptorHeaps and each such sampler. No shader,
+pipeline, key or saved data changes, and nothing a program is answered. Indirect dispatches and bundles are not logged.
+Test: a program with one compute pipeline, a constant buffer, a table and constants, with the variable (the line has
+the words it wrote, the files hold its bytes, RemoveDevice writes them again) and without (no line, no file, the same
+result).
+---
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -21,6 +21,8 @@
+ #include <functional>
+ #include "d3d12_command_allocator.hpp"
+ #include "d3d12_acceleration_structure.hpp"
++#include "d3d12_descriptor_heap.hpp"
++#include "d3d12_dispatch_log.hpp"
+ #include "airconv_ray.h"
+ #include "com/com_pointer.hpp"
+ #include "mullion_format.hpp"
+@@ -2210,13 +2212,146 @@
+         cmd_argbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+       }
+       dirty_state_.clr(DirtyState::ComputeRootSignature);
++    }
++  }
++
++  // MGT_DISPATCH_LOG: the resource heap the list was last given, for what its tables' views are
++  ID3D12DescriptorHeap *log_resource_heap_ = nullptr;
++
++  // a buffer view's memory among `ranges`, by its address as the GPU has it: only what is in a buffer the device
++  // knows now, once, and within what a dispatch keeps
++  void
++  LogRange(UINT root, UINT index, uint64_t address, uint64_t length, std::vector<dispatch_log::Range> &ranges) {
++    uint64_t offset = 0, kept = 0;
++    auto buffer = address ? device_->LookupBufferByVA(address, &offset) : nullptr;
++    if (!buffer || !length)
++      return;
++    length = std::min<uint64_t>({length, buffer->info().length - offset, dispatch_log::kMostBytes});
++    for (auto &range : ranges) {
++      if (range.buffer.ptr() == buffer && range.offset == offset && range.length >= length)
++        return;
++      kept += range.length;
++    }
++    if (kept + length <= dispatch_log::kMostOfADispatch)
++      ranges.push_back({root, index, Rc<BufferAllocation>(buffer), offset, uint32_t(length)});
++  }
++
++  // a view of a table as the heap keeps it. the heap names a view's buffer or texture by a pointer that is left
++  // dangling when the program releases it, as views a shader does not read may be: only the heap's own numbers are
++  // used of a buffer view, and a texture's are read as bytes that may not be there
++  std::string
++  LogView(const ShaderVisibleDescriptorCPUStorage &view, const uint64_t words[4], UINT root, UINT index,
++          std::vector<dispatch_log::Range> &ranges) {
++    auto buffer = [&](const char *kind, bool has, const BufferSlice &slice, uint64_t address) {
++      if (!has)
++        return str::format(" (", kind, ", no buffer)");
++      LogRange(root, index, address, slice.byteLength, ranges);
++      return str::format(" (", kind, ": first ", slice.firstElement, ", ", slice.elementCount, " elements, at byte ",
++                         slice.byteOffset, ", ", slice.byteLength, " bytes)");
++    };
++    auto texture = [&](const char *kind, const Texture *of) {
++      alignas(Texture) char bytes[sizeof(Texture)];
++      if (!of)
++        return str::format(" (", kind, ", no texture)");
++      if (!dispatch_log::SafeRead(of, bytes, sizeof(bytes)))
++        return str::format(" (", kind, ", its record cannot be read)");
++      auto copy = reinterpret_cast<const Texture *>(bytes);
++      return str::format(" (", kind, " of type ", uint32_t(copy->textureType()), ", format ",
++                         uint32_t(copy->pixelFormat()), ", ", copy->width(), " by ", copy->height(), " by ",
++                         copy->depth(), ", array of ", copy->arrayLength(), ")");
++    };
++    switch (view.type) {
++    case ShaderVisibleDescriptorType::SRVTexture:
++      return texture("texture", view.SRVTexture.texture);
++    case ShaderVisibleDescriptorType::UAVTexture:
++      return texture("written texture", view.UAVTexture.texture);
++    case ShaderVisibleDescriptorType::SRVBuffer:
++      return buffer("plain view", view.SRVBuffer.buffer, view.SRVBuffer.slice, words[0]);
++    case ShaderVisibleDescriptorType::UAVBuffer:
++      return buffer("written plain view", view.UAVBuffer.buffer, view.UAVBuffer.slice, words[0]);
++    case ShaderVisibleDescriptorType::SRVTexelBuffer:
++      return buffer("typed view", view.SRVTexelBuffer.buffer, view.SRVTexelBuffer.slice, words[3]);
++    case ShaderVisibleDescriptorType::UAVTexelBuffer:
++      return buffer("written typed view", view.UAVTexelBuffer.buffer, view.UAVTexelBuffer.slice, words[3]);
++    case ShaderVisibleDescriptorType::ConstantBuffer:
++      return str::format(" (constant buffer view at ", dispatch_log::Hex(view.ConstantBuffer.address), ", ",
++                         view.ConstantBuffer.size, " bytes)");
++    default:
++      return " (none)";
+     }
+   }
+ 
++  // MGT_DISPATCH_LOG: what a Dispatch of the named pipeline is given, as the list has it when the call is made
++  void
++  LogDispatch(UINT X, UINT Y, UINT Z) {
++    auto rootsig = rootsig_compute_.ptr();
++    auto number = dispatch_log::Next();
++    std::vector<dispatch_log::Range> ranges;
++    auto heap = static_cast<MTLD3D12DescriptorHeap *>(log_resource_heap_);
++    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
++    if (heap)
++      heap->GetDesc(&heap_desc);
++    auto line = str::format("dispatch ", number, " of ", pso_compute_->name, ": ", X, " by ", Y, " by ", Z,
++                            " groups; Metal pipeline ", dispatch_log::Hex(uint64_t(pso_compute_->pso.handle)),
++                            ", left out ", pso_compute_->left_out, " of the device's emulations ",
++                            device_->sampler_emulations.load());
++    for (UINT i = 0; rootsig && i < rootsig->ParameterSlots; i++) {
++      auto slot = &rootarg_compute_staging_[rootsig->SlotQwordOffsets[i]];
++      auto type = rootsig->SlotTypes[i];
++      if (type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
++        auto count = std::min<uint32_t>(rootsig->SlotConstants[i], dispatch_log::kWords);
++        line += str::format("; root ", i, " constants ", dispatch_log::Words(slot, count));
++        continue;
++      }
++      auto kind = type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ? "table"
++                  : type == D3D12_ROOT_PARAMETER_TYPE_CBV            ? "constant buffer"
++                  : type == D3D12_ROOT_PARAMETER_TYPE_SRV            ? "buffer"
++                                                                     : "written buffer";
++      uint64_t offset = 0;
++      auto buffer = *slot ? device_->LookupBufferByVA(*slot, &offset) : nullptr;
++      line += str::format("; root ", i, " ", kind, " at ", dispatch_log::Hex(*slot));
++      if (!buffer) {
++        line += " in no buffer";
++        continue;
++      }
++      line += str::format(" in the buffer at ", dispatch_log::Hex(buffer->gpuAddress()), " of ", buffer->info().length,
++                          " bytes");
++      if (type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
++        uint32_t words[dispatch_log::kWords];
++        if (dispatch_log::Read(buffer, offset, words, sizeof(words))) {
++          line += ", words " + dispatch_log::Words(words, dispatch_log::kWords);
++          ranges.push_back({i, dispatch_log::kRoot, Rc<BufferAllocation>(buffer), offset,
++                            uint32_t(std::min<uint64_t>(buffer->info().length - offset, 4096))});
++        } else {
++          line += ", not readable";
++        }
++      } else if (type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
++        // its first descriptors as the heap holds them, four 64-bit words each, and what the heap keeps of each view
++        bool views = heap && *slot >= resource_heap_ &&
++                     *slot - resource_heap_ < uint64_t(heap_desc.NumDescriptors) * sizeof(uint64_t[4]);
++        for (unsigned d = 0; d < 12; d++) {
++          uint64_t words[4];
++          if (!dispatch_log::Read(buffer, offset + d * sizeof(words), words, sizeof(words)))
++            break;
++          line += str::format(" [", d, "] ", dispatch_log::Hex(words[0]), " ", dispatch_log::Hex(words[1]), " ",
++                              dispatch_log::Hex(words[2]), " ", dispatch_log::Hex(words[3]));
++          uint64_t at = (*slot - resource_heap_) / sizeof(words) + d;
++          if (views && at < heap_desc.NumDescriptors)
++            line += LogView(heap->GetDescriptor(UINT(at)), words, i, d, ranges);
++        }
++      }
++    }
++    dispatch_log::Line(line);
++    dispatch_log::Capture(number, std::move(ranges));
++  }
++
+   void STDMETHODCALLTYPE
+   Dispatch(UINT X, UINT Y, UINT Z) {
+     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
+       return;
++    if (dispatch_log::On() && pso_compute_ && !dispatch_log::Stopped().load() &&
++        dispatch_log::Names(pso_compute_->name))
++      LogDispatch(X, Y, Z);
+     if (pso_compute_ && pso_compute_->groups_work_together) {
+       PredicatedPasses predicated(this);
+       auto parts = static_cast<ComputePartsEncoderData *>(StartComputePass(true));
+@@ -3182,6 +3317,8 @@
+       Heaps[i]->GetDesc(&desc);
+       Heaps[i]->GetGPUDescriptorHandleForHeapStart(&start);
+       (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? sampler_heap_ : resource_heap_) = start.ptr;
++      if (desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && dispatch_log::On())
++        log_resource_heap_ = Heaps[i];
+     }
+     WriteHeapArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
+     WriteHeapArguments(rootsig_compute_.ptr(), rootarg_compute_staging_, DirtyState::ComputeRootArguments);
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "d3d12_device.hpp"
+ #include "d3d12_descriptor_heap.hpp"
++#include "d3d12_dispatch_log.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "com/com_pointer.hpp"
+ #include "airconv_public.h"
+@@ -808,8 +809,17 @@
+     // samplers then filter as Metal's do
+     static const bool minmax_filter = env::getEnvVar("MULLION_D3D12_MINMAX_FILTER") != "0";
+     auto emulations = minmax_filter ? cached.emulations : cached.emulations & ~uint64_t(SM50_SHADER_FLAG_NO_MINMAX_FILTER);
+-    if (emulations & ~device_->sampler_emulations)
++    if (emulations & ~device_->sampler_emulations) {
+       device_->sampler_emulations |= emulations;
++      // MGT_DISPATCH_LOG: pipelines are made again with what this sampler needs emulated
++      if (dispatch_log::On())
++        dispatch_log::Line(str::format("a sampler widens the device's emulations to ", device_->sampler_emulations.load(),
++                                       ": filter ", uint32_t(pDesc->Filter), ", addressing ", uint32_t(pDesc->AddressU), " ",
++                                       uint32_t(pDesc->AddressV), " ", uint32_t(pDesc->AddressW), ", bias ", pDesc->MipLODBias,
++                                       ", anisotropy ", pDesc->MaxAnisotropy, ", comparison ", uint32_t(pDesc->ComparisonFunc),
++                                       ", border ", pDesc->BorderColor[0], " ", pDesc->BorderColor[1], " ",
++                                       pDesc->BorderColor[2], " ", pDesc->BorderColor[3]));
++    }
+     if (trace::On(trace::Shader) &&
+         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))
+       TraceSampler(*pDesc, cached.emulations & SM50_SHADER_FLAG_NO_CUSTOM_BORDER);
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -23,6 +23,7 @@
+ #include "mullion_diag.hpp"
+ #include "airconv_ray.h"
+ #include "d3d12_device.hpp"
++#include "d3d12_dispatch_log.hpp"
+ #include "mullion_tessellation_templates.hpp"
+ #include "d3d12_device_child.hpp"
+ #include "d3d12_pipeline.hpp"
+@@ -2056,6 +2057,8 @@
+     }
+     FLIGHT_IN(Gpu, "device %p is removed: %#llx", this, uint64_t(uint32_t(Reason)));
+     WMTFlightDump("a removed device");
++    // MGT_DISPATCH_LOG: the logged dispatches' memory as it is now
++    dispatch_log::AtError();
+     // RemoveDevice signals all fences to UINT64_MAX; late queue signals must not take them back.
+     for (auto &fence : pending)
+       fence->Reach(UINT64_MAX, true);
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "Metal.hpp"
+ #include "com/com_pointer.hpp"
++#include "d3d12_dispatch_log.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_pipeline.hpp"
+ #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
+@@ -64,6 +65,9 @@
+     common.next = &rootsig;
+ 
+     Name({pDesc->CS});
++    if (dispatch_log::Names(name))
++      dispatch_log::Made(name, pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength, rootsig.bytecode,
++                         rootsig.bytecode_length);
+     // as a graphics pipeline's stages (MTLD3D12GraphicsPipelineStateImpl::Initialize)
+     if (ShaderProgramType(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength) != microsoft::D3D11_SB_COMPUTE_SHADER)
+       return E_INVALIDARG;
+diff --git a/src/d3d12/d3d12_dispatch_log.hpp b/src/d3d12/d3d12_dispatch_log.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/d3d12/d3d12_dispatch_log.hpp
+@@ -0,0 +1,247 @@
++#pragma once
++
++// MGT_DISPATCH_LOG=<a compute pipeline's name, or its first characters>: what each Dispatch of that pipeline is given,
++// for a pass the GPU does not finish though its code can. A line a Dispatch, in the trace log while MULLION_TRACE_GPU
++// is on (a warning otherwise): the groups, and each root parameter as the list has it when the call is made -- a
++// constant buffer's first words, a table's first descriptors, constants. A device error reads the constant buffers of
++// the last dispatches once more, as the GPU reads them when it runs and not when the call is made. The pipeline's
++// bytecode and its root signature are written beside the trace log when it is made. The memory each Dispatch is given
++// (its constant buffers and the buffers its tables' views read) is written as the call finds it to dispatch/call-NN.bin
++// beside the trace log, a ring of kSlots files, so that the dispatch can be run again by itself; a removed device
++// writes that of the last ones again as it is then, to dispatch/error-NN.bin, and ends the log: the ring then holds the
++// dispatches before the removal. Without the variable: one check a Dispatch.
++
++#include <array>
++#include <atomic>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "d3d12_device.hpp"
++#include "log/log.hpp"
++#include "log/trace.hpp"
++#include "util_env.hpp"
++#include "util_string.hpp"
++
++namespace mullion::dispatch_log {
++
++inline const std::string &
++Watched() {
++  static const std::string name = env::getEnvVar("MGT_DISPATCH_LOG");
++  return name;
++}
++
++inline bool
++On() {
++  return !Watched().empty();
++}
++
++// a pipeline's name is its shaders' digests
++inline bool
++Names(const std::string &pipeline) {
++  return On() && pipeline.compare(0, Watched().size(), Watched()) == 0;
++}
++
++inline void
++Line(const std::string &line) {
++  if (trace::On(trace::Gpu))
++    trace::Write(trace::Gpu, line);
++  else
++    Logger::warn(line);
++}
++
++inline std::string
++Hex(uint64_t value) {
++  char text[20];
++  snprintf(text, sizeof(text), "%llx", (unsigned long long)value);
++  return text;
++}
++
++inline std::string
++Words(const void *data, size_t count) {
++  std::string text;
++  for (size_t i = 0; i < count; i++) {
++    uint32_t word;
++    memcpy(&word, static_cast<const char *>(data) + i * sizeof(word), sizeof(word));
++    text += (i ? " " : "") + Hex(word);
++  }
++  return text;
++}
++
++// bytes of this process that may not be there: false where they cannot be read, never a fault. the heap's own record
++// of a view names its buffer or texture by a pointer that a released one leaves dangling
++inline bool
++SafeRead(const void *from, void *to, size_t bytes) {
++  SIZE_T done = 0;
++  return from && ReadProcessMemory(GetCurrentProcess(), from, to, bytes, &done) && done == bytes;
++}
++
++// bytes of a buffer the CPU has mapped, within its length
++inline bool
++Read(BufferAllocation *buffer, uint64_t offset, void *to, size_t bytes) {
++  auto mapped = buffer ? static_cast<const char *>(buffer->mappedMemory(0)) : nullptr;
++  if (!mapped || offset > buffer->info().length || bytes > buffer->info().length - offset)
++    return false;
++  return SafeRead(mapped + offset, to, bytes);
++}
++
++constexpr size_t kWords = 8;
++// the files of the ring, the dispatches a removed device writes again, and the most of one view and of one dispatch
++// that is kept
++constexpr size_t kSlots = 64, kLast = 8;
++constexpr uint32_t kMostBytes = 128u << 10, kMostOfADispatch = 1u << 20;
++// a range's index for a root constant buffer; a table's views have their place in the table
++constexpr uint32_t kRoot = ~0u;
++
++// memory a logged dispatch reads: a root constant buffer, or what a view of a table reads
++struct Range {
++  uint32_t root, index;
++  Rc<BufferAllocation> buffer;
++  uint64_t offset;
++  uint32_t length;
++};
++
++struct State {
++  std::mutex mutex;
++  uint64_t dispatches = 0;
++  std::array<std::pair<uint64_t, std::vector<Range>>, kLast> last;
++  bool error_written = false;
++};
++
++// never freed: the buffers it holds may outlive what a static's destructor could release them to
++inline State &
++Get() {
++  static State *state = new State;
++  return *state;
++}
++
++// after a removed device nothing more is logged or written: a program may go on recording for minutes, and the ring
++// keeps the dispatches before the removal
++inline std::atomic<bool> &
++Stopped() {
++  static std::atomic<bool> stopped{false};
++  return stopped;
++}
++
++inline uint64_t
++Next() {
++  auto &state = Get();
++  std::lock_guard lock(state.mutex);
++  return ++state.dispatches;
++}
++
++// dispatch/ beside the trace log, as a Windows path; empty without a trace folder
++inline const std::string &
++Folder() {
++  static const std::string folder = [] {
++    auto made = trace::WindowsDirectory();
++    if (made.empty())
++      return made;
++    env::createDirectory(made);
++    made += "/dispatch";
++    env::createDirectory(made);
++    return made;
++  }();
++  return folder;
++}
++
++// a dispatch's ranges in a file: "MGTDISP1", the dispatch's number, how many ranges; then for each its root parameter,
++// its index, its address, its length, how many of its bytes follow (0 where the CPU cannot read them), and the bytes
++inline bool
++WriteRanges(const std::string &name, uint64_t dispatch, const std::vector<Range> &ranges) {
++  if (Folder().empty())
++    return false;
++  std::ofstream file(Folder() + "\\" + name, std::ios::binary | std::ios::trunc);
++  auto put = [&](const void *data, size_t size) { file.write(static_cast<const char *>(data), size); };
++  uint32_t count = uint32_t(ranges.size());
++  put("MGTDISP1", 8);
++  put(&dispatch, sizeof(dispatch));
++  put(&count, sizeof(count));
++  std::vector<char> bytes;
++  for (auto &range : ranges) {
++    bytes.assign(range.length, 0);
++    uint32_t have = Read(range.buffer.ptr(), range.offset, bytes.data(), range.length) ? range.length : 0;
++    uint64_t address = range.buffer != nullptr ? range.buffer->gpuAddress() + range.offset : 0;
++    put(&range.root, sizeof(range.root));
++    put(&range.index, sizeof(range.index));
++    put(&address, sizeof(address));
++    put(&range.length, sizeof(range.length));
++    put(&have, sizeof(have));
++    put(bytes.data(), have);
++  }
++  return bool(file);
++}
++
++inline std::string
++SlotName(const char *kind, uint64_t dispatch) {
++  char name[32];
++  snprintf(name, sizeof(name), "%s-%02u.bin", kind, unsigned(dispatch % kSlots));
++  return name;
++}
++
++// the dispatch's memory as the call finds it, to its file of the ring; and kept for a removed device
++inline void
++Capture(uint64_t dispatch, std::vector<Range> &&ranges) {
++  if (Stopped().load())
++    return;
++  bool written = WriteRanges(SlotName("call", dispatch), dispatch, ranges);
++  auto &state = Get();
++  std::lock_guard lock(state.mutex);
++  if (!written && dispatch == 1)
++    Line("the dispatches' memory is not written: no trace folder, or its file cannot be made");
++  state.last[dispatch % kLast] = {dispatch, std::move(ranges)};
++}
++
++// a removed device: the last dispatches' memory as it is now, and their constant buffers' first words in the log
++inline void
++AtError() {
++  if (!On())
++    return;
++  auto &state = Get();
++  std::lock_guard lock(state.mutex);
++  if (state.error_written)
++    return;
++  state.error_written = true;
++  Stopped().store(true);
++  for (auto &[dispatch, ranges] : state.last) {
++    if (!dispatch)
++      continue;
++    bool written = WriteRanges(SlotName("error", dispatch), dispatch, ranges);
++    std::string words;
++    for (auto &range : ranges) {
++      uint32_t now[kWords];
++      if (range.index == kRoot)
++        words += str::format("; root ", range.root, " constant buffer now ",
++                             Read(range.buffer.ptr(), range.offset, now, sizeof(now)) ? Words(now, kWords)
++                                                                                      : std::string("not readable"));
++    }
++    Line(str::format("at the device error, dispatch ", dispatch, ": its memory as it is now ",
++                     written ? "is in " : "could not be written to ", SlotName("error", dispatch), words));
++  }
++}
++
++inline void
++Made(const std::string &pipeline, const void *bytecode, size_t length, const void *signature, size_t signature_length) {
++  std::string written = "no trace folder for its bytecode";
++  auto folder = trace::WindowsDirectory();
++  if (!folder.empty() && bytecode && length) {
++    env::createDirectory(folder);
++    auto shaders = folder + "/shaders";
++    env::createDirectory(shaders);
++    auto path = shaders + "\\" + pipeline.substr(0, pipeline.find(' '));
++    std::ofstream file(path + ".dxbc", std::ios::binary);
++    file.write(static_cast<const char *>(bytecode), length);
++    written = (file ? "its bytecode is in " : "its bytecode could not be written to ") + path + ".dxbc";
++    if (signature && signature_length) {
++      std::ofstream root(path + ".rootsig", std::ios::binary);
++      root.write(static_cast<const char *>(signature), signature_length);
++      written += root ? ", its root signature beside it" : ", its root signature could not be written";
++    }
++  }
++  Line(str::format("pipeline ", pipeline, "is made, ", length, " bytes of bytecode: ", written));
++}
++
++} // namespace mullion::dispatch_log

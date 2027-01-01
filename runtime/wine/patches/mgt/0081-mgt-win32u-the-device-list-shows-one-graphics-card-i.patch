@@ -1,0 +1,281 @@
+From 8b9df328ff690be92c14514c436f45e732732c2f Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 30 Nov 2026 20:07:13 +0300
+Subject: [PATCH 81/87] mgt: win32u: the device list shows one graphics card
+ identity
+
+MGT_GPU_IDENTITY gives the first GPU its name, PCI ids, driver version, provider and date, in the device list, its
+class key and the DirectX key (of both registry views). The GPU's UUID and memory stay its own. The driver date is fixed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/win32u/sysparams.c | 151 ++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 137 insertions(+), 14 deletions(-)
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index c9cc892..c4c5205 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -48,7 +48,6 @@ static const char devicemap_video_keyA[] = "\\Registry\\Machine\\HARDWARE\\DEVIC
+ static const char enum_keyA[] = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum";
+ static const char control_keyA[] = "\\Registry\\Machine\\System\\CurrentControlSet\\Control";
+ static const char config_keyA[] = "\\Registry\\Machine\\System\\CurrentControlSet\\Hardware Profiles\\Current";
+-static const char directx_keyA[] = "\\Registry\\Machine\\Software\\Microsoft\\DirectX";
+ 
+ static const char devpropkey_gpu_uuidA[] = "Properties\\{233A9EF3-AFC4-4ABD-B564-C32F21F1535C}\\0002";
+ static const char devpropkey_gpu_luidA[] = "Properties\\{60B193CB-5276-4D0F-96FC-F173ABAD3EC6}\\0002";
+@@ -874,13 +873,15 @@ static void clear_display_devices(void)
+     }
+ }
+ 
++static HKEY mgt_create_directx_key( unsigned int view, const char *name, DWORD options );
++
+ static void prepare_devices(void)
+ {
+     char buffer[4096];
+     KEY_NODE_INFORMATION *key = (void *)buffer;
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+     WCHAR *value_str = (WCHAR *)value->Data;
+-    unsigned i = 0;
++    unsigned i = 0, view;
+     DWORD size;
+     HKEY hkey, subkey, device_key, prop_key;
+ 
+@@ -909,8 +910,9 @@ static void prepare_devices(void)
+     set_reg_ascii_value( hkey, "", "Display adapters" );
+     set_reg_ascii_value( hkey, "Class", "Display" );
+     NtClose( hkey );
+-    if ((hkey = reg_create_ascii_key( NULL, directx_keyA, 0, NULL )))
++    for (view = 0; view < 2; view++)
+     {
++        if (!(hkey = mgt_create_directx_key( view, NULL, 0 ))) continue;
+         reg_empty_key( hkey, NULL, TRUE );
+         NtClose( hkey );
+     }
+@@ -1003,6 +1005,93 @@ static void cleanup_devices(void)
+     NtClose( hkey );
+ }
+ 
++/* MGT: one graphics card for every place a program can ask. MGT_GPU_IDENTITY is "none" (the GPU the driver finds)
++ * or 1|vendor|device|subsystem|revision|driver version|driver date|Direct3D 9 driver file|provider|name, for example
++ * 1|1002|73bf|0e3a1002|c1|35.0.65535.65535|2026-11-01|aticfx32.dll|Advanced Micro Devices, Inc.|AMD Radeon RX 6800 XT
++ * The graphics layers read the same text. One that is not complete is not used at all. */
++struct mgt_gpu_identity
++{
++    unsigned int vendor, device, subsystem, revision;
++    unsigned int version[4];
++    unsigned int year, month, day;
++    char provider[64];
++    char name[128];
++};
++
++#define MGT_IDENTITY_SIZE 512
++
++/* midnight of a date, as a FILETIME */
++static LONGLONG mgt_date_to_time( unsigned int year, unsigned int month, unsigned int day )
++{
++    unsigned int y = year - (month <= 2), era = y / 400, yoe = y % 400;
++    unsigned int doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
++    LONGLONG days = (LONGLONG)era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 584694; /* since 1601-01-01 */
++    return days * 864000000000;
++}
++
++static BOOL mgt_parse_gpu_identity( const char *str, struct mgt_gpu_identity *id )
++{
++    char file[64];
++    unsigned int i;
++    int end = 0;
++
++    memset( id, 0, sizeof(*id) );
++    if (sscanf( str, "1|%4x|%4x|%8x|%2x|%u.%u.%u.%u|%4u-%2u-%2u|%63[^|]|%63[^|]|%127[^|]%n", &id->vendor, &id->device,
++                &id->subsystem, &id->revision, &id->version[0], &id->version[1], &id->version[2], &id->version[3],
++                &id->year, &id->month, &id->day, file, id->provider, id->name, &end ) != 14 || !end || str[end])
++        return FALSE;
++    for (i = 0; i < ARRAY_SIZE(id->version); i++) if (id->version[i] > 0xffff) return FALSE;
++    return id->vendor && id->device && id->year >= 1601 && id->month && id->month <= 12 && id->day && id->day <= 31;
++}
++
++/* this program's own identity, NULL when it was not given one */
++static const char *mgt_own_gpu_identity(void)
++{
++    const char *str = getenv( "MGT_GPU_IDENTITY" );
++    struct mgt_gpu_identity id;
++
++    if (!str || !*str) return NULL;
++    if (!strcmp( str, "none" )) return str;
++    if (strlen( str ) < MGT_IDENTITY_SIZE && mgt_parse_gpu_identity( str, &id )) return str;
++    WARN( "MGT_GPU_IDENTITY is not complete, not used: %s\n", debugstr_a(str) );
++    return NULL;
++}
++
++/* the identity the device list shows, FALSE for the GPU the driver finds */
++static BOOL mgt_list_gpu_identity( struct mgt_gpu_identity *id )
++{
++    const char *str = mgt_own_gpu_identity();
++    return str && mgt_parse_gpu_identity( str, id );
++}
++
++/* The DirectX key of both views: a 32-bit program can write the list, and what it writes must not be in its own
++ * view only. */
++static HKEY mgt_create_directx_key( unsigned int view, const char *name, DWORD options )
++{
++    static const char *const roots[] =
++    {
++        "\\Registry\\Machine\\Software\\Microsoft\\DirectX",
++        "\\Registry\\Machine\\Software\\Wow6432Node\\Microsoft\\DirectX",
++    };
++    WCHAR bufferW[MAX_PATH];
++    UNICODE_STRING nameW = { .Buffer = bufferW };
++    OBJECT_ATTRIBUTES attr;
++    char buffer[MAX_PATH];
++    HANDLE key;
++
++    /* the DirectX key itself first: it may be missing, and it must not become a volatile one */
++    nameW.Length = asciiz_to_unicode( bufferW, roots[view] ) - sizeof(WCHAR);
++    InitializeObjectAttributes( &attr, &nameW, 0, 0, NULL );
++    if (NtCreateKey( &key, MAXIMUM_ALLOWED | KEY_WOW64_64KEY, &attr, 0, NULL, 0, NULL )) return 0;
++    if (!name) return key;
++    NtClose( key );
++
++    snprintf( buffer, sizeof(buffer), "%s\\%s", roots[view], name );
++    nameW.Length = asciiz_to_unicode( bufferW, buffer ) - sizeof(WCHAR);
++    if (NtCreateKey( &key, MAXIMUM_ALLOWED | KEY_WOW64_64KEY, &attr, 0, NULL, options, NULL )) return 0;
++    return key;
++}
++
+ /* see UuidCreate */
+ static void uuid_create( GUID *uuid )
+ {
+@@ -1501,8 +1590,12 @@ const char *gpu_device_name( UINT16 vendor, UINT16 device, const char *default_n
+ };
+ 
+ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *pci,
+-                                   ULONGLONG memory_size )
++                                   ULONGLONG memory_size, const struct mgt_gpu_identity *identity )
+ {
++    const char *provider = identity ? identity->provider : driver_vendor_to_name( pci->vendor );
++    const char *version = driver_vendor_to_version( pci->vendor );
++    char version_buffer[32];
++    unsigned int view;
+     unsigned int size, name_size = (wcslen( gpu->name ) + 1) * sizeof(WCHAR);
+     char buffer[4096], *tmp;
+     WCHAR bufferW[512];
+@@ -1537,6 +1630,13 @@ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *p
+     static const WCHAR driver_dateW[] = {'D','r','i','v','e','r','D','a','t','e',0};
+ 
+ 
++    if (identity)
++    {
++        snprintf( version_buffer, sizeof(version_buffer), "%u.%u.%u.%u", identity->version[0], identity->version[1],
++                  identity->version[2], identity->version[3] );
++        version = version_buffer;
++    }
++
+     if (!(hkey = reg_create_ascii_key( enum_key, gpu->path, 0, NULL ))) return FALSE;
+ 
+     set_reg_ascii_value( hkey, "Class", "Display" );
+@@ -1560,8 +1660,9 @@ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *p
+         NtClose( subkey );
+     }
+ 
+-    NtQuerySystemTime( &ft );
+-    ft.QuadPart -= ft.QuadPart % 864000000000;
++    /* MGT: a fixed date, not the day the list is written */
++    if (identity) ft.QuadPart = mgt_date_to_time( identity->year, identity->month, identity->day );
++    else ft.QuadPart = mgt_date_to_time( 2026, 11, 1 );
+     if ((subkey = reg_create_ascii_key( hkey, devpkey_device_driver_date, 0, NULL )))
+     {
+         set_reg_value( subkey, NULL, 0xffff0000 | DEVPROP_TYPE_FILETIME, &ft, sizeof(LARGE_INTEGER));
+@@ -1571,7 +1672,7 @@ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *p
+     if ((subkey = reg_create_ascii_key( hkey, devpkey_device_driver_version, 0, NULL )))
+     {
+         set_reg_value( subkey, NULL, 0xffff0000 | DEVPROP_TYPE_STRING, bufferW,
+-                       asciiz_to_unicode( bufferW, driver_vendor_to_version( pci->vendor ) ));
++                       asciiz_to_unicode( bufferW, version ));
+         NtClose( subkey );
+     }
+ 
+@@ -1584,7 +1685,7 @@ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *p
+     if ((subkey = reg_create_ascii_key( hkey, devpkey_device_driver_provider, 0, NULL )))
+     {
+         set_reg_value( subkey, NULL, 0xffff0000 | DEVPROP_TYPE_STRING, bufferW,
+-                       asciiz_to_unicode( bufferW, driver_vendor_to_name( pci->vendor ) ));
++                       asciiz_to_unicode( bufferW, provider ));
+         NtClose( subkey );
+     }
+ 
+@@ -1653,7 +1754,8 @@ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *p
+     value = (ULONG)min( memory_size, (ULONGLONG)ULONG_MAX );
+     set_reg_value( hkey, memory_sizeW, REG_DWORD, &value, sizeof(value) );
+ 
+-    set_reg_ascii_value( hkey, "DriverVersion", driver_vendor_to_version( pci->vendor ) );
++    set_reg_ascii_value( hkey, "DriverVersion", version );
++    if (*provider) set_reg_ascii_value( hkey, "ProviderName", provider );
+     if (pci->vendor == 0x1002 /* AMD */)
+     {
+         set_reg_ascii_value( hkey, "RadeonSoftwareEdition", "AMD Software: Adrenalin Edition" );
+@@ -1666,12 +1768,14 @@ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *p
+     link_device( gpu->path, guid_devinterface_display_adapterA );
+     link_device( gpu->path, guid_display_device_arrivalA );
+ 
+-    snprintf( buffer, sizeof(buffer), "%s\\%s", directx_keyA, gpu->guid );
+-    hkey = reg_create_ascii_key( NULL, buffer, REG_OPTION_VOLATILE, NULL );
+-    if (hkey)
++    for (view = 0; view < 2; view++)
+     {
+         UINT64 ver = 0x230000000f1ff4; /* Some version in the future. */
+ 
++        if (!(hkey = mgt_create_directx_key( view, gpu->guid, REG_OPTION_VOLATILE ))) continue;
++        if (identity) ver = ((UINT64)identity->version[0] << 48) | ((UINT64)identity->version[1] << 32) |
++                            (identity->version[2] << 16) | identity->version[3];
++
+         asciiz_to_unicode( bufferW, "AdapterLuid" );
+         set_reg_value( hkey, bufferW, REG_QWORD, &gpu->luid, sizeof(gpu->luid) );
+         asciiz_to_unicode( bufferW, "DriverVersion" );
+@@ -1748,6 +1852,10 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
+     char buffer[4096];
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+     struct gpu_info *vulkan_gpu = NULL, *opengl_gpu = NULL;
++    const struct mgt_gpu_identity *identity = NULL;
++    struct mgt_gpu_identity list_identity;
++    struct pci_id identity_pci_id;
++    unsigned int subsystem;
+     ULONGLONG memory = 0;
+     struct gpu *gpu;
+     unsigned int i;
+@@ -1784,10 +1892,25 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
+     name = gpu_device_name( pci_id->vendor, pci_id->device, name );
+     if (!strcmp( name, "Wine Adapter" ) && vulkan_gpu) name = vulkan_gpu->name;
+     if (!strcmp( name, "Wine Adapter" ) && opengl_gpu) name = opengl_gpu->name;
++    subsystem = pci_id->subsystem;
++
++    /* MGT: the first GPU shows the identity. Only now, because the GPU's UUID and memory were found with its own
++     * values above and stay its own. */
++    if (!gpu->index && mgt_list_gpu_identity( &list_identity ))
++    {
++        identity = &list_identity;
++        identity_pci_id.vendor = identity->vendor;
++        identity_pci_id.device = identity->device;
++        identity_pci_id.subsystem = 0; /* 16 bits only, the whole one is in the path */
++        identity_pci_id.revision = identity->revision;
++        subsystem = identity->subsystem;
++        pci_id = &identity_pci_id;
++        name = identity->name;
++    }
+     RtlUTF8ToUnicodeN( gpu->name, sizeof(gpu->name) - sizeof(WCHAR), &len, name, strlen( name ) );
+ 
+     snprintf( gpu->path, sizeof(gpu->path), "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\%08X",
+-              pci_id->vendor, pci_id->device, pci_id->subsystem, pci_id->revision, gpu->index );
++              pci_id->vendor, pci_id->device, subsystem, pci_id->revision, gpu->index );
+     if (!(hkey = reg_create_ascii_key( enum_key, gpu->path, 0, NULL ))) return;
+ 
+     if ((subkey = reg_create_ascii_key( hkey, "Device Parameters", 0, NULL )))
+@@ -1831,7 +1954,7 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
+     if (!memory && opengl_gpu) memory = opengl_gpu->memory;
+     if (!memory) memory = 1024 * 1024 * 1024;
+ 
+-    if (!write_gpu_to_registry( gpu, pci_id, memory ))
++    if (!write_gpu_to_registry( gpu, pci_id, memory, identity ))
+     {
+         WARN( "Failed to write gpu %p to registry\n", gpu );
+         gpu_release( gpu );

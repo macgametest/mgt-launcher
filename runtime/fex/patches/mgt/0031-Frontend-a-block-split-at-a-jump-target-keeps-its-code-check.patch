@@ -1,0 +1,18 @@
+Subject: Frontend: a block split at a jump target keeps its code check
+
+With multiblock on, a decoded block is split in two when a later branch jumps into its middle. The second half was
+made without the first half's ForceFullSMCDetection flag, so code that must be checked before every instruction (code
+in a section view whose section is mapped a second time) ran unchecked from the split on: a change made through the
+other view was never seen. The flag is copied to the new block.
+---
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1362,6 +1362,8 @@ void Decoder::AddBranchTarget(uint64_t Target) {
+           .NumInstructions = BlockIt->NumInstructions - SplitIdx,
+           .DecodedInstructions = BlockIt->DecodedInstructions + SplitIdx,
+           .BlockStatus = BlockIt->BlockStatus,
++          // The second half is the same code under the same rule: without this it ran with no code check at all
++          .ForceFullSMCDetection = BlockIt->ForceFullSMCDetection,
+         };
+ 
+         if (BlockIt->DataMasks.size()) {

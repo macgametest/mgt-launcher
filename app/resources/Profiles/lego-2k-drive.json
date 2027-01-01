@@ -1,0 +1,28 @@
+{
+  "id": "lego-2k-drive",
+  "name": "LEGO 2K Drive",
+  "order": 60,
+  "stores": [
+    {
+      "store": "epic",
+      "id": "86982262b877446db74928dce458c3e7"
+    }
+  ],
+  "exeNames": [
+    "LEGO2KDrive.exe"
+  ],
+  "folderNames": [
+    "Lego2KDrive"
+  ],
+  "defaultDriver": "d3dmetal",
+  "nvidiaDLSS": true,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "-dx12",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit, with DirectX 12 (-dx12). It runs on FEX; on CrossArchitecture it stops at its main menu.",
+  "shortNote": "DirectX 12. On FEX: CrossArchitecture stops at the main menu.",
+  "checkedByDefault": false
+}

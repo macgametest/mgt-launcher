@@ -1,0 +1,45 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: a code check that faults is an execute fault
+
+The check of the program's code bytes that a translation makes before it runs them reads the code page as data. When the
+page was closed (no access, a guard page) since the translation was made, the program got that read: an access violation
+of kind 0 at the instruction. On Windows the processor's fetch meets the closed page, kind 8. A program that opens its code
+at its first use and tells the two apart did not open it, and the thread was lost (ARC Raiders on FEX).
+---
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 728866049e..bbddcf785d 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1270,6 +1270,13 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+   }
+ 
+   bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
++  if (IsJIT && Exception->NumberParameters >= 2 && Exception->ExceptionInformation[0] == 0 &&
++      (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Exception->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION ||
++       Exception->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
++      FEX::Windows::IsCodeCheckRead(reinterpret_cast<const uint32_t*>(NativeContext->Pc))) {
++    // MGT: the translation read the program's code to compare it, the program itself was about to run it
++    Exception->ExceptionInformation[0] = EXCEPTION_EXECUTE_FAULT;
++  }
+   if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT)) {
+     FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::Unaligned);
+     return true;
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index 20299b4c30..a386481cea 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -108,6 +108,13 @@ static inline bool ReportsResumeFlag(DWORD Code, bool IntoTrap) {
+   }
+ }
+ 
++// MGT: whether the host instruction at Pc is a load of the check of the program's code bytes (ValidateCode, JIT/BranchOps.cpp):
++// LDR, LDRH or LDRB with post-index, then a CRC32 (not CRC32C, which the guest's CRC32 uses) of the loaded register.
++static inline bool IsCodeCheckRead(const uint32_t* Pc) {
++  const uint32_t Load = Pc[0], Sum = Pc[1];
++  return (Load & 0x3fe00c00) == 0x38400400 && (Sum & 0x7fe0f000) == 0x1ac04000 && (Load & 31) == ((Sum >> 16) & 31);
++}
++
+ // MGT: INT 0x2D with the debug service BREAKPOINT_PRINT (1), LOAD_SYMBOLS (3), UNLOAD_SYMBOLS (4) or COMMAND_STRING (5)
+ // in RAX raises nothing when no debugger is there: the program goes on, three bytes further.
+ static inline bool IsQuietDebugService(const FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault, uint64_t Rax) {

@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 19:10:00 +0300
+Subject: [PATCH] mgt ntdll: a result at an odd address does not end the thread
+
+A read or write that ends later writes its result into the program's I/O status block with a store-release. On ARM64 that
+instruction faults when its four bytes cross a 16-byte line (offsets 13 to 15); a PC takes any address. Written from a
+signal, the fault ended the thread ("nested exception on signal stack"), with whatever it held; a waiting thread never
+got the result.
+
+The status is now written with a release fence and a plain store: the same order for the reader, at any address.
+---
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index bb47f80..2d8f6cd 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -551,6 +551,17 @@ static inline BOOL in_wow64_call(void)
+     return is_win64 && is_wow64();
+ }
+ 
++/* Store the status of an I/O status block after everything written before it. A program may give a block at any
++ * address: the store-release of WriteRelease() faults on ARM64 when its four bytes cross a 16-byte line, a plain store
++ * does not. A fence before a plain store orders it the same way for the read-acquire on the other side. */
++static inline void write_iosb_status( void *ptr, NTSTATUS status )
++{
++    typedef NTSTATUS DECLSPEC_ALIGN(1) unaligned_status;
++
++    __atomic_thread_fence( __ATOMIC_RELEASE );
++    *(volatile unaligned_status *)ptr = status;
++}
++
+ static inline void set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR info )
+ {
+     if (!iosb) return;
+@@ -577,13 +588,13 @@ static inline void set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR
+     {
+         IO_STATUS_BLOCK32 *io = wine_server_get_ptr( iosb );
+         io->Information = info;
+-        WriteRelease( &io->Status, status );
++        write_iosb_status( &io->Status, status );
+     }
+     else
+     {
+         IO_STATUS_BLOCK *io = wine_server_get_ptr( iosb );
+         io->Information = info;
+-        WriteRelease( &io->Status, status );
++        write_iosb_status( &io->Status, status );
+     }
+ }
+ 

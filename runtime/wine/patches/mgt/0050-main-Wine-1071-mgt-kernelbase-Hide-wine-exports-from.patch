@@ -1,0 +1,105 @@
+From fd2c7a304fba4609cfb6d8987076023e4e586e03 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:36:05 +0300
+Subject: [PATCH 50/80] main Wine
+ 1071-mgt-kernelbase-Hide-wine-exports-from-GetProcAddress-per-game
+
+Carried unchanged from our earlier Wine series, patch 1071-mgt-kernelbase-Hide-wine-exports-from-GetProcAddress-per-game.patch.
+---
+ dlls/kernel32/module.c   | 23 +++++++++++++++++++++++
+ dlls/kernelbase/loader.c | 24 ++++++++++++++++++++++++
+ 2 files changed, 47 insertions(+)
+
+diff --git a/dlls/kernel32/module.c b/dlls/kernel32/module.c
+index ac880100..8c1d9ee3 100644
+--- a/dlls/kernel32/module.c
++++ b/dlls/kernel32/module.c
+@@ -274,6 +274,23 @@ BOOL WINAPI GetBinaryTypeA( LPCSTR lpApplicationName, LPDWORD lpBinaryType )
+  *  Success: A pointer to the symbol in the process address space.
+  *  Failure: NULL. Use GetLastError() to determine the cause.
+  */
++/* MGT: with MGT_HIDE_WINE_EXPORTS=1 (a game's own variable), a lookup by name of one of ntdll's wine_* exports fails,
++ * as on Windows. Some games turn features off once wine_get_version answers (Witcher 3: no DLSS); some protections
++ * check for it. __wine_* stays: Wine's own modules need it. */
++static BOOL mgt_hide_wine_export( HMODULE module, LPCSTR function )
++{
++    static int hide = -1;
++
++    if (strncmp( function, "wine_", 5 )) return FALSE;
++    if (hide < 0)
++    {
++        WCHAR value[4];
++        DWORD len = GetEnvironmentVariableW( L"MGT_HIDE_WINE_EXPORTS", value, ARRAY_SIZE(value) );
++        hide = len && len < ARRAY_SIZE(value) && value[0] == '1';
++    }
++    return hide && module == GetModuleHandleW( L"ntdll.dll" );
++}
++
+ FARPROC get_proc_address( HMODULE hModule, LPCSTR function )
+ {
+     FARPROC     fp;
+@@ -284,6 +301,12 @@ FARPROC get_proc_address( HMODULE hModule, LPCSTR function )
+     {
+         ANSI_STRING     str;
+ 
++        if (mgt_hide_wine_export( hModule, function ))
++        {
++            SetLastError( ERROR_PROC_NOT_FOUND );
++            return NULL;
++        }
++
+         RtlInitAnsiString( &str, function );
+         if (!set_ntstatus( LdrGetProcedureAddress( hModule, &str, 0, (void**)&fp ))) return NULL;
+     }
+diff --git a/dlls/kernelbase/loader.c b/dlls/kernelbase/loader.c
+index 419a7d3b..a6dff39b 100644
+--- a/dlls/kernelbase/loader.c
++++ b/dlls/kernelbase/loader.c
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include <stdarg.h>
++#include <string.h>
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+@@ -60,6 +61,24 @@ static CRITICAL_SECTION exclusive_datafile_list_section = { &critsect_debug, -1,
+  ***********************************************************************/
+ 
+ 
++
++/* MGT: with MGT_HIDE_WINE_EXPORTS=1 (a game's own variable), a lookup by name of one of ntdll's wine_* exports fails,
++ * as on Windows. Some games turn features off once wine_get_version answers (Witcher 3: no DLSS); some protections
++ * check for it. __wine_* stays: Wine's own modules need it. */
++static BOOL mgt_hide_wine_export( HMODULE module, LPCSTR function )
++{
++    static int hide = -1;
++
++    if (strncmp( function, "wine_", 5 )) return FALSE;
++    if (hide < 0)
++    {
++        WCHAR value[4];
++        DWORD len = GetEnvironmentVariableW( L"MGT_HIDE_WINE_EXPORTS", value, ARRAY_SIZE(value) );
++        hide = len && len < ARRAY_SIZE(value) && value[0] == '1';
++    }
++    return hide && module == GetModuleHandleW( L"ntdll.dll" );
++}
++
+ /******************************************************************
+  *      get_proc_address
+  */
+@@ -72,6 +91,11 @@ FARPROC WINAPI get_proc_address( HMODULE module, LPCSTR function )
+ 
+     if ((ULONG_PTR)function >> 16)
+     {
++        if (mgt_hide_wine_export( module, function ))
++        {
++            SetLastError( ERROR_PROC_NOT_FOUND );
++            return NULL;
++        }
+         RtlInitAnsiString( &str, function );
+         if (!set_ntstatus( LdrGetProcedureAddress( module, &str, 0, (void**)&proc ))) return NULL;
+     }
+-- 
+2.54.0 (Apple Git-157)
+

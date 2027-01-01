@@ -1,0 +1,34 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: d3d12: a pipeline archive that failed to save is not recorded
+
+serialize() returns whether Metal faulted, and an error in writing the file comes back beside it. The shard's pipelines
+were recorded as archived after such an error too, with no file: the next launch doesn't compile them ahead of their
+first draw (40 recorded and no file in a test; 25,014 in a game). And as the next shard took the next number, the
+missing file hid every shard after it from the next launch. A failed shard is dropped now, as after a fault: nothing
+is recorded, and the next one takes its number. Upstream's main of 2026-12-01 (f771073) has the same code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 97aa6ba5e7bc3c4f3031969196d5a68e32440c8c..bf36b98e6554d89e20b773428074d67435c814fc 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -744,11 +744,16 @@ public:
+       if (!archives_.empty()) {
+         path = ShardPath(archives_.size() - 1);
+         std::lock_guard whole(archive_lock);
+-        if (!archives_.back().serialize(path.c_str(), error)) {
++        bool returned = archives_.back().serialize(path.c_str(), error);
++        if (!returned || error) {
++          // MGT: an error is a failed write too (`returned` is only whether Metal faulted). no file holds the shard's
++          // pipelines, so they are not recorded, and the next shard takes its number: a missing one would hide those
++          // after it from the next launch. below, for a fault:
+           // Metal faulted writing the shard and holds its queue from then on, so a pipeline looked up in it, and its
+           // release, would wait for good: the shard is left as it is, with the pipelines it held, and is no longer
+           // looked up. those pipelines are compiled again by the next launch
+-          ERR("Metal faulted writing the pipeline archive ", path, "; its ", shard_archived_, " pipelines are not kept");
++          if (!returned)
++            ERR("Metal faulted writing the pipeline archive ", path, "; its ", shard_archived_, " pipelines are not kept");
+           archives_.back().handle = NULL_OBJECT_HANDLE;
+           archives_.pop_back();
+           archive_handles_.pop_back();

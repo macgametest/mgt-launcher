@@ -1,0 +1,38 @@
+From d65246c21692c60258f2a338672874d5e9e9ceef Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:37:12 +0300
+Subject: [PATCH 57/80] main Wine
+ 1083-mgt-mountmgr-volume-seed-from-the-registry
+
+Carried unchanged from our earlier Wine series, patch 1083-mgt-mountmgr-volume-seed-from-the-registry.patch.
+---
+ dlls/mountmgr.sys/device.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+index 0ba67f30..2cab6deb 100644
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -193,8 +193,17 @@ static DWORD mgt_stable_serial( const char *mount, DWORD serial )
+     value.Buffer = buffer;
+     value.Length = 0;
+     value.MaximumLength = sizeof(buffer) - sizeof(WCHAR);
+-    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) || !value.Length) return serial;
+-    buffer[value.Length / sizeof(WCHAR)] = 0;
++    if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length)
++        buffer[value.Length / sizeof(WCHAR)] = 0;
++    else
++    {
++        /* mountmgr runs as a service without the launcher's environment: the seed the launcher writes into the
++         * setup's registry (patch 1083). */
++        DWORD size = sizeof(buffer);
++        if (RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\MGT", L"VolumeSeed", RRF_RT_REG_SZ, NULL,
++                          buffer, &size ) || !buffer[0])
++            return serial;
++    }
+     for (p = buffer; *p; p++)
+     {
+         if (*p >= '0' && *p <= '9') seed = seed * 16 + (*p - '0');
+-- 
+2.54.0 (Apple Git-157)
+

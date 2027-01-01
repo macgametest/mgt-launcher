@@ -1,0 +1,150 @@
+idtech-metal: GPU time of the ray tracing work (RT_RN_RT_TIME=1) (MGT)
+
+Timestamps at the start and end of the ray tracing encoders (builds with refits and compaction, the instance pass,
+copies, traces), summed per kind; the driver logs them per frame with its fps line and at device destroy. A trace
+gets an encoder of its own while this is on. Off by default: nothing changes without the variable.
+
+diff -ru a/src/render/rn_rt.m b/src/render/rn_rt.m
+--- a/src/render/rn_rt.m	2026-12-08 18:17:26
++++ b/src/render/rn_rt.m	2026-12-08 18:17:34
+@@ -13,6 +13,7 @@
+ //   deferred operations       everything completes at once (VK_SUCCESS, the engine's synchronous path)
+ #import <Metal/Metal.h>
+ #include <pthread.h>
++#include <stdatomic.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
+ #include "rn.h"
+@@ -188,6 +189,83 @@
+ static uint64_t builds, tlas_builds, refits, regrown;
+ 
+ static id<MTLDevice> dev(void) { return RN_OBJ(id<MTLDevice>, rn_gpu.mtl); }
++
++// ---------------- GPU time of the ray tracing work (RT_RN_RT_TIME=1) ----------------
++// A timestamp at the start and end of each encoder of the builds (refits and compaction with them), the instance pass,
++// the copies and the traces (counter sample buffers at stage boundaries); a trace gets an encoder of its own while this
++// is on. Every encoder waits for the one before (the order fence), so the spans do not overlap. The driver logs the
++// sums with its fps line (rn_rt_time_report) and at device destroy.
++enum { RT_T_BUILD, RT_T_INST, RT_T_COPY, RT_T_TRACE, RT_T_N };
++#define RT_T_SLOTS 16384
++#define RT_T_PER_SB 2048   // Metal caps a sample buffer at 32 KB (4096 timestamps)
++static id<MTLCounterSampleBuffer> rt_t_sb[RT_T_SLOTS / RT_T_PER_SB];
++static _Atomic uint32_t rt_t_next;
++static _Atomic uint64_t rt_t_ns[RT_T_N], rt_t_n[RT_T_N];
++static _Atomic int rt_t_on = -1;
++static bool rt_time_on(void) {
++    int on = rt_t_on;
++    if (on >= 0) return on;
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    pthread_mutex_lock(&mu);
++    if (rt_t_on < 0) {
++        int v = 0;
++        if (getenv("RT_RN_RT_TIME") && !rn_m4 && [dev() supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
++            for (id<MTLCounterSet> cs in dev().counterSets) if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
++                MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
++                d.counterSet = cs; d.sampleCount = 2 * RT_T_PER_SB; d.storageMode = MTLStorageModeShared;
++                v = 1;
++                for (int k = 0; k < RT_T_SLOTS / RT_T_PER_SB; k++) {
++                    NSError *err = nil; rt_t_sb[k] = [dev() newCounterSampleBufferWithDescriptor:d error:&err];
++                    if (!rt_t_sb[k]) { RN_LOG("rt: GPU timing: %s\n", err.localizedDescription.UTF8String); v = 0; break; }
++                }
++                break;
++            }
++        if (getenv("RT_RN_RT_TIME")) RN_LOG("rt: GPU timing %s\n", v ? "on (RT_RN_RT_TIME)" : "not available");
++        rt_t_on = v;
++    }
++    pthread_mutex_unlock(&mu);
++    return rt_t_on;
++}
++// an encoder on cb (+1 retained, as rn_cb_encoder), timed into bucket `what` while RT_RN_RT_TIME is on
++static void *rt_encoder(void *cb, int kind, void **at, int what) {
++    if (rn_m4 || !rt_time_on()) return rn_cb_encoder(cb, kind, nil, at);
++    uint32_t i = rt_t_next++ % RT_T_SLOTS;
++    id<MTLCounterSampleBuffer> sb = rt_t_sb[i / RT_T_PER_SB]; NSUInteger j = 2 * (i % RT_T_PER_SB);
++    id<MTLCommandBuffer> b = RN_OBJ(id<MTLCommandBuffer>, cb);
++    id e;
++    if (kind == RN_ENC_ACCEL) {
++        MTLAccelerationStructurePassDescriptor *d = [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
++        d.sampleBufferAttachments[0].sampleBuffer = sb;
++        d.sampleBufferAttachments[0].startOfEncoderSampleIndex = j; d.sampleBufferAttachments[0].endOfEncoderSampleIndex = j + 1;
++        e = [b accelerationStructureCommandEncoderWithDescriptor:d];
++    } else {
++        MTLComputePassDescriptor *d = [MTLComputePassDescriptor computePassDescriptor];
++        d.sampleBufferAttachments[0].sampleBuffer = sb;
++        d.sampleBufferAttachments[0].startOfEncoderSampleIndex = j; d.sampleBufferAttachments[0].endOfEncoderSampleIndex = j + 1;
++        e = [b computeCommandEncoderWithDescriptor:d];
++    }
++    [b addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        (void)done;
++        NSData *r = [sb resolveCounterRange:NSMakeRange(j, 2)];
++        if (r.length < 2 * sizeof(MTLCounterResultTimestamp)) return;
++        const MTLCounterResultTimestamp *t = r.bytes;
++        if (t[0].timestamp == MTLCounterErrorValue || t[1].timestamp == MTLCounterErrorValue || t[1].timestamp < t[0].timestamp) return;
++        rt_t_ns[what] += t[1].timestamp - t[0].timestamp;   // (stage-boundary timestamps on Apple GPUs are nanoseconds)
++        rt_t_n[what]++;
++    }];
++    return e ? RN_RETAIN(e) : NULL;
++}
++// the sums since the last call, per frame over `frames` (0: in all), then cleared
++void rn_rt_time_report(unsigned frames) {
++    if (rt_t_on != 1) return;
++    uint64_t ns[RT_T_N], n[RT_T_N]; double all = 0;
++    for (int k = 0; k < RT_T_N; k++) { ns[k] = atomic_exchange(&rt_t_ns[k], 0); n[k] = atomic_exchange(&rt_t_n[k], 0); all += ns[k]; }
++    double f = frames ? frames : 1;
++    RN_LOG("rt: GPU time %s: %.2f ms in all; builds and refits %.2f ms (%.1f encoders), instances %.2f ms, copies %.2f ms, "
++           "traces %.2f ms (%.1f)\n", frames ? "per frame" : "since the last report", all / f / 1e6,
++           ns[RT_T_BUILD] / f / 1e6, n[RT_T_BUILD] / f, ns[RT_T_INST] / f / 1e6, ns[RT_T_COPY] / f / 1e6,
++           ns[RT_T_TRACE] / f / 1e6, n[RT_T_TRACE] / f);
++}
+ static uint64_t rt_empty_rid;   // the empty structure instances of no structure get
+ static uint64_t rid_of(void *mtl) { return mtl ? RN_OBJ(id<MTLAccelerationStructure>, mtl).gpuResourceID._impl : 0; }
+ static uint32_t slot_hash(uint64_t va) { return (uint32_t)((va * 0x9E3779B97F4A7C15ull) >> 52) & (NSLOT - 1); }
+@@ -716,7 +794,7 @@
+         pthread_mutex_unlock(&rt_mu);
+         if (!cnt) continue;
+         if (!ce) {
+-            ce = (__bridge_transfer id<MTLComputeCommandEncoder>)rn_cb_encoder(cb, RN_ENC_COMPUTE, nil, NULL);
++            ce = (__bridge_transfer id<MTLComputeCommandEncoder>)rt_encoder(cb, RN_ENC_COMPUTE, NULL, RT_T_INST);
+             rn_order_begin((__bridge void *)ce, RN_ENC_COMPUTE);
+             [ce setComputePipelineState:inst_pso()];
+             uint64_t empty = empty_blas(); rt_empty_rid = empty;
+@@ -740,7 +818,7 @@
+     if (ce) { rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding]; }
+ 
+     // then every build, in one encoder
+-    id<MTLAccelerationStructureCommandEncoder> ae = (__bridge_transfer id<MTLAccelerationStructureCommandEncoder>)rn_cb_encoder(cb, RN_ENC_ACCEL, nil, NULL);
++    id<MTLAccelerationStructureCommandEncoder> ae = (__bridge_transfer id<MTLAccelerationStructureCommandEncoder>)rt_encoder(cb, RN_ENC_ACCEL, NULL, RT_T_BUILD);
+     AsEnc e = {rn_m4 ? nil : ae, rn_m4 ? (id<MTL4ComputeCommandEncoder>)ae : nil};
+     rn_order_begin((__bridge void *)ae, RN_ENC_ACCEL);
+     if (compact_step(e, cb) && e.e4) rn_enc_barrier((__bridge void *)ae, RN_ENC_ACCEL);   // (a build below may rewrite one of them)
+@@ -877,7 +955,7 @@
+     if (!to) return;   // (nothing built at the source: nothing to copy)
+     rn_resident_commit();
+     rn_enc_end(cmd);
+-    id<MTLAccelerationStructureCommandEncoder> ae = (__bridge_transfer id<MTLAccelerationStructureCommandEncoder>)rn_cb_encoder(cmd->mtl, RN_ENC_ACCEL, nil, NULL);
++    id<MTLAccelerationStructureCommandEncoder> ae = (__bridge_transfer id<MTLAccelerationStructureCommandEncoder>)rt_encoder(cmd->mtl, RN_ENC_ACCEL, NULL, RT_T_COPY);
+     rn_order_begin((__bridge void *)ae, RN_ENC_ACCEL);
+     [ae copyAccelerationStructure:from toAccelerationStructure:to];
+     rn_order_end((__bridge void *)ae, RN_ENC_ACCEL);
+@@ -970,9 +1048,11 @@
+     @autoreleasepool {
+         // a compute pass after everything this command buffer and the queue did before (the builds, the passes that
+         // wrote what the hit shaders read)
+-        if ((cmd->enc || cmd->pend_rp) && cmd->enc_kind != RN_ENC_COMPUTE) rn_enc_end(cmd);
++        // (timed: the trace in an encoder of its own)
++        bool timed = rt_time_on();
++        if ((cmd->enc || cmd->pend_rp) && (timed || cmd->enc_kind != RN_ENC_COMPUTE)) rn_enc_end(cmd);
+         if (!cmd->enc) {
+-            cmd->enc = rn_cb_encoder(cmd->mtl, RN_ENC_COMPUTE, nil, cmd->at); cmd->enc_kind = RN_ENC_COMPUTE;
++            cmd->enc = rt_encoder(cmd->mtl, RN_ENC_COMPUTE, cmd->at, RT_T_TRACE); cmd->enc_kind = RN_ENC_COMPUTE;
+             rn_order_begin(cmd->enc, RN_ENC_COMPUTE);
+         } else { rn_enc_barrier(cmd->enc, RN_ENC_COMPUTE); rn_enc_after_queue(cmd->enc); }
+         id<MTLComputeCommandEncoder> e = RN_OBJ(id<MTLComputeCommandEncoder>, cmd->enc);
+@@ -993,6 +1073,7 @@
+         rn_resident_commit();
+         NSUInteger tw = MIN(pso.threadExecutionWidth, 8), th = MAX(1, MIN(pso.maxTotalThreadsPerThreadgroup / tw, 8));
+         [e dispatchThreads:MTLSizeMake(w, h, d) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
++        if (timed) rn_enc_end(cmd);
+     }
+     static uint64_t traces;
+     if (traces++ % 6000 == 0) RN_LOG("rt: %llu traces, this one %ux%ux%u\n", (unsigned long long)traces, w, h, d);

@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 28 Dec 2026 17:00:00 +0300
+Subject: [PATCH] mgt ntdll: folder listings without the companion files of macOS
+
+On a drive that cannot hold a file's Mac attributes (exFAT), macOS keeps them in a second file, "._name". Programs that
+read every file of a folder took them for their own: idTechLauncher.exe of DOOM: The Dark Ages waits for ever.
+
+A folder listing now leaves out "._name" when it starts with AppleDouble's mark. Another file with such a name is
+listed as before, and each can still be opened by its name. macOS deletes a companion file with its file. A folder with
+only a left-over one is not empty and stays, as before this patch: deleting it with the file inside may hang in macOS.
+---
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2539,6 +2539,27 @@
+     if (!append_entry( data, unix_name, NULL, NULL )) return STATUS_NO_MEMORY;
+ 
+     return STATUS_SUCCESS;
++}
++
++
++/* check for a companion file of macOS: "._name" in the AppleDouble format, which holds the Mac attributes of "name" on
++ * a drive that has no room for them (exFAT). It is no file of a Windows program. */
++static BOOL is_appledouble_file( const char *name )
++{
++#ifdef __APPLE__
++    static const unsigned char magic[4] = { 0x00, 0x05, 0x16, 0x07 };
++    unsigned char buffer[4];
++    BOOL ret;
++    int fd;
++
++    if (name[0] != '.' || name[1] != '_' || !name[2]) return FALSE;
++    if ((fd = open( name, O_RDONLY | O_NONBLOCK | O_CLOEXEC )) == -1) return FALSE;
++    ret = read( fd, buffer, sizeof(buffer) ) == sizeof(buffer) && !memcmp( buffer, magic, sizeof(magic) );
++    close( fd );
++    return ret;
++#else
++    return FALSE;
++#endif
+ }
+ 
+ 
+@@ -2560,6 +2581,7 @@
+     while ((de = readdir( dir )))
+     {
+         if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
++        if (is_appledouble_file( de->d_name )) continue;
+         if (!append_entry( data, de->d_name, NULL, mask )) goto done;
+     }
+     status = STATUS_SUCCESS;

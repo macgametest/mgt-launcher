@@ -1,0 +1,45 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: INT 2D and unknown interrupts answer as on Windows without a debugger
+
+INT 2D is the kernel's debug service. Without a debugger some of its calls (EAX) are passed over, with the byte behind the
+instruction, and the others raise a breakpoint; FEX raised one for all. An interrupt without a handler is an access
+violation. The second is the same as upstream's 58d15b39d (2026-12-20) and goes when we are past it.
+---
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 053256af97..4c97454628 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -762,8 +762,13 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
+   BOOL FirstChance = TRUE;
+   const bool HostFault = !Fault.FaultToTopAndGeneratedException;
+   const bool IntoTrap = !HostFault && Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_OF;
++  const bool QuietDebugService = FEX::Windows::IsQuietDebugService(Fault, GuestContext.X8);
+   EXCEPTION_RECORD GuestRec = FEX::Windows::HandleGuestException(Fault, Rec, GuestContext.Pc, GuestContext.X8, GuestContext.X0, FirstChance,
+                                                                   FEX::Windows::X87PendingExceptions(Thread->CurrentFrame->State));
++  if (QuietDebugService) {
++    // The RIP is past the instruction and its extra byte already
++    NtContinueNative(&GuestContext, false);
++  }
+   if (FEX::Windows::ReportsResumeFlag(GuestRec.ExceptionCode, IntoTrap)) {
+     // The EFLAGS image of a fault has RF set (X14 holds EFLAGS in its upper half, X64StateExtension)
+     GuestContext.X14 |= static_cast<uint64_t>(1U << FEXCore::X86State::RFLAG_RF_LOC) << 32;
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index 6f7a8669dc..20299b4c30 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -108,6 +108,14 @@ static inline bool ReportsResumeFlag(DWORD Code, bool IntoTrap) {
+   }
+ }
+ 
++// MGT: INT 0x2D with the debug service BREAKPOINT_PRINT (1), LOAD_SYMBOLS (3), UNLOAD_SYMBOLS (4) or COMMAND_STRING (5)
++// in RAX raises nothing when no debugger is there: the program goes on, three bytes further.
++static inline bool IsQuietDebugService(const FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault, uint64_t Rax) {
++  return Fault.FaultToTopAndGeneratedException && Fault.Signal == FEXCore::Core::FAULT_SIGSEGV &&
++         Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_GP && Fault.err_code == ((0x2d << 3) | 0b010) &&
++         (Rax == 1 || (Rax >= 3 && Rax <= 5));
++}
++
+ template<typename TReg>
+ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault,
+                                                     const EXCEPTION_RECORD& Src, TReg& Rip, TReg Rax, TReg Cx, BOOL& FirstChance,

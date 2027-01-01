@@ -1,0 +1,468 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 28 Dec 2026 18:40:00 +0300
+Subject: [PATCH] mgt winemac: a display named for the program is its main one
+
+On a Mac with several displays a Windows program always got the Mac's main display as its own main one, with that
+display's size, screen modes and refresh rate.
+
+MGT_GAME_DISPLAY=<CGDirectDisplayID> names another: it is the primary monitor with its top left corner at 0,0, and every
+place on the desktop (windows, pointer, pointer hold, clicks, input method) is counted from there. Screen modes and gamma
+are set on it, and "full screen takes over the display" takes only this display, the others stay usable. Without the
+variable, or when that display is not there, everything is as before.
+---
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 7aa721801a..90b8a1fab9 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -745,6 +745,12 @@ - (void) adjustWindowLevels
+         [self adjustWindowLevels:[NSApp isActive]];
+     }
+ 
++    /* With a display named for the program the others stay free. */
++    - (CGError) captureDisplays
++    {
++        return macdrv_main_display_named() ? CGDisplayCapture(macdrv_main_display()) : CGCaptureAllDisplays();
++    }
++
+     - (void) updateFullscreenWindows
+     {
+         if (capture_displays_for_fullscreen && [NSApp isActive])
+@@ -763,7 +769,7 @@ - (void) updateFullscreenWindows
+ 
+             if (anyFullscreen)
+             {
+-                if ([self areDisplaysCaptured] || CGCaptureAllDisplays() == CGDisplayNoErr)
++                if ([self areDisplaysCaptured] || [self captureDisplays] == CGDisplayNoErr)
+                     displaysCapturedForFullscreen = TRUE;
+             }
+             else if (displaysCapturedForFullscreen)
+@@ -916,7 +922,7 @@ - (BOOL) setMode:(CGDisplayModeRef)mode forDisplay:(CGDirectDisplayID)displayID
+             BOOL active = [NSApp isActive];
+ 
+             if ([originalDisplayModes count] || displaysCapturedForFullscreen ||
+-                !active || CGCaptureAllDisplays() == CGDisplayNoErr)
++                !active || [self captureDisplays] == CGDisplayNoErr)
+             {
+                 if (active)
+                 {
+@@ -1463,7 +1469,7 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+             {
+                 if (self.clippingCursor)
+                     [clipCursorHandler clipCursorLocation:&point];
+-                point = cgpoint_win_from_mac(point);
++                point = cgpoint_win_from_desktop(point);
+                 x = floor(point.x);
+                 y = floor(point.y);
+                 flags |= MOUSEEVENTF_ABSOLUTE;
+@@ -1598,7 +1604,7 @@ - (void) handleMouseButton:(NSEvent*)theEvent
+             {
+                 unsigned int button = [theEvent buttonNumber], flags = MOUSEEVENTF_ABSOLUTE, data = 0;
+                 unsigned long time_ms = [self ticksForEventTime:[theEvent timestamp]];
+-                pt = cgpoint_win_from_mac(pt);
++                pt = cgpoint_win_from_desktop(pt);
+ 
+                 if (pressed)
+                 {
+@@ -1701,7 +1707,7 @@ - (void) handleScrollWheel:(NSEvent*)theEvent
+                 double x, y;
+                 BOOL continuous = FALSE;
+ 
+-                pt = cgpoint_win_from_mac(pt);
++                pt = cgpoint_win_from_desktop(pt);
+ 
+                 if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
+                 {
+@@ -2561,7 +2567,7 @@ int macdrv_get_cursor_position(CGPoint *pos)
+     OnMainThread(^{
+         NSPoint location = [NSEvent mouseLocation];
+         location = [[WineApplicationController sharedController] flippedMouseLocation:location];
+-        *pos = cgpoint_win_from_mac(NSPointToCGPoint(location));
++        *pos = cgpoint_win_from_desktop(NSPointToCGPoint(location));
+     });
+ 
+     return TRUE;
+@@ -2578,7 +2584,7 @@ int macdrv_set_cursor_position(CGPoint pos)
+     __block int ret;
+ 
+     OnMainThread(^{
+-        ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(pos)];
++        ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_desktop_from_win(pos)];
+     });
+ 
+     return ret;
+@@ -2601,7 +2607,7 @@ int macdrv_clip_cursor(CGRect r)
+         CGRect rect = r;
+ 
+         if (!CGRectIsInfinite(rect))
+-            rect = cgrect_mac_from_win(rect);
++            rect = cgrect_desktop_from_win(rect);
+ 
+         if (!CGRectIsInfinite(rect))
+         {
+diff --git a/dlls/winemac.drv/cocoa_display.m b/dlls/winemac.drv/cocoa_display.m
+index 512e700af0..50f5b99bc3 100644
+--- a/dlls/winemac.drv/cocoa_display.m
++++ b/dlls/winemac.drv/cocoa_display.m
+@@ -32,15 +32,48 @@
+ static uint64_t dedicated_gpu_id;
+ static uint64_t integrated_gpu_id;
+ 
++static CGDirectDisplayID named_display(void)
++{
++    static dispatch_once_t once;
++    static CGDirectDisplayID display;
++
++    dispatch_once(&once, ^{
++        const char *value = getenv("MGT_GAME_DISPLAY");
++        if (value) display = strtoul(value, NULL, 10);
++    });
++    /* A display that was unplugged, or shows another one's picture, has no place of its own. */
++    if (display && CGDisplayIsOnline(display) && CGDisplayMirrorsDisplay(display) == kCGNullDirectDisplay)
++        return display;
++    return kCGNullDirectDisplay;
++}
++
++bool macdrv_main_display_named(void)
++{
++    return named_display() != kCGNullDirectDisplay;
++}
++
++CGDirectDisplayID macdrv_main_display(void)
++{
++    CGDirectDisplayID display = named_display();
++    return display ? display : CGMainDisplayID();
++}
++
++CGPoint macdrv_main_display_origin(void)
++{
++    CGDirectDisplayID display = named_display();
++    return display ? CGDisplayBounds(display).origin : CGPointZero;
++}
++
+ /***********************************************************************
+  *              convert_display_rect
+  *
+  * Converts an NSRect in Cocoa's y-goes-up-from-bottom coordinate system
+- * to a CGRect in y-goes-down-from-top coordinates.
++ * to a CGRect in y-goes-down-from-top coordinates, from the primary's corner.
+  */
+ static inline CGRect convert_display_rect(NSRect in_rect, NSRect primary_frame)
+ {
+     CGRect out_rect = NSRectToCGRect(in_rect);
++    out_rect.origin.x -= NSMinX(primary_frame);
+     out_rect.origin.y = NSMaxY(primary_frame) - NSMaxY(in_rect);
+     return out_rect;
+ }
+@@ -381,7 +414,7 @@ static int macdrv_get_gpus_from_iokit(struct macdrv_gpu** new_gpus, int* count)
+     }
+     IOObjectRelease(iterator);
+ 
+-    macdrv_get_gpu_info_from_display_id(&primary_gpu, CGMainDisplayID());
++    macdrv_get_gpu_info_from_display_id(&primary_gpu, macdrv_main_display());
+ 
+     /* If there are more than two GPUs and an Intel card exists,
+      * assume an automatic graphics pair exists and hide the integrated GPU */
+@@ -519,7 +552,7 @@ int macdrv_get_adapters(uint64_t gpu_id, struct macdrv_adapter** new_adapters, i
+             adapters[adapter_count].id = display_ids[i];
+             adapters[adapter_count].state_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP;
+ 
+-            if (CGDisplayIsMain(display_ids[i]))
++            if (display_ids[i] == macdrv_main_display())
+             {
+                 adapters[adapter_count].state_flags |= DISPLAY_DEVICE_PRIMARY_DEVICE;
+                 primary_index = adapter_count;
+@@ -882,7 +915,7 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
+     uint32_t display_id_count;
+     NSArray<NSScreen *> *screens = [NSScreen screens];
+     NSRect primary_frame;
+-    int primary_index = 0;
++    int primary_index = 0, primary_screen = 0;
+     int monitor_count = 0;
+     int capacity;
+     int ret = -1;
+@@ -902,7 +935,10 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
+     if (!screens || screens.count < 1)
+         goto done;
+ 
+-    primary_frame = screens[0].frame;
++    for (j = 0; j < screens.count; j++)
++        if ([[screens[j] deviceDescription][@"NSScreenNumber"] unsignedIntValue] == macdrv_main_display())
++            primary_screen = j;
++    primary_frame = screens[primary_screen].frame;
+ 
+     for (i = 0; i < display_id_count; i++)
+     {
+@@ -930,7 +966,7 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
+                     monitors = realloc_monitors;
+                 }
+ 
+-                if (j == 0)
++                if (j == primary_screen)
+                     primary_index = monitor_count;
+ 
+                 monitors[monitor_count].id = display_ids[i];
+diff --git a/dlls/winemac.drv/cocoa_status_item.m b/dlls/winemac.drv/cocoa_status_item.m
+index 7fb02df4f4..ca61ffbd1c 100644
+--- a/dlls/winemac.drv/cocoa_status_item.m
++++ b/dlls/winemac.drv/cocoa_status_item.m
+@@ -116,7 +116,7 @@ - (void) postMouseButtonEvent:(NSEvent*)nsevent;
+         NSUInteger typeMask = NSEventMaskFromType([nsevent type]);
+         CGPoint point = CGEventGetLocation([nsevent CGEvent]);
+ 
+-        point = cgpoint_win_from_mac(point);
++        point = cgpoint_win_from_desktop(point);
+ 
+         event = macdrv_create_event(STATUS_ITEM_MOUSE_BUTTON, nil);
+         event->status_item_mouse_button.item = self;
+@@ -177,7 +177,7 @@ - (void) mouseMoved:(NSEvent*)nsevent
+         macdrv_event* event;
+         CGPoint point = CGEventGetLocation([nsevent CGEvent]);
+ 
+-        point = cgpoint_win_from_mac(point);
++        point = cgpoint_win_from_desktop(point);
+ 
+         event = macdrv_create_event(STATUS_ITEM_MOUSE_MOVE, nil);
+         event->status_item_mouse_move.item = self;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index e7875d3832..cffe38d9ac 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -894,7 +894,7 @@ - (NSRect) firstRectForCharacterRange:(NSRange)aRange
+         NSRect ret;
+ 
+         pthread_mutex_lock(&ime_composition_rect_mutex);
+-        ret = NSRectFromCGRect(cgrect_mac_from_win(ime_composition_rect));
++        ret = NSRectFromCGRect(cgrect_desktop_from_win(ime_composition_rect));
+         pthread_mutex_unlock(&ime_composition_rect_mutex);
+ 
+         [[WineApplicationController sharedController] flipRect:&ret];
+@@ -2220,7 +2220,7 @@ - (void) postWindowFrameChanged:(NSRect)frame fullscreen:(BOOL)isFullscreen resi
+                                forWindow:self];
+ 
+         event = macdrv_create_event(WINDOW_FRAME_CHANGED, self);
+-        event->window_frame_changed.frame = cgrect_win_from_mac(NSRectToCGRect(frame));
++        event->window_frame_changed.frame = cgrect_win_from_desktop(NSRectToCGRect(frame));
+         event->window_frame_changed.fullscreen = isFullscreen;
+         event->window_frame_changed.in_resize = resizing;
+         event->window_frame_changed.skip_size_move_loop = skipSizeMove;
+@@ -2568,7 +2568,7 @@ - (void) sendEvent:(NSEvent*)event
+ 
+                     event = macdrv_create_event(WINDOW_RESTORE_REQUESTED, self);
+                     event->window_restore_requested.keep_frame = true;
+-                    event->window_restore_requested.frame = cgrect_win_from_mac(NSRectToCGRect(frame));
++                    event->window_restore_requested.frame = cgrect_win_from_desktop(NSRectToCGRect(frame));
+                     [queue postEvent:event];
+                     macdrv_release_event(event);
+ 
+@@ -3111,13 +3111,13 @@ - (NSSize) windowWillResize:(NSWindow*)sender toSize:(NSSize)frameSize
+             query = macdrv_create_query();
+             query->type = QUERY_RESIZE_SIZE;
+             query->window = [self retain];
+-            query->resize_size.rect = cgrect_win_from_mac(NSRectToCGRect(rect));
++            query->resize_size.rect = cgrect_win_from_desktop(NSRectToCGRect(rect));
+             query->resize_size.from_left = resizingFromLeft;
+             query->resize_size.from_top = resizingFromTop;
+ 
+             if ([self.queue query:query timeout:0.1])
+             {
+-                rect = NSRectFromCGRect(cgrect_mac_from_win(query->resize_size.rect));
++                rect = NSRectFromCGRect(cgrect_desktop_from_win(query->resize_size.rect));
+                 rect = [self frameRectForContentRect:rect];
+                 frameSize = rect.size;
+             }
+@@ -3143,7 +3143,7 @@ - (void) windowWillStartLiveResize:(NSNotification *)notification
+ 
+             event = macdrv_create_event(WINDOW_RESTORE_REQUESTED, self);
+             event->window_restore_requested.keep_frame = true;
+-            event->window_restore_requested.frame = cgrect_win_from_mac(NSRectToCGRect(frame));
++            event->window_restore_requested.frame = cgrect_win_from_desktop(NSRectToCGRect(frame));
+             [queue postEvent:event];
+             macdrv_release_event(event);
+         }
+@@ -3324,7 +3324,7 @@ - (BOOL) wantsPeriodicDraggingUpdates
+ 
+     OnMainThread(^{
+         window = [[WineWindow createWindowWithFeatures:wf
+-                                           windowFrame:NSRectFromCGRect(cgrect_mac_from_win(frame))
++                                           windowFrame:NSRectFromCGRect(cgrect_desktop_from_win(frame))
+                                                   hwnd:hwnd
+                                                  queue:queue] retain];
+     });
+@@ -3453,7 +3453,7 @@ void macdrv_hide_cocoa_window(WineWindow *window)
+ void macdrv_set_cocoa_window_frame(WineWindow *window, const CGRect* new_frame)
+ {
+     OnMainThread(^{
+-        [window setFrameFromWine:NSRectFromCGRect(cgrect_mac_from_win(*new_frame))];
++        [window setFrameFromWine:NSRectFromCGRect(cgrect_desktop_from_win(*new_frame))];
+     });
+ }
+ 
+@@ -3469,7 +3469,7 @@ void macdrv_get_cocoa_window_frame(WineWindow *window, CGRect* out_frame)
+ 
+         frame = [window contentRectForFrameRect:[window wine_fractionalFrame]];
+         [[WineApplicationController sharedController] flipRect:&frame];
+-        *out_frame = cgrect_win_from_mac(NSRectToCGRect(frame));
++        *out_frame = cgrect_win_from_desktop(NSRectToCGRect(frame));
+     });
+ }
+ 
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index f3787da735..fa5d786f53 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -382,7 +382,7 @@ static int get_default_bpp(void)
+ 
+     if (!cached)
+     {
+-        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(kCGDirectMainDisplay);
++        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(macdrv_main_display());
+         if (mode)
+         {
+             cached = display_mode_bits_per_pixel(mode);
+@@ -660,8 +660,8 @@ void check_retina_status(void)
+ {
+     if (retina_enabled)
+     {
+-        struct display_mode_descriptor* desc = create_original_display_mode_descriptor(kCGDirectMainDisplay);
+-        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(kCGDirectMainDisplay);
++        struct display_mode_descriptor* desc = create_original_display_mode_descriptor(macdrv_main_display());
++        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(macdrv_main_display());
+         BOOL new_value = display_mode_matches_descriptor(mode, desc);
+ 
+         CGDisplayModeRelease(mode);
+@@ -751,14 +751,14 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
+ 
+     init_original_display_mode();
+ 
+-    /* TODO: support displays other than the main one */
+-    display_modes = copy_display_modes(CGMainDisplayID(), FALSE);
++    /* TODO: support displays other than the primary one */
++    display_modes = copy_display_modes(macdrv_main_display(), FALSE);
+     if (!display_modes)
+         return DISP_CHANGE_FAILED;
+ 
+     bpp = get_default_bpp();
+ 
+-    desc = create_original_display_mode_descriptor(CGMainDisplayID());
++    desc = create_original_display_mode_descriptor(macdrv_main_display());
+ 
+     for (mode = displays; mode->dmSize && !ret; mode = NEXT_DEVMODEW(mode))
+     {
+@@ -788,7 +788,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
+                 bpp, mode->dmDisplayFrequency);
+             ret = DISP_CHANGE_BADMODE;
+         }
+-        else if (!macdrv_set_display_mode(CGMainDisplayID(), best_display_mode))
++        else if (!macdrv_set_display_mode(macdrv_main_display(), best_display_mode))
+         {
+             WARN("Failed to set display mode\n");
+             ret = DISP_CHANGE_FAILED;
+@@ -915,15 +915,15 @@ UINT macdrv_GetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp)
+ 
+     TRACE("dev %p ramp %p\n", dev, ramp);
+ 
+-    /* TODO: support displays other than the main one */
+-    mac_entries = CGDisplayGammaTableCapacity(CGMainDisplayID());
++    /* TODO: support displays other than the primary one */
++    mac_entries = CGDisplayGammaTableCapacity(macdrv_main_display());
+     red = malloc(mac_entries * sizeof(red[0]) * 3);
+     if (!red)
+         goto done;
+     green = red + mac_entries;
+     blue = green + mac_entries;
+ 
+-    err = CGGetDisplayTransferByTable(CGMainDisplayID(), mac_entries, red, green,
++    err = CGGetDisplayTransferByTable(macdrv_main_display(), mac_entries, red, green,
+                                       blue, &mac_entries);
+     if (err != kCGErrorSuccess)
+     {
+@@ -1008,8 +1008,8 @@ UINT macdrv_SetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp)
+         blue[i]     = r->blue[i] / 65535.0;
+     }
+ 
+-    /* TODO: support displays other than the main one */
+-    err = CGSetDisplayTransferByTable(CGMainDisplayID(), win_entries, red, green, blue);
++    /* TODO: support displays other than the primary one */
++    err = CGSetDisplayTransferByTable(macdrv_main_display(), win_entries, red, green, blue);
+     if (err != kCGErrorSuccess)
+         WARN("failed to set display gamma table: %d\n", err);
+ 
+diff --git a/dlls/winemac.drv/gdi.c b/dlls/winemac.drv/gdi.c
+index b0d4fa3304..b707f42125 100644
+--- a/dlls/winemac.drv/gdi.c
++++ b/dlls/winemac.drv/gdi.c
+@@ -64,13 +64,13 @@ static void compute_desktop_rect(void)
+     if (CGGetOnlineDisplayList(ARRAY_SIZE(displayIDs), displayIDs, &count) != kCGErrorSuccess ||
+         !count)
+     {
+-        displayIDs[0] = CGMainDisplayID();
++        displayIDs[0] = macdrv_main_display();
+         count = 1;
+     }
+ 
+     for (i = 0; i < count; i++)
+         desktop_rect = CGRectUnion(desktop_rect, CGDisplayBounds(displayIDs[i]));
+-    desktop_rect = cgrect_win_from_mac(desktop_rect);
++    desktop_rect = cgrect_win_from_desktop(desktop_rect);
+ }
+ 
+ 
+@@ -107,7 +107,7 @@ CGRect macdrv_get_desktop_rect(void)
+  */
+ static void device_init(void)
+ {
+-    CGDirectDisplayID mainDisplay = CGMainDisplayID();
++    CGDirectDisplayID mainDisplay = macdrv_main_display();
+     CGSize size_mm = CGDisplayScreenSize(mainDisplay);
+ 
+     check_retina_status();
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index d153122488..bda80a1145 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -191,6 +191,43 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+     return point;
+ }
+ 
++/* The display that is the program's main one (MGT_GAME_DISPLAY, a CGDirectDisplayID), or the Mac's. */
++extern CGDirectDisplayID macdrv_main_display(void);
++/* Its top left corner on the Mac's desktop: 0,0 for Windows programs. */
++extern CGPoint macdrv_main_display_origin(void);
++extern bool macdrv_main_display_named(void);
++
++/* For places on the desktop, not for sizes or places within a window. */
++static inline CGPoint cgpoint_win_from_desktop(CGPoint point)
++{
++    CGPoint origin = macdrv_main_display_origin();
++    return cgpoint_win_from_mac(CGPointMake(point.x - origin.x, point.y - origin.y));
++}
++
++static inline CGPoint cgpoint_desktop_from_win(CGPoint point)
++{
++    CGPoint origin = macdrv_main_display_origin();
++    point = cgpoint_mac_from_win(point);
++    return CGPointMake(point.x + origin.x, point.y + origin.y);
++}
++
++static inline CGRect cgrect_win_from_desktop(CGRect rect)
++{
++    CGPoint origin = macdrv_main_display_origin();
++    rect.origin.x -= origin.x;
++    rect.origin.y -= origin.y;
++    return cgrect_win_from_mac(rect);
++}
++
++static inline CGRect cgrect_desktop_from_win(CGRect rect)
++{
++    CGPoint origin = macdrv_main_display_origin();
++    rect = cgrect_mac_from_win(rect);
++    rect.origin.x += origin.x;
++    rect.origin.y += origin.y;
++    return rect;
++}
++
+ extern bool macdrv_start_cocoa_app(unsigned long long tickcount);
+ extern void macdrv_beep(void);
+ extern void macdrv_set_application_icon(CFArrayRef images);

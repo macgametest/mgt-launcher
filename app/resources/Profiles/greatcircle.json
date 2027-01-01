@@ -1,0 +1,46 @@
+{
+  "id": "greatcircle",
+  "name": "Indiana Jones and the Great Circle",
+  "order": 4,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1953447949"
+    }
+  ],
+  "exeNames": [
+    "TheGreatCircle.exe"
+  ],
+  "folderNames": [
+    "The Great Circle",
+    "Indiana Jones and the Great Circle"
+  ],
+  "defaultDriver": "kiln",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "saveHints": [
+    "Saved Games/MachineGames/TheGreatCircle"
+  ],
+  "status": "tested",
+  "note": "Runs directly from Vulkan to Metal on MGT Kiln, with ray tracing (the game does not start without it) and DLSS. Tested on an M5 Pro. On an M4, flicker and rendering faults were seen.",
+  "shortNote": "MGT Kiln, with DLSS. Tested on an M5 Pro; on an M4 the picture had faults.",
+  "checkedByDefault": false,
+  "argPresets": [
+    {
+      "title": "Skip intro",
+      "args": "+com_skipBootSequence 1"
+    }
+  ],
+  "extras": [],
+  "testedResults": [
+    {
+      "backend": "kiln",
+      "result": "Tested"
+    }
+  ],
+  "releaseGraphics": [
+    "kiln"
+  ],
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true
+}

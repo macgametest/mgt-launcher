@@ -1,0 +1,2 @@
+inputs=f2d7bc54d552fb9313b2eb61727c786a99d48b7dbd1d585f4fce0db4b49f18b5
+decision=raise: Mesa 26.3.3 corrects shader compiler rules (NIR, SPIR-V), so compiled shaders can differ from 26.3.2. First fixed value (patch 0004); before it every build had its own.

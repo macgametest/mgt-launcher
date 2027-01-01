@@ -1,0 +1,55 @@
+{
+  "id": "mirrorsedge",
+  "name": "Mirror's Edge",
+  "order": 33,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1893001152",
+      "catalogId": "1893001152",
+      "url": "https://www.gog.com/game/mirrors_edge"
+    }
+  ],
+  "exeNames": [
+    "MirrorsEdge.exe"
+  ],
+  "defaultDriver": "mtld3d",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "saveHints": [
+    "Documents/EA Games/Mirror's Edge"
+  ],
+  "status": "tested",
+  "note": "32-bit Direct3D 9 (Unreal Engine 3). Runs on MTLd3D. Set anti-aliasing to 2x or off: 8x costs about a fifth of the frame rate (measured: 50 fps at 1440p with 8x; 62 fps, the game's cap, without; 60 fps at 4K with 2x). The game's PhysX effects (glass, debris, smoke, cloth) can use Shatter, an optional faster replacement, in Advanced.",
+  "checkedByDefault": false,
+  "extras": [],
+  "folderNames": [
+    "Binaries"
+  ],
+  "gameMod": {
+    "id": "shatter-1.0.7",
+    "title": "Faster PhysX effects (Shatter)",
+    "hint": "Shatter 1.0.7 (github.com/Arecsu/shatter, MIT) runs the game's glass, debris, smoke and cloth effects on all processor cores. Turn PhysX on in the game's options too. Measured (GOG, MTLd3D): 60 fps with PhysX on.",
+    "url": "https://github.com/Arecsu/shatter/releases/download/v1.0.7/Shatter-1.0.7.zip",
+    "sha256": "1eb08c51c53a3c59e8b4c11d2b2dcb74617535daec463582d957ed7a84651c7f",
+    "files": [
+      {
+        "source": "Shatter-1.0.7/PhysXLoader.dll",
+        "target": "PhysXLoader.dll"
+      }
+    ],
+    "copies": [
+      {
+        "source": "PhysXCore.bak",
+        "target": "PhysXCore.dll"
+      }
+    ],
+    "license": "MIT, (c) 2026 Arecsu"
+  },
+  "testedResults": [
+    {
+      "backend": "mtld3d",
+      "result": "Tested"
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+The primary monitor's HDR, brightness and colours are those of the display named in MGT_GAME_DISPLAY (our Wine's patch 0159, the app's "Open on"), not of the Mac's main one: a game on a second display without HDR was told it has HDR, and the other way round. Without the variable nothing changes. For every game.
+
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -2442,10 +2442,21 @@
+   return STATUS_SUCCESS;
+ }
+ 
++// MGT: the display that is the primary monitor for the program: the one our Wine is told to use (MGT_GAME_DISPLAY, a
++// CGDirectDisplayID), by winemac's own rule (online, with a picture of its own), or the Mac's main one.
++static CGDirectDisplayID
++PrimaryDisplayID(void) {
++  const char *name = getenv("MGT_GAME_DISPLAY");
++  CGDirectDisplayID display = name ? (CGDirectDisplayID)strtoul(name, NULL, 10) : kCGNullDirectDisplay;
++  if (display && CGDisplayIsOnline(display) && CGDisplayMirrorsDisplay(display) == kCGNullDirectDisplay)
++    return display;
++  return CGMainDisplayID();
++}
++
+ static NTSTATUS
+ _WMTGetPrimaryDisplayId(void *obj) {
+   struct unixcall_generic_obj_ret *params = obj;
+-  params->ret = CGMainDisplayID();
++  params->ret = PrimaryDisplayID();
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2460,7 +2471,7 @@
+   if (count == 0)
+     return STATUS_SUCCESS;
+ 
+-  CGDirectDisplayID main_display = CGMainDisplayID();
++  CGDirectDisplayID main_display = PrimaryDisplayID();
+   CGDirectDisplayID displays[count];
+   CGGetOnlineDisplayList(count, displays, &count);
+ 
+@@ -2625,7 +2636,7 @@
+   CGDirectDisplayID display_id = params->display_id;
+   struct WMTHDRMetadata *value = params->hdr_metadata.ptr;
+   params->ret = false;
+-  struct DisplaySetting *setting = &g_display_settings[display_id == CGMainDisplayID()];
++  struct DisplaySetting *setting = &g_display_settings[display_id == PrimaryDisplayID()];
+   if (setting->version) {
+     *value = setting->hdr_metadata;
+     params->colorspace = setting->colorspace;
+@@ -2639,7 +2650,7 @@
+   struct unixcall_update_display_setting *params = obj;
+   CGDirectDisplayID display_id = params->display_id;
+   const struct WMTHDRMetadata *value = params->hdr_metadata.ptr;
+-  struct DisplaySetting *setting = &g_display_settings[display_id == CGMainDisplayID()];
++  struct DisplaySetting *setting = &g_display_settings[display_id == PrimaryDisplayID()];
+   if (value) {
+     setting->hdr_metadata = *value;
+     setting->colorspace = params->colorspace;
+@@ -2671,7 +2682,7 @@
+   NSScreen *screen = view.window.screen;
+   CGDirectDisplayID id = [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
+ 
+-  struct DisplaySetting *setting = &g_display_settings[id == CGMainDisplayID()];
++  struct DisplaySetting *setting = &g_display_settings[id == PrimaryDisplayID()];
+   *hdr_metadata_out = setting->hdr_metadata;
+   params->version = setting->version;
+   params->colorspace = setting->colorspace;

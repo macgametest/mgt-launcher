@@ -1,0 +1,249 @@
+Subject: 0001-main-FEX-0028-the-TSC-s-frequency-in-CPUID-leaf-0x16.patch
+
+0001-main-FEX-0028-the-TSC-s-frequency-in-CPUID-leaf-0x16.patch
+
+Decision: reworked (main clamps the CPU index in the brand-string leaves itself; they now take the string from BrandString, which keeps that clamp)
+
+2026-12-03: one fixed guest TSC frequency, GuestTSCMHz (default 1000 since 2026-12-14, 3000 before), whatever the host's counter rate (macOS gives a
+program 24 MHz or 1 GHz by its SDK, so 11.22 reported 1536 MHz and 11.23 1000 MHz). RDTSC and RDTSCP are the host
+counter times a whole factor (125 or 3), TPAUSE's deadline is divided back, and CPUID 0x15, 0x16 and the brand string
+follow. GuestTSCMHz=0 is the old SmallTSCScale doubling.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ FEXCore/Source/Interface/Config/Config.json.in     | 17 +++++--
+ FEXCore/Source/Interface/Context/Context.h         |  3 ++
+ FEXCore/Source/Interface/Core/CPUID.cpp            | 52 ++++++++++++++++++----
+ FEXCore/Source/Interface/Core/CPUID.h              |  7 ++-
+ FEXCore/Source/Interface/Core/Core.cpp             |  7 ++-
+ FEXCore/Source/Interface/Core/JIT/MiscOps.cpp      |  6 ++-
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp |  6 ++-
+ 7 files changed, 82 insertions(+), 16 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 125aa4a1d1..c1fa451afb 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -153,6 +153,16 @@
+           "\t{enable,disable}tpidrro: Will force enable or disable tpidrro for CPU index even if the host doesn't support it"
+         ]
+       },
++      "GuestTSCMHz": {
++        "Type": "uint32",
++        "Default": "1000",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "The fixed frequency, in MHz, that the guest's TSC counts at, whatever the host's counter rate.",
++          "RDTSC is the host counter times a whole factor (the nearest to this value), and CPUID 0x15, 0x16 and the",
++          "brand string give the same frequency. 0 uses SmallTSCScale (the host rate doubled up to 1 GHz)."
++        ]
++      },
+       "SmallTSCScale": {
+         "Type": "bool",
+         "Default": "true",
+@@ -691,11 +701,12 @@
+       },
+       "HideHypervisorBit": {
+         "Type": "bool",
+-        "Default": "false",
++        "Default": "true",
+         "AffectsCodeGen": "false",
+         "Desc": [
+-          "Hides the hypervisor CPUID bit when set.",
+-          "Should only be used for applications that have issues with this set."
++          "Hides the hypervisor CPUID bit when set (the default).",
++          "x86 software reads the bit, and the FEXIFEXIEMU hypervisor leaf, as running in a VM: protectors and",
++          "anti-cheat refuse to run there. Rosetta 2 doesn't set it either. Set to 0 to show it."
+         ]
+       },
+       "StartupSleep": {
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 9b817674d8..0d3d64371b 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -466,6 +466,8 @@ public:
+   struct {
+     uint64_t VirtualMemSize {1ULL << 36};
+     uint64_t TSCScale = 0;
++    // When not 0: the guest TSC is the host counter times this factor (GuestTSCMHz), and TSCScale is 0
++    uint64_t TSCMultiplier = 0;
+ 
+     // Used if the JIT needs to have its interrupt fault code emitted.
+     bool NeedsPendingInterruptFaultCheck {false};
+@@ -488,6 +490,7 @@ public:
+     FEX_CONFIG_OPT(DisableTelemetry, DISABLETELEMETRY);
+     FEX_CONFIG_OPT(DisableVixlIndirectCalls, DISABLE_VIXL_INDIRECT_RUNTIME_CALLS);
+     FEX_CONFIG_OPT(SmallTSCScale, SMALLTSCSCALE);
++    FEX_CONFIG_OPT(GuestTSCMHz, GUESTTSCMHZ);
+     FEX_CONFIG_OPT(SoftwareRNG, SOFTWARERNG);
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+diff --git a/FEXCore/Source/Interface/Core/CPUID.cpp b/FEXCore/Source/Interface/Core/CPUID.cpp
+index 09e83e7cd6..a7b5f1e0c8 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.cpp
++++ b/FEXCore/Source/Interface/Core/CPUID.cpp
+@@ -1031,22 +1031,13 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_15h(uint32_t Leaf) const {
+   uint64_t FrequencyHz = GetCycleCounterFrequency();
+   if (FrequencyHz) {
+     Res.eax = 1;
+-    Res.ebx = 1U << CTX->Config.TSCScale;
++    Res.ebx = CTX->Config.TSCMultiplier ? uint32_t(CTX->Config.TSCMultiplier) : 1U << CTX->Config.TSCScale;
+     Res.ecx = FrequencyHz;
+   }
+   return Res;
+ #endif
+ }
+ 
+-FEXCore::CPUID::FunctionResults CPUIDEmu::Function_16h(uint32_t Leaf) const {
+-#ifdef CPUID_AMD
+-  // Doesn't exist on AMD hardware
+-  return Function_Reserved(Leaf);
+-#else
+-  return Function_Reserved(Leaf);
+-#endif
+-}
+-
+ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_17h(uint32_t Leaf) const {
+ #ifdef CPUID_AMD
+   // Doesn't exist on AMD hardware
+@@ -1074,6 +1065,39 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_19h(uint32_t Leaf) const {
+ #endif
+ }
+ 
++uint64_t CPUIDEmu::GuestTSCFrequency() const {
++  if (CTX->Config.TSCMultiplier) {
++    return GetCycleCounterFrequency() * CTX->Config.TSCMultiplier;
++  }
++  return GetCycleCounterFrequency() << CTX->Config.TSCScale;
++}
++
++// Processor frequency information: the base and maximum frequency are the TSC's, as on Intel CPUs, whose TSC runs at
++// the base frequency. Software that compares the clock it measures with RDTSC to the one the CPU names (the brand
++// string, this leaf, the OS's processor information) finds them the same, as on hardware; without this leaf they
++// disagreed with every other report, which protectors and anti-cheat take for a VM.
++FEXCore::CPUID::FunctionResults CPUIDEmu::Function_16h(uint32_t Leaf) const {
++  FEXCore::CPUID::FunctionResults Res {};
++  const uint32_t MHz = GuestTSCFrequency() / 1'000'000;
++  Res.eax = MHz; // Base frequency
++  Res.ebx = MHz; // Maximum frequency
++  Res.ecx = 100; // Bus (reference) frequency
++  return Res;
++}
++
++void CPUIDEmu::BrandString(uint32_t CPU, char (&Out)[49]) const {
++  const uint64_t MHz = GuestTSCFrequency() / 1'000'000;
++  // The CPU index is clamped as upstream does.
++  auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
++  memset(Out, 0, sizeof(Out));
++  if (MHz) {
++    snprintf(Out, sizeof(Out), "%s @ %u.%02uGHz", Data.ProductName, uint32_t(MHz / 1000),
++             uint32_t((MHz % 1000 + 5) / 10 % 100));
++  } else {
++    snprintf(Out, sizeof(Out), "%s", Data.ProductName);
++  }
++}
++
+ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_1Ah(uint32_t Leaf) const {
+ #ifdef CPUID_AMD
+   // Doesn't exist on AMD hardware
+@@ -1411,24 +1435,25 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0004h(uint32_t Leaf) con
+ 
+ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0002h(uint32_t Leaf, uint32_t CPU) const {
+   FEXCore::CPUID::FunctionResults Res {};
+-  auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
+-  memcpy(&Res, Data.ProductName, std::min(strlen(Data.ProductName), sizeof(FEXCore::CPUID::FunctionResults)));
++  char Brand[49];
++  BrandString(CPU, Brand);
++  memcpy(&Res, Brand + 0, sizeof(FEXCore::CPUID::FunctionResults));
+   return Res;
+ }
+ 
+ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0003h(uint32_t Leaf, uint32_t CPU) const {
+   FEXCore::CPUID::FunctionResults Res {};
+-  auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
+-  const auto RemainingStringSize = std::max<ssize_t>(0, strlen(Data.ProductName) - 16);
+-  memcpy(&Res, Data.ProductName + 16, std::min<size_t>(RemainingStringSize, sizeof(FEXCore::CPUID::FunctionResults)));
++  char Brand[49];
++  BrandString(CPU, Brand);
++  memcpy(&Res, Brand + 16, sizeof(FEXCore::CPUID::FunctionResults));
+   return Res;
+ }
+ 
+ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0004h(uint32_t Leaf, uint32_t CPU) const {
+   FEXCore::CPUID::FunctionResults Res {};
+-  auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
+-  const auto RemainingStringSize = std::max<ssize_t>(0, strlen(Data.ProductName) - 32);
+-  memcpy(&Res, Data.ProductName + 32, std::min<size_t>(RemainingStringSize, sizeof(FEXCore::CPUID::FunctionResults)));
++  char Brand[49];
++  BrandString(CPU, Brand);
++  memcpy(&Res, Brand + 32, sizeof(FEXCore::CPUID::FunctionResults));
+   return Res;
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/CPUID.h b/FEXCore/Source/Interface/Core/CPUID.h
+index 42fee3bb77..7aaf1ad736 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.h
++++ b/FEXCore/Source/Interface/Core/CPUID.h
+@@ -193,6 +193,10 @@ private:
+   FEXCore::CPUID::FunctionResults Function_17h(uint32_t Leaf) const;
+   FEXCore::CPUID::FunctionResults Function_18h(uint32_t Leaf) const;
+   FEXCore::CPUID::FunctionResults Function_19h(uint32_t Leaf) const;
++  // the brand string, with the frequency the guest's TSC runs at as Intel's "@ x.xxGHz"
++  void BrandString(uint32_t CPU, char (&Out)[49]) const;
++  // the frequency the guest's RDTSC counts at: the host counter times TSCMultiplier (GuestTSCMHz), else scaled by TSCScale
++  uint64_t GuestTSCFrequency() const;
+   FEXCore::CPUID::FunctionResults Function_1Ah(uint32_t Leaf) const;
+   FEXCore::CPUID::FunctionResults Function_1Bh(uint32_t Leaf) const;
+   FEXCore::CPUID::FunctionResults Function_1Ch(uint32_t Leaf) const;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 812328535f..8808e025aa 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -122,7 +122,12 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
+   }
+ 
+   uint64_t FrequencyCounter = FEXCore::GetCycleCounterFrequency();
+-  if (FrequencyCounter && FrequencyCounter < FEXCore::Context::TSC_SCALE_MAXIMUM && Config.SmallTSCScale()) {
++  const uint64_t GuestTSCHz = uint64_t(Config.GuestTSCMHz()) * 1'000'000;
++  if (FrequencyCounter && GuestTSCHz) {
++    // One guest frequency whatever the host's counter rate (macOS gives 24 MHz or 1 GHz by the program's SDK): a whole
++    // factor, so RDTSC is one multiply. 1000 MHz is 1 GHz x 1 (and 24 MHz x 42, 1008).
++    Config.TSCMultiplier = std::max<uint64_t>(1, (GuestTSCHz + FrequencyCounter / 2) / FrequencyCounter);
++  } else if (FrequencyCounter && FrequencyCounter < FEXCore::Context::TSC_SCALE_MAXIMUM && Config.SmallTSCScale()) {
+     // Scale TSC until it is at the minimum required.
+     while (FrequencyCounter < FEXCore::Context::TSC_SCALE_MAXIMUM) {
+       FrequencyCounter <<= 1;
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index d7ae256379..0c7bd582fe 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -27,7 +27,11 @@ DEF_OP(WFET) {
+   // Combine registers.
+   mov(ARMEmitter::Size::i64Bit, TMP1, Lower);
+   bfi(ARMEmitter::Size::i64Bit, TMP1, Upper, 32, 32);
+-  if (CTX->Config.TSCScale) {
++  if (CTX->Config.TSCMultiplier > 1) {
++    // Back to the host counter: the guest TSC is the host counter times TSCMultiplier
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP2, CTX->Config.TSCMultiplier);
++    udiv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
++  } else if (CTX->Config.TSCScale) {
+     // Scale back to ARM64 TSC scale if necessary
+     lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, CTX->Config.TSCScale);
+   }
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 23846b2efd..08d4847f99 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -3208,7 +3208,11 @@ OpDispatchBuilder::CycleCounterPair OpDispatchBuilder::CycleCounter(bool SelfSyn
+   Ref CounterLow {};
+   Ref CounterHigh {};
+   auto Counter = _CycleCounter(SelfSynchronizingLoads);
+-  if (CTX->Config.TSCScale) {
++  if (CTX->Config.TSCMultiplier > 1) {
++    auto Scaled = _Mul(OpSize::i64Bit, Counter, Constant(CTX->Config.TSCMultiplier));
++    CounterLow = _Bfe(OpSize::i64Bit, 32, 0, Scaled);
++    CounterHigh = _Bfe(OpSize::i64Bit, 32, 32, Scaled);
++  } else if (CTX->Config.TSCScale) {
+     CounterLow = _Lshl(OpSize::i32Bit, Counter, Constant(CTX->Config.TSCScale));
+     CounterHigh = _Lshr(OpSize::i64Bit, Counter, Constant(32 - CTX->Config.TSCScale));
+   } else {

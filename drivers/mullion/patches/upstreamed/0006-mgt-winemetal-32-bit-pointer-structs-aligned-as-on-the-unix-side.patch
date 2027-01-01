@@ -1,0 +1,51 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: winemetal: a 32-bit build aligns WMTMemoryPointer and WMTConstMemoryPointer to 8 bytes, as the unix side does
+
+In a 32-bit (i386) build the two pointer structs are { 4-byte pointer, 4-byte high part }, aligned to 4; on the unix side
+(arm64) they are one 8-byte pointer, aligned to 8. The unix side reads the 32-bit caller's structs in place, so in every
+struct where the field before a pointer struct does not end on 8 bytes the fields from there on were read 4 bytes off:
+WMTRenderPipelineInfo (binary_archives_for_lookup 152/148, num_binary_archives_for_lookup, fail_on_binary_archive_miss,
+support_indirect_command_buffers 163/159, unspecialized_colors), WMTMeshRenderPipelineInfo (the same fields), and the
+sizes of six command records (wmtcmd_compute_memory_barrier, wmtcmd_render_memory_barrier, _setviewports,
+_setscissorrects, _setblendcolor, _setstencilref: 4 bytes shorter). A 32-bit program's pipelines then reached Metal with
+indirect command buffer support (or unspecialized colors) taken from padding; Apple's compiler aborts on such a pipeline
+(Air::CloneFragmentFunctionDescriptor, "XPC_ERROR_CONNECTION_INTERRUPTED ... after multiple retries"), the pipeline is
+lost and its draws are not made: BioShock 2 Remastered drew large areas black (192 failed pipelines in a run);
+Ubisoft Connect's browser and the original BioShock 2 crashed the compiler the same way. 64-bit programs and DXMT
+(which has none of these fields after a pointer) were not affected.
+Proof: every struct of winemetal.h compiled for i686 and arm64, 970 offsets and sizes compared: 8 structs differed,
+0 with this change. 32-bit draw test, Metal cache cleared each run: before, every
+run FAIL with 12-13 compiler crashes (72 compiles begun, 48 succeeded); with this change 4 of 4 PASS, 55 of 55
+compiles, no crash, no pipeline with supportIndirectCommandBuffers = 1.
+
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index ccdd385..8172a13 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -126,7 +126,16 @@ enum WMTResourceOptions : uint64_t {
+   WMTResourceOptionCPUCacheModeWriteCombined = 1,
+ };
+ 
+-struct WMTMemoryPointer {
++// MGT Launcher (patches/mullion/0006): aligned to 8 bytes in a 32-bit build as the 64-bit pointer is on the unix side,
++// so every struct that holds one has the same layout on both sides of the thunk (WMTRenderPipelineInfo read its last
++// fields 4 bytes off: indirect command buffer support and unspecialized colors from padding)
++#if defined(__i386__)
++#define WMT_POINTER_ALIGN __attribute__((aligned(8)))
++#else
++#define WMT_POINTER_ALIGN
++#endif
++
++struct WMT_POINTER_ALIGN WMTMemoryPointer {
+   void *ptr;
+ #if defined(__i386__)
+   uint32_t high_part;
+@@ -160,7 +169,7 @@ struct WMTMemoryPointer {
+ #endif
+ };
+ 
+-struct WMTConstMemoryPointer {
++struct WMT_POINTER_ALIGN WMTConstMemoryPointer {
+   const void *ptr;
+ #if defined(__i386__)
+   uint32_t high_part;

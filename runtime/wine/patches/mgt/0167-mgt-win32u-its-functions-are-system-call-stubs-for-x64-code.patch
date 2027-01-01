@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt win32u: ARM64EC: its functions are system call stubs for x64 code
+
+x64 code saw jumps to ARM code where Windows, and Wine on x86-64, have system call stubs with numbers from 0x1000. Programs
+read those bytes. The stubs are the same as ntdll's; win32u gives ntdll the table of its functions, and ntdll carries
+the calls out. Calls by number work as well now.
+---
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -78,6 +78,7 @@ static DWORD (WINAPI *pCtrlRoutine)(void *);
+ SYSTEM_DLL_INIT_BLOCK LdrSystemDllInitBlock = { 0xf0 };
+ 
+ void *__wine_syscall_dispatcher = NULL;
++void *mgt_win32_syscalls[3] = { NULL };  /* functions, count, argument sizes; filled in by win32u */
+ unixlib_handle_t __wine_unixlib_handle = 0;
+ 
+ /* windows directory */
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1774,6 +1774,7 @@
+ @ stdcall __wine_unix_spawnvp(long ptr)
+ @ stdcall __wine_ctrl_routine(ptr)
+ @ extern -private __wine_syscall_dispatcher
++@ extern -private mgt_win32_syscalls
+ @ extern -private __wine_unix_call_dispatcher
+ @ extern -private -arch=arm64ec __wine_unix_call_dispatcher_arm64ec
+ @ extern -private __wine_unixlib_handle
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -101,6 +101,7 @@ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX] = { [PF_AVX_IN
+ static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
+ extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
+ void *mgt_instrumentation_callback = NULL;
++extern void *mgt_win32_syscalls[3];  /* loader.c */
+ extern const ULONG_PTR mgt_check_call_range[2];  /* start of arm64x_check_call, its way out for ordinary x64 code */
+ extern void KiUserExceptionDispatcher_callback(void) asm("mgt_enter_x64_exception_callback");  /* signal_x86_64.c */
+ extern void KiUserExceptionDispatcher_enter(void) asm("mgt_enter_x64_exception_dispatcher");  /* signal_x86_64.c */
+@@ -2299,6 +2300,14 @@ NTSTATUS WINAPI __attribute__((used)) mgt_x64_NtOpenFile( HANDLE *handle, ACCESS
+  */
+ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+ {
++    if (context->X8 >= 0x1000 && mgt_win32_syscalls[0] && context->X8 - 0x1000 < (ULONG_PTR)mgt_win32_syscalls[1])
++    {
++        context->X0 = context->X4;
++        context->X4 = context->Pc;
++        context->Pc = (ULONG_PTR)invoke_arm64ec_syscall;
++        get_arm64ec_cpu_area()->InSimulation = 1;
++        dispatch_emulation( context );
++    }
+     if (context->X8 < __nb_syscalls)  /* syscall number in rax */
+     {
+         /* MGT: file opens by x64 code itself may get a DLL's x64 view (MGT_X64_DLL_VIEW=0: the plain calls) */
+@@ -3156,7 +3165,7 @@ static void __attribute__((naked)) arm64x_check_call(void)
+          "ldr w17, .Lsyscall_seq\n\t"
+          "cmp w16, w17\n\t"
+          "b.ne .Ljmp\n\t"
+-         "ubfx x9, x16, #32, #12\n\t"       /* syscall number */
++         "lsr x9, x16, #32\n\t"             /* syscall number */
+          "ldr x16, [x11, #8]\n\t"
+          "ldr x17, .Lsyscall_seq + 8\n\t"
+          "cmp x16, x17\n\t"
+@@ -3166,10 +3175,21 @@ static void __attribute__((naked)) arm64x_check_call(void)
+          "cmp x16, x17\n\t"
+          "b.ne .Lexit\n\t"
+          "cmp x9, #%0\n\t"
+-         "b.hs .Lexit\n\t"
++         "b.hs .Lwin32\n\t"
+          "adr x11, arm64ec_syscalls\n\t"
+          "ldr x11, [x11, x9, lsl #3]\n\t"
+          "ret\n"
++         ".Lwin32:\n\t"
++         "adrp x17, mgt_win32_syscalls\n\t"
++         "add x17, x17, :lo12:mgt_win32_syscalls\n\t"
++         "ldr x16, [x17, #8]\n\t"          /* count */
++         "ldr x17, [x17]\n\t"              /* functions */
++         "cbz x17, .Lexit\n\t"
++         "sub x9, x9, #1, lsl #12\n\t"
++         "cmp x9, x16\n\t"
++         "b.hs .Lexit\n\t"
++         "ldr x11, [x17, x9, lsl #3]\n\t"
++         "ret\n"
+          /* check for jmp sequence */
+          ".Ljmp:\n\t"
+          "ldrb w16, [x11]\n\t"
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -152,7 +152,11 @@ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+                    "pushq %r11\n\t"
+                    "pushq mgt_instrumentation_callback(%rip)\n\t"  /* only one set before the call sees its return */
+                    "leaq .Larm64ec_syscall_args(%rip),%r11\n\t"
+-                   "movzwl (%r11,%rax,2),%r10d\n\t"
++                   "cmpl $0x1000,%eax\n\t"
++                   "jb 5f\n\t"
++                   "movq mgt_win32_syscalls+16(%rip),%r11\n\t"
++                   "subq $0x2000,%r11\n"
++                   "5:\tmovzwl (%r11,%rax,2),%r10d\n\t"
+                    "subq $0x20,%r10\n\t"        /* first four arguments are in registers */
+                    "jge 1f\n\t"
+                    "xorl %r10d,%r10d\n"
+@@ -166,7 +170,11 @@ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+                    "subq $8,%r10\n\t"
+                    "jnz 2b\n"
+                    "3:\tleaq arm64ec_syscalls(%rip),%r10\n\t"
+-                   "callq *(%r10,%rax,8)\n\t"
++                   "cmpl $0x1000,%eax\n\t"
++                   "jb 6f\n\t"
++                   "movq mgt_win32_syscalls(%rip),%r10\n\t"
++                   "subq $0x8000,%r10\n"
++                   "6:\tcallq *(%r10,%rax,8)\n\t"
+                    "movq -16(%rbp),%r11\n\t"
+                    "movq 8(%rbp),%rcx\n\t"      /* architectural SYSCALL return address */
+                    "cmpq $0,-24(%rbp)\n\t"
+--- a/dlls/win32u/Makefile.in
++++ b/dlls/win32u/Makefile.in
+@@ -55,4 +55,5 @@ SOURCES = \
+ 	vertical.c \
+ 	vulkan.c \
+ 	window.c \
++	x64stubs.c \
+ 	winstation.c
+--- a/dlls/win32u/main.c
++++ b/dlls/win32u/main.c
+@@ -2570,6 +2570,22 @@ HWND SYSCALL_API NtUserWindowFromPoint( LONG x, LONG y )
+ #define SYSCALL_STUB(name) NTSTATUS SYSCALL_API name(void) { SYSCALL_FUNC( name ); }
+ ALL_SYSCALL_STUBS
+ 
++extern void *mgt_win32_funcs[];
++asm( ".section .rdata, \"dr\"\n\t"
++     ".balign 8\n\t"
++     ".globl mgt_win32_funcs\n"
++     "mgt_win32_funcs:\n\t"
++#define SYSCALL_ENTRY(id,name,args) ".quad \"#" #name "$hp_target\"\n\t"
++     ALL_SYSCALLS
++#undef SYSCALL_ENTRY
++     ".text" );
++static const USHORT mgt_win32_args[] =
++{
++#define SYSCALL_ENTRY(id,name,args) args,
++    ALL_SYSCALLS
++#undef SYSCALL_ENTRY
++};
++
+ #else /*  __arm64ec__ */
+ 
+ #ifdef _WIN64
+@@ -2596,6 +2612,18 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
+     {
+     case DLL_PROCESS_ATTACH:
+         LdrDisableThreadCalloutsForDll( inst );
++#ifdef __arm64ec__
++        {
++            const void **table;
++            LdrGetDllHandle( NULL, 0, &ntdll_name, &ntdll );
++            if ((table = RtlFindExportedRoutineByName( ntdll, "mgt_win32_syscalls" )))
++            {
++                table[1] = (void *)ARRAY_SIZE(mgt_win32_args);
++                table[2] = mgt_win32_args;
++                table[0] = mgt_win32_funcs;
++            }
++        }
++#endif
+         if (__wine_syscall_dispatcher) break;  /* already set through Wow64Transition */
+         LdrGetDllHandle( NULL, 0, &ntdll_name, &ntdll );
+         dispatcher_ptr = RtlFindExportedRoutineByName( ntdll, "__wine_syscall_dispatcher" );
+--- /dev/null
++++ b/dlls/win32u/x64stubs.c
+@@ -0,0 +1,16 @@
++/* win32u's system call stubs as x64 code sees them */
++#if 0
++#pragma makedep arm64ec_x64
++#endif
++
++#include <stdarg.h>
++#include "windef.h"
++#include "winbase.h"
++#include "wine/asm.h"
++#include "win32syscalls.h"
++
++#ifdef __arm64ec_x64__
++#define SYSCALL_ENTRY(id,name,args) __ASM_SYSCALL_FUNC( id, name )
++ALL_SYSCALLS
++#undef SYSCALL_ENTRY
++#endif

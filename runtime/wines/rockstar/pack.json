@@ -1,0 +1,15 @@
+{
+  "wine": "Rockstar Wine",
+  "label": "Rockstar",
+  "base": [
+    "lib/wine/aarch64-windows/ntdll.dll",
+    "lib/wine/i386-windows/ntdll.dll"
+  ],
+  "files": {
+    "lib/wine/aarch64-unix/ntdll.so": "dlls/ntdll/ntdll.so",
+    "lib/wine/aarch64-unix/win32u.so": "dlls/win32u/win32u.so",
+    "lib/wine/aarch64-windows/winemac.drv": "dlls/winemac.drv/aarch64-windows/winemac.drv",
+    "lib/wine/i386-windows/winemac.drv": "dlls/winemac.drv/i386-windows/winemac.drv",
+    "bin/wineserver": "server/wineserver"
+  }
+}

@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: ARM64EC: a system call leaves the memory below the stack pointer alone
+
+A system call made directly by x64 code used the program's stack right below its stack pointer. A PC does not, and
+programs keep values there. The call's own frame starts 0xc00 bytes further down. It is a processor's frame, so that
+unwinding finds the caller's stack.
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -2304,6 +2304,7 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+     {
+         context->X0 = context->X4;
+         context->X4 = context->Pc;
++        context->Sp -= 0xc00;  /* see invoke_arm64ec_syscall */
+         context->Pc = (ULONG_PTR)invoke_arm64ec_syscall;
+         get_arm64ec_cpu_area()->InSimulation = 1;
+         dispatch_emulation( context );
+@@ -2316,6 +2317,7 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+         else if (context->X8 == __id_NtOpenFile) context->X8 = __nb_syscalls + 1;
+         context->X0 = context->X4;  /* get first param from r10 */
+         context->X4 = context->Pc;  /* and save return address to syscall thunk */
++        context->Sp -= 0xc00;  /* see invoke_arm64ec_syscall */
+         context->Pc = (ULONG_PTR)invoke_arm64ec_syscall;
+     }
+     else context->X8 = STATUS_INVALID_SYSTEM_SERVICE;  /* set return value in rax */
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -142,13 +142,18 @@ asm( ".section .rdata, \"dr\"\n\t"
+      ".text" );
+ 
+ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
++                   "pushq $0x2b\n\t"
++                   "pushq %rsp\n\t"
++                   "pushfq\n\t"                 /* INT 2E does not save flags in R11 */
++                   "addq $0xc08,8(%rsp)\n\t"     /* the caller's stack pointer */
++                   "pushq $0x33\n\t"
+                    "pushq %r10\n\t"             /* synthetic return to the guest continuation */
++                   ".seh_pushframe\n\t"
+                    "pushq %rbp\n\t"
+                    ".seh_pushreg %rbp\n\t"
+                    "movq %rsp,%rbp\n\t"
+                    ".seh_setframe %rbp,0\n\t"
+                    ".seh_endprologue\n\t"
+-                   "pushfq\n\t"                 /* INT 2E does not save flags in R11 */
+                    "pushq %r11\n\t"
+                    "pushq mgt_instrumentation_callback(%rip)\n\t"  /* only one set before the call sees its return */
+                    "leaq .Larm64ec_syscall_args(%rip),%r11\n\t"
+@@ -165,7 +170,7 @@ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+                    "andq $-16,%rsp\n\t"
+                    "testq %r10,%r10\n\t"
+                    "jz 3f\n"
+-                   "2:\tmovq 0x30(%rbp,%r10),%r11\n\t"
++                   "2:\tmovq 0xc50(%rbp,%r10),%r11\n\t"
+                    "movq %r11,0x18(%rsp,%r10)\n\t"
+                    "subq $8,%r10\n\t"
+                    "jnz 2b\n"
+@@ -175,9 +180,9 @@ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+                    "movq mgt_win32_syscalls(%rip),%r10\n\t"
+                    "subq $0x8000,%r10\n"
+                    "6:\tcallq *(%r10,%rax,8)\n\t"
+-                   "movq -16(%rbp),%r11\n\t"
++                   "movq -8(%rbp),%r11\n\t"
+                    "movq 8(%rbp),%rcx\n\t"      /* architectural SYSCALL return address */
+-                   "cmpq $0,-24(%rbp)\n\t"
++                   "cmpq $0,-16(%rbp)\n\t"
+                    "je 4f\n\t"
+                    "movq mgt_instrumentation_callback(%rip),%r10\n\t"
+                    "testq %r10,%r10\n\t"
+@@ -185,11 +190,11 @@ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+                    "xchgq %r10,%rcx\n\t"        /* r10 = return address, rcx = rip = callback */
+                    "movq %rcx,8(%rbp)\n"
+                    "4:\t"
+-                   "pushq -8(%rbp)\n\t"
++                   "pushq 24(%rbp)\n\t"
+                    "popfq\n\t"
+                    "movq %rbp,%rsp\n\t"
+                    "popq %rbp\n\t"
+-                   "ret" )
++                   "ret $0xc20" )
+ 
+ /*******************************************************************
+  *		KiUserExceptionDispatcher (NTDLL.@)

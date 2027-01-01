@@ -1,0 +1,76 @@
+Subject: 0019-inline-checks-from-the-decoded-bytes
+
+0019-inline-checks-from-the-decoded-bytes
+
+An inline code check's CRC came from guest memory after the decode. A store by another thread in between (the
+one recompile the guard allows can straddle a store too) gave a check that passes on the new bytes while the
+translation runs the old ones, for as long as the bytes stay. The check is now made from the bytes the decoder
+read, so it passes only while memory holds what was translated.
+---
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 1bbb9e4199a7d8ea2e890b4eb5f70094111e945f..60ffa048f942ea2bf42925bb5f357cff50baf6fa 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -828,7 +828,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(CheckAddress);
+           auto CheckAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, CheckAddress - GuestRIP);
+ 
+-          auto Value = FEXCore::Utils::crc32(ExistingCodePtr, CheckLength);
++          // The check describes the bytes this unit was translated from, not memory as it is now: another thread's
++          // store between the decode and here would otherwise give a check that passes on the new bytes while the
++          // translation runs the old ones (seen with a writer that patches an immediate in bursts).
++          uint8_t DecodedSnapshot[256];
++          const uint8_t* CheckBytes =
++            Thread->FrontendDecoder->CopyDecodedBytes(CheckAddress, CheckLength, DecodedSnapshot) ? DecodedSnapshot : ExistingCodePtr;
++          auto Value = FEXCore::Utils::crc32(CheckBytes, CheckLength);
+           auto CRC = WantsDiskCachePatching ?
+                        Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, CheckLength) :
+                        Thread->OpDispatcher->Constant(Value);
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 39988bbd8a2273c55db201a8302995483d121391..b386dcdea6290c691ff1d98cbfb5ee56a353d474 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1838,6 +1838,29 @@ bool Decoder::DecodedCodeUnchanged() const {
+   return true;
+ }
+ 
++bool Decoder::CopyDecodedBytes(uint64_t Address, uint64_t Length, uint8_t* Out) const {
++  if (Length > 256) {
++    return false;
++  }
++  std::array<bool, 256> Filled {};
++  uint64_t Count = 0;
++  const uint8_t* Bytes = DecodedCodeBytes.data();
++  for (const auto& [Code, Size] : DecodedCode) {
++    const uint64_t Start = reinterpret_cast<uint64_t>(Code);
++    const uint64_t Begin = std::max(Start, Address);
++    const uint64_t End = std::min(Start + Size, Address + Length);
++    for (uint64_t At = Begin; At < End; ++At) {
++      if (!Filled[At - Address]) {
++        Filled[At - Address] = true;
++        Out[At - Address] = Bytes[At - Start];
++        ++Count;
++      }
++    }
++    Bytes += Size;
++  }
++  return Count == Length;
++}
++
+ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
+   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+   DecodedCode.clear();
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index aa2b60db0d56c9a22ee78344d0e8186bc513ea09..9237a8f70febab1afadcd59eaadcbfec3b59687d 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -76,6 +76,9 @@ public:
+ 
+   // Whether the guest memory still holds the bytes the instructions were decoded from (self-modifying code check)
+   bool DecodedCodeUnchanged() const;
++  // The bytes decoded for [Address, Address + Length) as the decoder read them, into Out: false when one of them was
++  // not decoded. A code check made from these passes only while memory holds what was translated.
++  bool CopyDecodedBytes(uint64_t Address, uint64_t Length, uint8_t* Out) const;
+ 
+   uint64_t DecodedMinAddress {};
+   uint64_t DecodedMaxAddress {~0ULL};

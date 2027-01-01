@@ -1,0 +1,201 @@
+idtech-metal: check what each bottom-level build reads (RT_RN_RT_TIME=1) (MGT)
+
+With the timing on, each bottom-level geometry a build reads is read once more just before the build, in a compute
+pass of its own: the bounds of its triangles, their mean edge, and values that are not numbers, huge, or indices past
+its vertices. A geometry whose mean edge is a large part of its whole size (a soup of triangles across it, what a build
+from the wrong data makes) or with bad values is logged (the first 30), and the range the build reads is checked
+against the buffer its address was found in. The counts and the worst geometry are logged with the GPU time.
+
+diff -ru a/src/render/rn_rt.m b/src/render/rn_rt.m
+--- a/src/render/rn_rt.m	2026-12-08 21:16:43
++++ b/src/render/rn_rt.m	2026-12-08 21:18:30
+@@ -14,6 +14,7 @@
+ #import <Metal/Metal.h>
+ #include <pthread.h>
+ #include <stdatomic.h>
++#include <math.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
+ #include "rn.h"
+@@ -209,6 +210,10 @@
+ static id<MTLBuffer> rt_s_buf;
+ static _Atomic uint32_t rt_s_next;
+ static _Atomic uint64_t rt_s_sum[RT_S_N];
++// the input check of bottom-level builds (rt_check_builds): counts and the worst geometry since the last report
++static _Atomic uint64_t rt_c_checked, rt_c_flagged, rt_c_past;
++static pthread_mutex_t rt_c_mu = PTHREAD_MUTEX_INITIALIZER;
++static struct { double ratio, ext; uint64_t va; uint32_t tris, fmt, bad; } rt_c_worst;
+ static bool rt_time_on(void) {
+     int on = rt_t_on;
+     if (on >= 0) return on;
+@@ -295,6 +300,14 @@
+     RN_LOG("rt: kernel work %s: %.3f M rays; per ray %.2f candidates, %.2f any hit calls (%.0f %% of them ignored), "
+            "%.2f closest hits, %.2f misses; %.1f ns of trace time per ray\n", frames ? "per frame" : "since the last report",
+            w[0] / f / 1e6, w[1] / r, w[2] / r, w[2] ? 100.0 * w[3] / w[2] : 0.0, w[4] / r, w[5] / r, w[0] ? ns[RT_T_TRACE] / r : 0.0);
++    uint64_t ck = atomic_exchange(&rt_c_checked, 0), fl = atomic_exchange(&rt_c_flagged, 0), pa = atomic_exchange(&rt_c_past, 0);
++    pthread_mutex_lock(&rt_c_mu);
++    __typeof__(rt_c_worst) ws = rt_c_worst; memset(&rt_c_worst, 0, sizeof rt_c_worst);
++    pthread_mutex_unlock(&rt_c_mu);
++    if (ck || pa)
++        RN_LOG("rt: input check %s: %llu bottom-level geometries checked, %llu look wrong, %llu read past their buffer; the worst: "
++               "mean edge %.2f of its size %.3g (%u triangles, format %u, %u bad values, at 0x%llx)\n", "since the last report",
++               (unsigned long long)ck, (unsigned long long)fl, (unsigned long long)pa, ws.ratio, ws.ext, ws.tris, ws.fmt, ws.bad, (unsigned long long)ws.va);
+ }
+ static uint64_t rt_empty_rid;   // the empty structure instances of no structure get
+ static uint64_t rid_of(void *mtl) { return mtl ? RN_OBJ(id<MTLAccelerationStructure>, mtl).gpuResourceID._impl : 0; }
+@@ -603,6 +616,147 @@
+     si->updateScratchSize = s.refitScratchBufferSize ? s.refitScratchBufferSize : 256;
+ }
+ 
++// ---------------- the input check of bottom-level builds (RT_RN_RT_TIME=1) ----------------
++// Each bottom-level geometry a build reads is read once more just before it, in a compute pass of its own: its
++// triangles' bounds, their mean edge, and values that are not numbers, huge, or indices past the vertices. A mesh
++// whose mean edge is a large part of its whole size is a soup of triangles across it, what a build from the wrong data
++// makes (every ray then crosses them). The range the build reads is also checked against the buffer its address was
++// found in (a range past it is not read here).
++static const char RT_CHECK_SRC[] = R"(#include <metal_stdlib>
++using namespace metal;
++struct P { ulong vb, ib; uint stride, fmt, isz, tris, maxv, pad; ulong out; };
++static float3 vtx(constant P& p, uint i) {
++    device const uchar* b = reinterpret_cast<device const uchar*>(p.vb) + ulong(i) * p.stride;
++    switch (p.fmt) {
++    case 1: { device const half* h = (device const half*)b; return float3(h[0], h[1], h[2]); }
++    case 2: { device const short* s = (device const short*)b; return max(float3(s[0], s[1], s[2]) / 32767.0f, float3(-1.0f)); }
++    case 3: { device const ushort* s = (device const ushort*)b; return float3(s[0], s[1], s[2]) / 65535.0f; }
++    case 4: { device const float* f = (device const float*)b; return float3(f[0], f[1], 0.0f); }
++    case 5: { device const half* h = (device const half*)b; return float3(h[0], h[1], 0.0f); }
++    default: { device const float* f = (device const float*)b; return float3(f[0], f[1], f[2]); }
++    }
++}
++static uint ord(float f) { uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
++kernel void rt_check(constant P& p [[buffer(0)]], uint t [[thread_position_in_grid]]) {
++    uint bad = 0; float3 lo = float3(INFINITY), hi = float3(-INFINITY); float e = 0.0f;
++    if (t < p.tris) {
++        float3 v[3];
++        for (uint k = 0; k < 3; k++) {
++            uint j = 3u * t + k, ix = j;
++            if (p.isz == 2u) ix = uint(reinterpret_cast<device const ushort*>(p.ib)[j]);
++            else if (p.isz == 4u) ix = reinterpret_cast<device const uint*>(p.ib)[j];
++            if (ix > p.maxv) { bad++; ix = 0u; }
++            v[k] = vtx(p, ix);
++            if (any(isnan(v[k])) || any(isinf(v[k])) || any(abs(v[k]) > 1e6f)) { bad++; v[k] = float3(0.0f); }
++            lo = min(lo, v[k]); hi = max(hi, v[k]);
++        }
++        e = distance(v[0], v[1]) + distance(v[1], v[2]) + distance(v[2], v[0]);
++    }
++    lo = float3(simd_min(lo.x), simd_min(lo.y), simd_min(lo.z)); hi = float3(simd_max(hi.x), simd_max(hi.y), simd_max(hi.z));
++    bad = simd_sum(bad); e = simd_sum(e);
++    if (!simd_is_first()) return;
++    device atomic_uint* o = reinterpret_cast<device atomic_uint*>(p.out);
++    atomic_fetch_min_explicit(&o[0], ord(lo.x), memory_order_relaxed); atomic_fetch_min_explicit(&o[1], ord(lo.y), memory_order_relaxed);
++    atomic_fetch_min_explicit(&o[2], ord(lo.z), memory_order_relaxed); atomic_fetch_max_explicit(&o[3], ord(hi.x), memory_order_relaxed);
++    atomic_fetch_max_explicit(&o[4], ord(hi.y), memory_order_relaxed); atomic_fetch_max_explicit(&o[5], ord(hi.z), memory_order_relaxed);
++    if (bad) atomic_fetch_add_explicit(&o[6], bad, memory_order_relaxed);
++    atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(p.out + 28), e, memory_order_relaxed);
++}
++)";
++typedef struct { uint64_t vb, ib; uint32_t stride, fmt, isz, tris, maxv, pad; uint64_t out; } RtCheckP;
++#define RT_C_SLOTS 8192
++static id<MTLBuffer> rt_c_buf;
++static _Atomic uint32_t rt_c_next;
++static id<MTLComputePipelineState> rt_check_pso(void) {
++    static id<MTLComputePipelineState> p; static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        NSError *err = nil;
++        id<MTLLibrary> lib = [dev() newLibraryWithSource:@(RT_CHECK_SRC) options:nil error:&err];
++        id<MTLFunction> f = [lib newFunctionWithName:@"rt_check"];
++        p = f ? [dev() newComputePipelineStateWithFunction:f error:&err] : nil;
++        if (!p) RN_LOG("rt: input check: kernel not made: %s\n", err.localizedDescription.UTF8String);
++        rt_c_buf = [dev() newBufferWithLength:RT_C_SLOTS * 32 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
++        rn_resident((__bridge void *)rt_c_buf, true); rn_resident_commit();
++    });
++    return p;
++}
++// the kernel's vertex decoding (0 float3, 1 half3, 2 snorm16, 3 unorm16, 4 float2, 5 half2) and its bytes
++static uint32_t check_fmt(VkFormat f) {
++    switch ((int)f) { case 97: case 90: return 1; case 92: case 85: return 2; case 91: case 84: return 3; case 103: return 4; case 83: return 5; default: return 0; }
++}
++static float unord(uint32_t u) { uint32_t b = (u & 0x80000000u) ? (u & 0x7fffffffu) : ~u; float f; memcpy(&f, &b, 4); return f; }
++static void check_done(const uint32_t *o, uint32_t tris, uint32_t fmt, uint64_t va) {
++    rt_c_checked++;
++    double ext2 = 0;
++    for (int j = 0; j < 3; j++) { double d = (double)unord(o[3 + j]) - (double)unord(o[j]); ext2 += d > 0 ? d * d : 0; }
++    double ext = sqrt(ext2); float esum; memcpy(&esum, &o[7], 4); uint32_t bad = o[6];
++    double ratio = ext > 0 ? esum / (3.0 * tris) / ext : 0;
++    bool wrong = bad || (tris >= 64 && ratio > 0.25);
++    if (wrong) {
++        rt_c_flagged++;
++        static _Atomic int said; if (said++ < 30)
++            RN_LOG("rt: input check: the geometry built at 0x%llx looks wrong: %u triangles, format %u, mean edge %.2f of its size %.3g, %u bad values\n",
++                   (unsigned long long)va, tris, fmt, ratio, ext, bad);
++    }
++    pthread_mutex_lock(&rt_c_mu);
++    if ((tris >= 64 || bad) && (bad > rt_c_worst.bad || (bad == rt_c_worst.bad && ratio > rt_c_worst.ratio)))
++        { rt_c_worst.ratio = ratio; rt_c_worst.ext = ext; rt_c_worst.va = va; rt_c_worst.tris = tris; rt_c_worst.fmt = fmt; rt_c_worst.bad = bad; }
++    pthread_mutex_unlock(&rt_c_mu);
++}
++static void rt_check_builds(void *cb, uint32_t n, const VkAccelerationStructureBuildGeometryInfoKHR *bi,
++                            const VkAccelerationStructureBuildRangeInfoKHR *const *rr) {
++    if (rn_m4 || !rt_time_on()) return;
++    id<MTLComputePipelineState> pso = rt_check_pso();
++    if (!pso || !rt_c_buf) return;
++    static const uint32_t fsz[6] = {12, 6, 6, 6, 8, 4};
++    id<MTLComputeCommandEncoder> ce = nil;
++    typedef struct { uint32_t *o; uint64_t va; uint32_t tris, fmt; } Ck;
++    Ck *ck = NULL; uint32_t nck = 0, cap = 0;
++    for (uint32_t i = 0; i < n; i++) {
++        RnAccel *dh = (RnAccel *)(uintptr_t)bi[i].dstAccelerationStructure;
++        if (bi[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR || !dh) continue;
++        for (uint32_t g = 0; g < bi[i].geometryCount; g++) {
++            const VkAccelerationStructureGeometryKHR *ge = geom(&bi[i], g);
++            Geo G = geo_of(ge, 0, &rr[i][g]);
++            if (!G.tris) continue;
++            const VkAccelerationStructureGeometryTrianglesDataKHR *t = &ge->geometry.triangles;
++            uint32_t fmt = check_fmt(t->vertexFormat), isz = !G.indexed ? 0 : t->indexType == VK_INDEX_TYPE_UINT16 ? 2 : 4;
++            uint64_t nv = G.indexed ? (uint64_t)t->maxVertex + 1 : (uint64_t)G.tris * 3;
++            uint64_t vend = G.vo + (nv - 1) * G.stride + fsz[fmt], iend = G.indexed ? G.io + (uint64_t)G.tris * 3 * isz : 0;
++            if (vend > G.vb.length || (G.indexed && iend > G.ib.length)) {
++                rt_c_past++;
++                static _Atomic int said; if (said++ < 20)
++                    RN_LOG("rt: input check: the geometry built at 0x%llx reads past its buffer: %u triangles, vertices to %llu of %llu bytes, indices to %llu of %llu\n",
++                           (unsigned long long)dh->va, G.tris, (unsigned long long)vend, (unsigned long long)G.vb.length,
++                           (unsigned long long)iend, (unsigned long long)(G.ib ? G.ib.length : 0));
++                continue;
++            }
++            if (!ce) {
++                ce = (__bridge_transfer id<MTLComputeCommandEncoder>)rn_cb_encoder(cb, RN_ENC_COMPUTE, nil, NULL);
++                rn_order_begin((__bridge void *)ce, RN_ENC_COMPUTE);
++                [ce setComputePipelineState:pso];
++            }
++            uint32_t k = rt_c_next++ % RT_C_SLOTS;
++            uint32_t *o = (uint32_t *)rt_c_buf.contents + k * 8;
++            for (int j = 0; j < 3; j++) { o[j] = 0xffffffffu; o[3 + j] = 0; }
++            o[6] = 0; o[7] = 0;
++            RtCheckP p = {G.vb.gpuAddress + G.vo, G.indexed ? G.ib.gpuAddress + G.io : 0, G.stride, fmt, isz, G.tris, (uint32_t)(nv - 1), 0,
++                          rt_c_buf.gpuAddress + (uint64_t)k * 32};
++            [ce setBytes:&p length:sizeof p atIndex:0];
++            [ce dispatchThreads:MTLSizeMake(G.tris, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++            if (nck == cap) { cap = cap ? cap * 2 : 16; ck = realloc(ck, cap * sizeof *ck); }
++            ck[nck++] = (Ck){o, dh->va, G.tris, fmt};
++        }
++    }
++    if (!ce) return;
++    rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding];
++    [RN_OBJ(id<MTLCommandBuffer>, cb) addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        (void)done;
++        for (uint32_t j = 0; j < nck; j++) check_done(ck[j].o, ck[j].tris, ck[j].fmt, ck[j].va);
++        free(ck);
++    }];
++}
++
+ // ---------------- builds ----------------
+ // one build, refit or copy encoder: Metal 4's is its compute encoder
+ typedef struct { __unsafe_unretained id<MTLAccelerationStructureCommandEncoder> e3; __unsafe_unretained id<MTL4ComputeCommandEncoder> e4; } AsEnc;
+@@ -846,6 +1000,7 @@
+         [ce dispatchThreads:MTLSizeMake(cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+     }
+     if (ce) { rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding]; }
++    rt_check_builds(cb, n, bi, rr);   // (RT_RN_RT_TIME=1: what the bottom-level builds below read)
+ 
+     // then every build, in one encoder
+     id<MTLAccelerationStructureCommandEncoder> ae = (__bridge_transfer id<MTLAccelerationStructureCommandEncoder>)rt_encoder(cb, RN_ENC_ACCEL, NULL, RT_T_BUILD);

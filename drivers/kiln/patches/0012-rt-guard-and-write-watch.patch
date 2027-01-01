@@ -1,0 +1,372 @@
+idtech-metal: the guard and the write watch (MGT)
+
+The guard: a bottom-level build reads its triangles from a copy made just before it, in which a triangle with a
+coordinate that is not a number or past RT_RN_RT_GUARD_LIMIT (1e5) is collapsed onto its first sane vertex.
+Wolfenstein: Youngblood's animated meshes sometimes hold such a vertex after a level change (8 or 12 bytes of a
+vertex overwritten: one at 1e34); its triangles span the world and rays cost 100 to 300 times as much. Each such
+vertex is logged once, with its address and bytes. RT_RN_RT_NOGUARD=1 turns it off; Metal 3 only.
+
+The write watch (RT_RN_RT_WATCH=1): every write the driver makes into the game's buffers is noted (buffer copies,
+fills, updates, image to buffer copies, query results, the buffers each shader may write, by shader hash), and for
+a vertex the guard finds, the writes that covered it or ended just below or began just above it are logged. A write
+past the end of its Vulkan buffer is logged always.
+diff -ru a/src/render/rn_copy.m b/src/render/rn_copy.m
+--- a/src/render/rn_copy.m	2026-12-08 22:29:43
++++ b/src/render/rn_copy.m	2026-12-08 22:30:39
+@@ -5,6 +5,9 @@
+ #include "rn_objects.h"
+ #include "rn_mtl.h"
+ 
++void rn_wr_note(uint32_t kind, uint64_t addr, uint64_t len, uint64_t who);   // rn_rt.m: the write watch
++void rn_wr_past(uint32_t kind, uint64_t off, uint64_t len, uint64_t size, uint64_t who);
++extern int rn_wr_on;
+ static id<MTLBlitCommandEncoder> blit_on(RnCmd *cmd) {
+     if (cmd->enc && cmd->enc_kind == RN_ENC_BLIT) return RN_OBJ(id<MTLBlitCommandEncoder>, cmd->enc);
+     rn_enc_end(cmd);
+@@ -67,6 +70,8 @@
+             if (!b) { bool joined = rn_m4 && cmd->enc && cmd->enc_kind == RN_ENC_BLIT; b = blit_on(cmd); if (joined) rn_enc_barrier(cmd->enc, RN_ENC_BLIT); }
+             rn_sparse_check(sb->mtl, so, r->size, "a copy (source)"); rn_sparse_check(db->mtl, dof, r->size, "a copy (destination)");
+             [b copyFromBuffer:s sourceOffset:so toBuffer:d destinationOffset:dof size:r->size];
++            if (r->dstOffset + r->size > db->size) rn_wr_past(0, r->dstOffset, r->size, db->size, s.gpuAddress + so);
++            if (rn_wr_on) rn_wr_note(0, d.gpuAddress + dof, r->size, s.gpuAddress + so);
+             if (rn_dbg_capturing()) RN_LOG("dump:   copy buffer cmd %p -> buf %p (size 0x%llx) at 0x%llx, 0x%llx bytes\n", (void *)cmd, (void *)db,
+                                            (unsigned long long)db->size, (unsigned long long)r->dstOffset, (unsigned long long)r->size);
+         }
+diff -ru a/src/render/rn_query.m b/src/render/rn_query.m
+--- a/src/render/rn_query.m	2026-12-08 22:29:43
++++ b/src/render/rn_query.m	2026-12-08 22:30:39
+@@ -9,6 +9,9 @@
+ #include "rn_objects.h"
+ #include "rn_mtl.h"
+ 
++void rn_wr_note(uint32_t kind, uint64_t addr, uint64_t len, uint64_t who);   // rn_rt.m: the write watch
++void rn_wr_past(uint32_t kind, uint64_t off, uint64_t len, uint64_t size, uint64_t who);
++extern int rn_wr_on;
+ typedef struct RnQueryPool {
+     VkQueryType type;
+     uint32_t n;
+@@ -93,6 +96,12 @@
+         return;
+     }
+     uint8_t *base = (uint8_t *)dst->mem->map + dst->offset + off;
++    if (count) {
++        uint32_t w = flags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
++        uint64_t len = stride * (count - 1) + w * (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? 2 : 1);
++        if (off + len > dst->size) rn_wr_past(4, off, len, dst->size, first);
++        if (rn_wr_on && dst->mtl) rn_wr_note(4, RN_OBJ(id<MTLBuffer>, dst->mtl).gpuAddress + dst->offset + off, len, (uint64_t)(uintptr_t)p);
++    }
+     void (^copy)(void) = ^{
+         bool b64 = flags & VK_QUERY_RESULT_64_BIT, with_avail = flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+         for (uint32_t i = 0; i < count && first + i < p->n; i++) {
+diff -ru a/src/render/rn_rt.m b/src/render/rn_rt.m
+--- a/src/render/rn_rt.m	2026-12-08 22:14:20
++++ b/src/render/rn_rt.m	2026-12-08 22:32:39
+@@ -220,6 +220,7 @@
+ // the instance check (rt_inst_sample): sums over the sampled top-level builds since the last report
+ static pthread_mutex_t rt_i_mu = PTHREAD_MUTEX_INITIALIZER;
+ static struct { uint64_t samples, inst, hidden, nos, badm, unknown, old, quarter; double overlap, scene, largest; } rt_i;
++static _Atomic uint64_t rt_wr_past[7];   // (the write watch: writes past the end of their buffer, by kind)
+ static double rt_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+ static double rt_last_trace_t, rt_level_prev_end;   // the last trace; when the traces stopped before this run of them
+ // The capture (RT_RN_RT_CAPTURE=1 with RT_RN_RT_TIME=1): every bottom-level build's triangles are kept with its slot (read
+@@ -334,6 +335,13 @@
+     __typeof__(rt_c_worst) ws = rt_c_worst; memset(&rt_c_worst, 0, sizeof rt_c_worst);
+     pthread_mutex_unlock(&rt_c_mu);
+     uint64_t cn = atomic_exchange(&rt_c_nan, 0), ch = atomic_exchange(&rt_c_huge, 0), ci = atomic_exchange(&rt_c_index, 0);
++    { extern uint64_t rn_rt_guard_collapsed(void); static uint64_t was; uint64_t now = rn_rt_guard_collapsed();
++      if (now != was) RN_LOG("rt: guard: %llu triangles with impossible coordinates kept out of builds since the last report\n", (unsigned long long)(now - was));
++      was = now; }
++    { uint64_t p[7]; bool any = false; for (int k = 0; k < 7; k++) any |= (p[k] = rt_wr_past[k]) != 0;
++      if (any) RN_LOG("watch: writes past the end of their buffer so far: copies %llu, fills %llu, updates %llu, image to buffer %llu, "
++                      "query results %llu, shaders %llu, ray tracing shaders %llu\n", (unsigned long long)p[0], (unsigned long long)p[1],
++                      (unsigned long long)p[2], (unsigned long long)p[3], (unsigned long long)p[4], (unsigned long long)p[5], (unsigned long long)p[6]); }
+     if (ck || pa)
+         RN_LOG("rt: input check %s: %llu bottom-level geometries checked, %llu look wrong, %llu read past their buffer; with "
+                "values not numbers %llu, huge %llu, indices past their vertices %llu; the worst: mean edge %.2f of its size %.3g "
+@@ -581,6 +589,9 @@
+ // The Metal descriptor of a build: Metal 4's when m4 (buffers by address range), else Metal 3's (also what the size
+ // query takes). counts: primitives per geometry (the size query), or ranges (a build: the inputs resolved from their
+ // device addresses; inst: a TLAS's converted instances).
++// (the guard, rt_guard_builds) per geometry of the build being described: its triangles' copy in the guard's ring
++typedef struct { __unsafe_unretained id<MTLBuffer> buf; uint64_t off; } RtGov;
++static __thread const RtGov *rt_gov;
+ static id make_desc(bool m4, const VkAccelerationStructureBuildGeometryInfoKHR *bi, const uint32_t *counts,
+                     const VkAccelerationStructureBuildRangeInfoKHR *ranges, id<MTLBuffer> inst) {
+     if (bi->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
+@@ -625,6 +636,11 @@
+                 td.vertexBuffer = resolved ? g.vb : eg; td.vertexBufferOffset = resolved ? g.vo : 0;
+                 if (g.indexed) { td.indexBuffer = resolved ? g.ib : eg; td.indexBufferOffset = resolved ? g.io : 0; }
+                 if (resolved && g.tb) { td.transformationMatrixBuffer = g.tb; td.transformationMatrixBufferOffset = g.to; td.transformationMatrixLayout = MTLMatrixLayoutRowMajor; }
++                if (resolved && rt_gov && rt_gov[i].buf) {   // the guard's copy: float3, three vertices a triangle, in order
++                    td.vertexFormat = MTLAttributeFormatFloat3; td.vertexStride = 12;
++                    td.vertexBuffer = rt_gov[i].buf; td.vertexBufferOffset = rt_gov[i].off;
++                    td.indexBuffer = nil; td.indexBufferOffset = 0;
++                }
+             }
+             [gs addObject:td];
+         }
+@@ -1151,6 +1167,230 @@
+     return true;
+ }
+ 
++// ---------------- the write watch: who wrote where in the game's memory ----------------
++// Every write the driver makes into the game's buffers is noted (RT_RN_RT_WATCH=1): buffer copies, fills, updates,
++// image to buffer copies, query results, and the buffers each shader may write (by shader hash), with the address
++// range, how often and when. When the guard finds a vertex with impossible coordinates, the writes that covered its
++// bytes or ended just below or began just above it are logged: the writer of a stray value (Youngblood: 8 or 12
++// bytes of a vertex overwritten after a level change). A write past the end of its Vulkan buffer is logged always.
++int rn_wr_on;
++__attribute__((constructor)) static void rn_wr_init(void) { const char *v = getenv("RT_RN_RT_WATCH"); rn_wr_on = v && *v && *v != '0'; }
++typedef struct { uint64_t addr, len, who; uint32_t kind, count; double first, last; } RtWr;
++#define RT_WR_N (1u << 20)
++static RtWr *rt_wr; static uint32_t rt_wr_used; static uint64_t rt_wr_lost; static double rt_wr_t0;
++static pthread_mutex_t rt_wr_mu = PTHREAD_MUTEX_INITIALIZER;
++static const char *const rt_wr_kind[] = {"buffer copy", "fill", "update", "image to buffer copy", "query results copy",
++                                         "shader (draw or dispatch)", "shader (ray tracing)"};
++void rn_wr_note(uint32_t kind, uint64_t addr, uint64_t len, uint64_t who) {
++    if (!rn_wr_on || !addr || !len || kind > 6) return;
++    double now = rt_now();
++    uint64_t h = addr * 0x9E3779B97F4A7C15ull ^ len * 0xC2B2AE3D27D4EB4Full ^ who * 0x165667B19E3779F9ull ^ kind;
++    h ^= h >> 29;
++    pthread_mutex_lock(&rt_wr_mu);
++    if (!rt_wr) { rt_wr = calloc(RT_WR_N, sizeof *rt_wr); rt_wr_t0 = now; RN_LOG("watch: on (%u writes can be kept)\n", RT_WR_N * 3 / 4); }
++    bool kept = false;
++    if (rt_wr) for (uint32_t i = 0; i < 64 && !kept; i++) {
++        RtWr *e = &rt_wr[(h + i) & (RT_WR_N - 1)];
++        if (!e->count) { if (rt_wr_used < RT_WR_N * 3 / 4) { *e = (RtWr){addr, len, who, kind, 1, now, now}; rt_wr_used++; kept = true; } break; }
++        if (e->addr == addr && e->len == len && e->who == who && e->kind == kind) { e->count++; e->last = now; kept = true; }
++    }
++    if (!kept) rt_wr_lost++;
++    pthread_mutex_unlock(&rt_wr_mu);
++}
++static _Atomic uint64_t rt_wr_past[7];
++// a write that runs past the end of its Vulkan buffer (into whatever lies after it in that memory)
++void rn_wr_past(uint32_t kind, uint64_t off, uint64_t len, uint64_t size, uint64_t who) {
++    if (kind > 6) return;
++    uint64_t n = atomic_fetch_add(&rt_wr_past[kind], 1);
++    if (n < 10) RN_LOG("watch: a %s writes past the end of its buffer: bytes 0x%llx to 0x%llx of a buffer of 0x%llx bytes (%s 0x%llx)\n",
++                       rt_wr_kind[kind], (unsigned long long)off, (unsigned long long)(off + len), (unsigned long long)size,
++                       kind >= 5 ? "shader" : kind == 0 ? "from" : kind == 3 ? "image" : "value", (unsigned long long)who);
++}
++static void rt_wr_line(const char *what, const RtWr *e, uint64_t a) {
++    RN_LOG("watch:   %s: %s, %s 0x%llx: bytes %+lld to %+lld from the vertex, %u times, first at %.1f s, last at %.1f s\n", what,
++           rt_wr_kind[e->kind], e->kind >= 5 ? "shader" : e->kind == 0 ? "from" : e->kind == 3 ? "image" : "value", (unsigned long long)e->who,
++           (long long)(e->addr - a), (long long)(e->addr + e->len - a), e->count, e->first - rt_wr_t0, e->last - rt_wr_t0);
++}
++// one vertex the guard found: its address, bytes, and the writes noted around it
++static void rt_wr_report(uint64_t a, const uint32_t *e) {
++    float f[3]; memcpy(f, e + 2, 12);
++    RN_LOG("watch: a vertex with impossible coordinates at 0x%llx (bits %08x %08x %08x: %g %g %g; format %u, stride %u, %s memory; "
++           "triangle %u of %u)%s\n", (unsigned long long)a, e[2], e[3], e[4], f[0], f[1], f[2], (e[5] >> 8) & 0xff, e[5] >> 16,
++           e[5] & 1 ? "CPU-visible" : "GPU-only", e[6], e[7], rn_wr_on ? "" : "; RT_RN_RT_WATCH=1 logs who wrote there");
++    if (!rn_wr_on || !rt_wr) return;
++    enum { WO = 24, WB = 4, WA = 2 };
++    RtWr over[WO], below[WB], above[WA]; uint32_t no = 0, nb = 0, na = 0, more = 0;
++    pthread_mutex_lock(&rt_wr_mu);
++    for (uint32_t i = 0; i < RT_WR_N; i++) {
++        const RtWr *w = &rt_wr[i];
++        if (!w->count) continue;
++        uint64_t end = w->addr + w->len;
++        if (w->addr <= a + 11 && end > a) { if (no < WO) over[no++] = *w; else more++; }
++        else if (end <= a && a - end < (1u << 20)) {   // the nearest ends below: keep the WB highest ends
++            if (nb < WB) below[nb++] = *w; else if (end > below[WB - 1].addr + below[WB - 1].len) below[WB - 1] = *w; else continue;
++            uint32_t k = nb - 1;
++            for (; k > 0 && below[k - 1].addr + below[k - 1].len < below[k].addr + below[k].len; k--) { RtWr t = below[k]; below[k] = below[k - 1]; below[k - 1] = t; }
++        } else if (w->addr > a + 11 && w->addr - a < (64u << 10)) {
++            if (na < WA) above[na++] = *w; else if (w->addr < above[WA - 1].addr) above[WA - 1] = *w; else continue;
++            uint32_t k = na - 1;
++            for (; k > 0 && above[k - 1].addr > above[k].addr; k--) { RtWr t = above[k]; above[k] = above[k - 1]; above[k - 1] = t; }
++        }
++    }
++    uint32_t used = rt_wr_used; uint64_t lost = rt_wr_lost; double now = rt_now() - rt_wr_t0;
++    pthread_mutex_unlock(&rt_wr_mu);
++    RN_LOG("watch:   now at %.1f s; %u writes noted, %llu not kept (table full); %u covered its bytes%s\n", now, used,
++           (unsigned long long)lost, no + more, more ? " (the first 24 shown)" : "");
++    for (uint32_t i = 0; i < no; i++) rt_wr_line("covered it", &over[i], a);
++    for (uint32_t i = 0; i < nb; i++) rt_wr_line("ended below", &below[i], a);
++    for (uint32_t i = 0; i < na; i++) rt_wr_line("began above", &above[i], a);
++}
++// the guard's hits since the last read (a command buffer with guard passes has completed): each address once
++static id<MTLBuffer> rt_guard_hits;
++static void rt_guard_hits_read(void) {
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    static uint64_t seen[1024]; static uint32_t nseen, reported;
++    if (!rt_guard_hits) return;
++    pthread_mutex_lock(&mu);
++    uint32_t *h = rt_guard_hits.contents, n = MIN(h[0], 256u);
++    for (uint32_t i = 0; i < n; i++) {
++        const uint32_t *e = h + 4 + 8 * i;
++        uint64_t a = e[0] | (uint64_t)e[1] << 32;
++        bool old = false;
++        for (uint32_t k = 0; k < nseen && !old; k++) old = seen[k] == a;
++        if (old) continue;
++        if (nseen < 1024) seen[nseen++] = a;
++        if (reported++ < 64) rt_wr_report(a, e);
++    }
++    h[0] = 0;   // (a pass still running may add to it meanwhile: such a hit is read next time or lost)
++    pthread_mutex_unlock(&mu);
++}
++
++// ---------------- the guard: no triangle with impossible coordinates in a build ----------------
++// A bottom-level build reads its triangles from a copy the guard pass makes just before it (decoded to float3, three
++// vertices a triangle, in the same order: primitive and geometry indices stay), in which a triangle with a coordinate
++// that is not a number or past RT_RN_RT_GUARD_LIMIT (1e5) is collapsed onto its first sane vertex. Youngblood's
++// animated meshes sometimes have such a vertex after a level change (one at 1e34 in 8586 triangles): its triangles
++// span the world, every ray walks into that mesh, and rays cost 100 to 300 times as much (tests/vulkan/idm/rt_replay.m
++// on captures; collapsing the 8 such triangles of a slow scene made it as fast as a fast one). RT_RN_RT_NOGUARD=1
++// turns it off. Metal 3 only.
++static const char RT_GUARD_SRC[] = R"(#include <metal_stdlib>
++using namespace metal;
++struct G { ulong vb, ib; uint stride, fmt, isz, tris; float limit; uint shared; ulong out, count, hits; };
++static float3 vtx(constant G& p, uint i) {
++    device const uchar* b = reinterpret_cast<device const uchar*>(p.vb) + ulong(i) * p.stride;
++    switch (p.fmt) {
++    case 1: { device const half* h = (device const half*)b; return float3(h[0], h[1], h[2]); }
++    case 2: { device const short* s = (device const short*)b; return max(float3(s[0], s[1], s[2]) / 32767.0f, float3(-1.0f)); }
++    case 3: { device const ushort* s = (device const ushort*)b; return float3(s[0], s[1], s[2]) / 65535.0f; }
++    case 4: { device const float* f = (device const float*)b; return float3(f[0], f[1], 0.0f); }
++    case 5: { device const half* h = (device const half*)b; return float3(h[0], h[1], 0.0f); }
++    default: { device const float* f = (device const float*)b; return float3(f[0], f[1], f[2]); }
++    }
++}
++kernel void rt_guard(constant G& p [[buffer(0)]], uint t [[thread_position_in_grid]]) {
++    uint n = 0;
++    if (t < p.tris) {
++        float3 v[3]; int good = -1; bool bad = false;
++        for (uint k = 0; k < 3; k++) {
++            uint j = 3u * t + k, ix = j;
++            if (p.isz == 2u) ix = uint(reinterpret_cast<device const ushort*>(p.ib)[j]);
++            else if (p.isz == 4u) ix = reinterpret_cast<device const uint*>(p.ib)[j];
++            v[k] = vtx(p, ix);
++            bool ok = all(isfinite(v[k])) && all(abs(v[k]) <= float3(p.limit));
++            if (!ok && p.hits != 0) {   // where it is, and its bytes (rt_guard_hits_read)
++                uint h = atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(p.hits), 1u, memory_order_relaxed);
++                if (h < 256u) {
++                    device uint* e = reinterpret_cast<device uint*>(p.hits) + 4u + 8u * h;
++                    ulong a = p.vb + ulong(ix) * p.stride;
++                    device const uchar* r = reinterpret_cast<device const uchar*>(a);
++                    e[0] = uint(a); e[1] = uint(a >> 32);
++                    for (uint w = 0; w < 3u; w++) e[2u + w] = uint(r[4u * w]) | uint(r[4u * w + 1u]) << 8 | uint(r[4u * w + 2u]) << 16 | uint(r[4u * w + 3u]) << 24;
++                    e[5] = p.shared | p.fmt << 8 | p.stride << 16; e[6] = t; e[7] = p.tris;
++                }
++            }
++            if (ok && good < 0) good = int(k);
++            bad = bad || !ok;
++        }
++        if (bad) { float3 g = good >= 0 ? v[good] : float3(0.0f); v[0] = v[1] = v[2] = g; n = 1u; }
++        device float* o = reinterpret_cast<device float*>(p.out) + 9u * t;
++        for (uint k = 0; k < 3; k++) { o[3u * k] = v[k].x; o[3u * k + 1u] = v[k].y; o[3u * k + 2u] = v[k].z; }
++    }
++    n = simd_sum(n);
++    if (simd_is_first() && n) atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(p.count), n, memory_order_relaxed);
++}
++)";
++typedef struct { uint64_t vb, ib; uint32_t stride, fmt, isz, tris; float limit; uint32_t shared; uint64_t out, count, hits; } RtGuardP;
++#define RT_GUARD_RING (256ull << 20)
++static id<MTLBuffer> rt_guard_ring, rt_guard_count;
++static uint64_t rt_guard_head;
++static pthread_mutex_t rt_guard_mu = PTHREAD_MUTEX_INITIALIZER;
++static id<MTLComputePipelineState> rt_guard_pso(void) {
++    static id<MTLComputePipelineState> p; static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        if (getenv("RT_RN_RT_NOGUARD") || rn_m4) { RN_LOG("rt: guard off%s\n", rn_m4 ? " (Metal 4)" : ""); return; }
++        NSError *err = nil;
++        id<MTLLibrary> lib = [dev() newLibraryWithSource:@(RT_GUARD_SRC) options:nil error:&err];
++        id<MTLFunction> f = [lib newFunctionWithName:@"rt_guard"];
++        p = f ? [dev() newComputePipelineStateWithFunction:f error:&err] : nil;
++        rt_guard_ring = [dev() newBufferWithLength:RT_GUARD_RING options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
++        rt_guard_count = [dev() newBufferWithLength:16 options:MTLResourceStorageModeShared];
++        rt_guard_hits = [dev() newBufferWithLength:16 + 256 * 32 options:MTLResourceStorageModeShared];
++        if (!p || !rt_guard_ring || !rt_guard_count || !rt_guard_hits) { RN_LOG("rt: guard not made: %s\n", err ? err.localizedDescription.UTF8String : "no memory"); p = nil; return; }
++        rn_resident((__bridge void *)rt_guard_ring, true); rn_resident((__bridge void *)rt_guard_count, true);
++        rn_resident((__bridge void *)rt_guard_hits, true); rn_resident_commit();
++    });
++    return p;
++}
++static float rt_guard_limit(void) {
++    static float l = -1; if (l < 0) { const char *v = getenv("RT_RN_RT_GUARD_LIMIT"); l = v && atof(v) > 0 ? (float)atof(v) : 1e5f; }
++    return l;
++}
++uint64_t rn_rt_guard_collapsed(void) { return rt_guard_count ? *(uint32_t *)rt_guard_count.contents : 0; }
++// the copies of every bottom-level geometry of the call (a compute pass in cb before the builds); per build i its
++// geometries' entries from (*start)[i]. NULL: none (off, Metal 4, nothing to copy).
++static RtGov *rt_guard_builds(void *cb, uint32_t n, const VkAccelerationStructureBuildGeometryInfoKHR *bi,
++                              const VkAccelerationStructureBuildRangeInfoKHR *const *rr, uint32_t **start) {
++    id<MTLComputePipelineState> pso = rt_guard_pso();
++    if (!pso) return NULL;
++    uint32_t total = 0; for (uint32_t i = 0; i < n; i++) if (bi[i].type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) total += bi[i].geometryCount;
++    if (!total) return NULL;
++    RtGov *gov = calloc(total, sizeof *gov); uint32_t *st = calloc(n, sizeof *st);
++    id<MTLComputeCommandEncoder> ce = nil; uint32_t at = 0;
++    for (uint32_t i = 0; i < n; i++) {
++        st[i] = at;
++        if (bi[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) continue;
++        for (uint32_t g = 0; g < bi[i].geometryCount; g++, at++) {
++            const VkAccelerationStructureGeometryKHR *ge = geom(&bi[i], g);
++            Geo G = geo_of(ge, 0, &rr[i][g]);
++            if (!G.tris) continue;
++            uint64_t bytes = (uint64_t)G.tris * 36;
++            if (bytes > RT_GUARD_RING / 4) { static int said; if (said++ < 5) RN_LOG("rt: guard: a geometry of %u triangles is too large for it (built as is)\n", G.tris); continue; }
++            pthread_mutex_lock(&rt_guard_mu);
++            if (rt_guard_head + bytes > RT_GUARD_RING) rt_guard_head = 0;
++            uint64_t off = rt_guard_head; rt_guard_head += (bytes + 255) & ~255ull;
++            pthread_mutex_unlock(&rt_guard_mu);
++            const VkAccelerationStructureGeometryTrianglesDataKHR *t = &ge->geometry.triangles;
++            RtGuardP p = {G.vb.gpuAddress + G.vo, G.indexed ? G.ib.gpuAddress + G.io : 0, G.stride, check_fmt(t->vertexFormat),
++                          !G.indexed ? 0 : t->indexType == VK_INDEX_TYPE_UINT16 ? 2 : 4, G.tris, rt_guard_limit(),
++                          G.vb.storageMode == MTLStorageModeShared, rt_guard_ring.gpuAddress + off, rt_guard_count.gpuAddress,
++                          rt_guard_hits.gpuAddress};
++            if (!ce) {
++                ce = (__bridge_transfer id<MTLComputeCommandEncoder>)rn_cb_encoder(cb, RN_ENC_COMPUTE, nil, NULL);
++                rn_order_begin((__bridge void *)ce, RN_ENC_COMPUTE);
++                [ce setComputePipelineState:pso];
++            }
++            [ce setBytes:&p length:sizeof p atIndex:0];
++            [ce dispatchThreads:MTLSizeMake(G.tris, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++            gov[at] = (RtGov){rt_guard_ring, off};
++        }
++    }
++    if (ce) { rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding]; }
++    else { free(gov); free(st); return NULL; }
++    rn_cb_done(cb, ^(double t0, double t1, NSError *err) { rt_guard_hits_read(); });
++    *start = st;
++    return gov;
++}
++
+ void I_vulkan_1_dll_vkCmdBuildAccelerationStructuresKHR(CPU *c) {
+     RnCmd *cmd = PTR(A0);
+     uint32_t n = (uint32_t)A1;
+@@ -1211,6 +1451,7 @@
+     }
+     if (ce) { rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding]; }
+     rt_check_builds(cb, n, bi, rr);   // (RT_RN_RT_TIME=1: what the bottom-level builds below read)
++    uint32_t *gstart = NULL; RtGov *gov = rt_guard_builds(cb, n, bi, rr, &gstart);   // (what they read instead)
+ 
+     // then every build, in one encoder
+     id<MTLAccelerationStructureCommandEncoder> ae = (__bridge_transfer id<MTLAccelerationStructureCommandEncoder>)rt_encoder(cb, RN_ENC_ACCEL, NULL, RT_T_BUILD);
+@@ -1229,7 +1470,9 @@
+         bool top = bi[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+         pthread_mutex_lock(&rt_mu);
+         RtSlot *D = dh->slot, *S = sh ? sh->slot : NULL;
++        rt_gov = gov && !top ? gov + gstart[i] : NULL;
+         id d = top && !D->inst ? nil : make_desc(rn_m4, &bi[i], NULL, rr[i], top ? RN_OBJ(id<MTLBuffer>, D->inst) : nil);
++        rt_gov = NULL;
+         if (!d) { pthread_mutex_unlock(&rt_mu); continue; }
+         MTLAccelerationStructureSizes sz = [dev() accelerationStructureSizesWithDescriptor:d];
+         uint64_t shape = rt_shape(&bi[i], rr[i]);
+@@ -1280,6 +1523,7 @@
+     }
+     rn_order_end((__bridge void *)ae, RN_ENC_ACCEL);
+     [ae endEncoding];
++    free(gov); free(gstart);
+     }
+     static uint64_t last;
+     if (builds + refits - last >= 20000 || (!last && builds)) {
+@@ -1288,6 +1532,7 @@
+         RN_LOG("rt: %llu builds (%llu TLAS), %llu refits; %u addresses hold a structure (%.1f MB, scratch %.1f MB, %llu regrown; %llu compacted, %.1f MB saved); instances since: %u resolved, %u of no structure\n",
+                (unsigned long long)builds, (unsigned long long)tlas_builds, (unsigned long long)refits, nslot, as_bytes / 1048576.0, scratch_bytes / 1048576.0,
+                (unsigned long long)regrown, (unsigned long long)compacted, compact_saved / 1048576.0, sv[0], sv[1]);
++        RN_LOG("rt: guard: %llu triangles with impossible coordinates kept out of builds so far\n", (unsigned long long)rn_rt_guard_collapsed());
+         sv[0] = sv[1] = 0;
+         // where the structures' memory is: by kind, and how much of it the last build there does not need
+         uint64_t n[5] = {0}, by[5] = {0}, slack = 0;   // 0 TLAS / no address, 1 updatable, 2 compacted, 3 left as is, 4 waiting

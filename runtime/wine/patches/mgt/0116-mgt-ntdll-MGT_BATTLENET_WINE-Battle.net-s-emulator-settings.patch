@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 16 Dec 2026 18:00:00 +0300
+Subject: [PATCH] mgt ntdll: MGT_BATTLENET_WINE, Battle.net's emulator settings
+
+With MGT_BATTLENET_WINE=1 (MGT Launcher sets it for Battle.net's setup, with Battle.net's own emulator in front of the
+DLL path) two things Battle.net's own Wine did (its pack patches 0007 and 0010):
+- a 64-bit program has the protected-code settings off when MGT_FEX_PROTECTED_CODE is not set, as Battle.net's
+  emulator does (Blizzard's games do not get past their loader with them on); a 32-bit program keeps them on;
+- the emulator's code buffers stay MAP_JIT also when those settings are off: Battle.net's emulator switches them between
+  writing and running (FEX trial patch 0002). Without that, each page FEX writes code into flips between writable and
+  executable, a fault each time.
+Without the variable nothing changes.
+---
+ dlls/ntdll/unix/virtual.c | 27 +++++++++++++++++++++++----
+ 1 file changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index f9d96c5..cafbd7c 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -293,15 +293,31 @@ static inline BOOL is_write_exec_fault( const void *addr, BYTE vprot )
+     return needs_force_exec( addr ) && (vprot & VPROT_READ); /* forced exec */
+ }
+ 
++/* MGT_BATTLENET_WINE=1: what Battle.net's own Wine did, for every program in Battle.net's setup (MGT Launcher sets
++ * it there, with Battle.net's own emulator in front of the DLL path). Nothing changes without it. */
++static BOOL mgt_battlenet_wine(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *env = getenv( "MGT_BATTLENET_WINE" );
++        on = env && !strcmp( env, "1" );
++    }
++    return on;
++}
++
+ /* Settings for programs that rewrite their own code, on unless MGT_FEX_PROTECTED_CODE=0 (the emulator reads the same
+- * switch): MAP_JIT code buffers for the emulator (below) and the direct continue (signal_arm64.c). */
++ * switch): MAP_JIT code buffers for the emulator (below) and the direct continue (signal_arm64.c).
++ * With MGT_BATTLENET_WINE=1 a 64-bit program has them off when the variable is not set, as Battle.net's emulator does
++ * (Blizzard's games do not start with them on); a 32-bit program, Battle.net itself, keeps them on. */
+ BOOL mgt_protected_code_enabled(void)
+ {
+     static int enabled = -1;
+     if (enabled < 0)
+     {
+         const char *env = getenv( "MGT_FEX_PROTECTED_CODE" );
+-        enabled = !(env && !strcmp( env, "0" ));
++        if (env) enabled = strcmp( env, "0" ) != 0;
++        else enabled = mgt_battlenet_wine() ? is_wow64() : TRUE;
+     }
+     return enabled;
+ }
+@@ -5317,8 +5333,11 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+                                        align ? align - 1 : granularity_mask, TRUE );
+ 
+ #ifdef __APPLE__
+-            /* mapped without execute: the protection pass below remaps it MAP_JIT (remap_jit) */
+-            if (status == STATUS_SUCCESS && write_exec_disallowed && mgt_protected_code_enabled() &&
++            /* mapped without execute: the protection pass below remaps it MAP_JIT (remap_jit). With
++             * MGT_BATTLENET_WINE=1 the emulator's code buffers stay MAP_JIT also when the protected-code settings are
++             * off: Battle.net's emulator switches them between writing and running itself. */
++            if (status == STATUS_SUCCESS && write_exec_disallowed &&
++                (mgt_protected_code_enabled() || mgt_battlenet_wine()) &&
+                 (attributes & MEM_EXTENDED_PARAMETER_EC_CODE) && (vprot & VPROT_EXEC) && (vprot & VPROT_WRITE) &&
+                 (type & MEM_COMMIT))
+                 view->protect |= VPROT_MAPJIT;

@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: ARM64EC: ProcessInstrumentationCallback is called
+
+NtSetInformationProcess took the callback and never called it. Windows, and Wine on x86-64, go through it for each
+exception and each system call that returns to x64 code, with the address the thread would have gone on at in r10.
+x64 callbacks only. Without one nothing changes but a test of a pointer.
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -100,6 +100,8 @@ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX] = { [PF_AVX_IN
+ 
+ static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
+ extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
++void *mgt_instrumentation_callback = NULL;
++extern void KiUserExceptionDispatcher_callback(void) asm("mgt_enter_x64_exception_callback");  /* signal_x86_64.c */
+ extern void KiUserExceptionDispatcher_enter(void) asm("mgt_enter_x64_exception_dispatcher");  /* signal_x86_64.c */
+ 
+ /* (Highball 0027's union ARM64EC_NT_XCONTEXT, init_x64_xcontext and context_arm_to_x64_ex: replaced by 11.22's
+@@ -631,7 +633,7 @@ DEFINE_SYSCALL(NtSetInformationFile, (HANDLE handle, IO_STATUS_BLOCK *io, void *
+ DEFINE_SYSCALL(NtSetInformationJobObject, (HANDLE handle, JOBOBJECTINFOCLASS class, void *info, ULONG len))
+ DEFINE_SYSCALL(NtSetInformationKey, (HANDLE key, int class, void *info, ULONG length))
+ DEFINE_SYSCALL(NtSetInformationObject, (HANDLE handle, OBJECT_INFORMATION_CLASS info_class, void *ptr, ULONG len))
+-DEFINE_SYSCALL(NtSetInformationProcess, (HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size))
++DEFINE_WRAPPED_SYSCALL(NtSetInformationProcess, (HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size))
+ DEFINE_SYSCALL(NtSetInformationThread, (HANDLE handle, THREADINFOCLASS class, const void *data, ULONG length))
+ DEFINE_SYSCALL(NtSetInformationToken, (HANDLE token, TOKEN_INFORMATION_CLASS class, void *info, ULONG length))
+ DEFINE_SYSCALL(NtSetInformationVirtualMemory, (HANDLE process, VIRTUAL_MEMORY_INFORMATION_CLASS info_class, ULONG_PTR count, PMEMORY_RANGE_ENTRY addresses, PVOID ptr, ULONG size))
+@@ -776,6 +778,20 @@ static void set_kept_x64_debug_registers( const ARM64_NT_CONTEXT *arm_ctx )
+     syscall_NtSetContextThread( GetCurrentThread(), &debug );
+ }
+ 
++NTSTATUS SYSCALL_API NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size )
++{
++    NTSTATUS status = syscall_NtSetInformationProcess( handle, class, info, size );
++
++    if (!status && class == ProcessInstrumentationCallback && RtlIsCurrentProcess( handle ))
++    {
++        void *callback = size >= sizeof(PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION)
++                         ? ((PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION *)info)->Callback : *(void **)info;
++        if (callback && RtlIsEcCode( (ULONG_PTR)callback )) callback = NULL;  /* x64 code only */
++        InterlockedExchangePointer( &mgt_instrumentation_callback, callback );
++    }
++    return status;
++}
++
+ NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
+ {
+     ARM64_NT_CONTEXT arm_ctx;
+@@ -2471,6 +2487,11 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
+         pResetToConsistentState( rec, &context->c.AMD64_Context, arm_ctx );
+         if (!pGuestProtection) fix_x64_exception( rec, &context->c.AMD64_Context, code );
+     }
++    if (mgt_instrumentation_callback)
++    {
++        init_x64_exception_frame( rec, context );
++        return KiUserExceptionDispatcher_callback;
++    }
+     /* call x64 dispatcher if the thunk or the function pointer was modified */
+     if (pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
+                                              sizeof(KiUserExceptionDispatcher_orig) ))
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -150,6 +150,7 @@ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+                    ".seh_endprologue\n\t"
+                    "pushfq\n\t"                 /* INT 2E does not save flags in R11 */
+                    "pushq %r11\n\t"
++                   "pushq mgt_instrumentation_callback(%rip)\n\t"  /* only one set before the call sees its return */
+                    "leaq .Larm64ec_syscall_args(%rip),%r11\n\t"
+                    "movzwl (%r11,%rax,2),%r10d\n\t"
+                    "subq $0x20,%r10\n\t"        /* first four arguments are in registers */
+@@ -168,6 +169,14 @@ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+                    "callq *(%r10,%rax,8)\n\t"
+                    "movq -16(%rbp),%r11\n\t"
+                    "movq 8(%rbp),%rcx\n\t"      /* architectural SYSCALL return address */
++                   "cmpq $0,-24(%rbp)\n\t"
++                   "je 4f\n\t"
++                   "movq mgt_instrumentation_callback(%rip),%r10\n\t"
++                   "testq %r10,%r10\n\t"
++                   "jz 4f\n\t"
++                   "xchgq %r10,%rcx\n\t"        /* r10 = return address, rcx = rip = callback */
++                   "movq %rcx,8(%rbp)\n"
++                   "4:\t"
+                    "pushq -8(%rbp)\n\t"
+                    "popfq\n\t"
+                    "movq %rbp,%rsp\n\t"
+@@ -201,6 +210,14 @@ __ASM_GLOBAL_FUNC( "EXP+#KiUserExceptionDispatcher",
+                    "call \"#dispatch_exception\"\n\t"
+                    "int3" )
+ 
++__ASM_GLOBAL_FUNC( mgt_enter_x64_exception_callback,
++                   "leaq 8(%rsp),%rsp\n\t"
++                   "leaq \"EXP+#KiUserExceptionDispatcher\"(%rip),%r10\n\t"
++                   "movq mgt_instrumentation_callback(%rip),%rcx\n\t"
++                   "testq %rcx,%rcx\n\t"
++                   "cmovzq %r10,%rcx\n\t"
++                   "jmp *%rcx" )
++
+ /* the emulator enters x64 code with a return address on the stack, the dispatcher has none */
+ __ASM_GLOBAL_FUNC( mgt_enter_x64_exception_dispatcher,
+                    "lea 8(%rsp),%rsp\n\t"

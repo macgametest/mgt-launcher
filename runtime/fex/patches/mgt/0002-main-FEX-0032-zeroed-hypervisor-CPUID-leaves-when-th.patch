@@ -1,0 +1,36 @@
+Subject: 0002-main-FEX-0032-zeroed-hypervisor-CPUID-leaves-when-th.patch
+
+0002-main-FEX-0032-zeroed-hypervisor-CPUID-leaves-when-th.patch
+
+Decision: reworked (context refit: main's 4000_0001h has sub-leaves up to 10 with the ARM ID registers, 505d2502eb; they are zeroed too while the bit is hidden)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/FEXCore/Source/Interface/Core/CPUID.cpp b/FEXCore/Source/Interface/Core/CPUID.cpp
+index a7b5f1e0c8..c1744ab870 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.cpp
++++ b/FEXCore/Source/Interface/Core/CPUID.cpp
+@@ -1234,6 +1234,12 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_28h(uint32_t Leaf) const {
+ // Hypervisor CPUID information leaf
+ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_4000_0000h(uint32_t Leaf) const {
+   FEXCore::CPUID::FunctionResults Res {};
++  // With the hypervisor bit hidden (HideHypervisorBit), there is no hypervisor leaf either: protectors that read
++  // 4000_0000h find FEXIFEXIEMU and refuse to run, as in a VM (Age of Empires II: Definitive Edition quit before
++  // its menu). Zero, as Rosetta 2 and a CPU without a hypervisor answer.
++  if (HideHypervisorBit()) {
++    return Res;
++  }
+   // Maximum supported hypervisor leafs
+   // We only expose the information leaf
+   //
+@@ -1259,6 +1265,9 @@ static_assert(GitString.size() < 32);
+ // Hypervisor CPUID information leaf
+ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_4000_0001h(uint32_t Leaf) const {
+   FEXCore::CPUID::FunctionResults Res {};
++  if (HideHypervisorBit()) {
++    return Res;
++  }
+   constexpr uint32_t MaximumSubLeafNumber = 11;
+   if (Leaf == 0) {
+     // EAX[3:0] Is the host architecture that FEX is running under

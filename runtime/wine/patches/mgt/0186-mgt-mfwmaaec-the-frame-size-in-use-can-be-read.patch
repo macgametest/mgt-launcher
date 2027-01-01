@@ -1,0 +1,20 @@
+mfwmaaec: the frame size in use can be read once capture runs
+
+Windows: after the first AllocateStreamingResources or ProcessOutput, MFPKEY_WMAAECMA_FEATR_FRAME_SIZE gives the frame
+size in use, also when the caller never set one. Wine picked a size but went on giving back the 0 of "choose yourself";
+a game that divides by it ends with a division by zero (Wolfenstein: Youngblood with Voice Chat on).
+
+
+diff --git a/dlls/mfwmaaec/mfwmaaec.c b/dlls/mfwmaaec/mfwmaaec.c
+--- a/dlls/mfwmaaec/mfwmaaec.c
++++ b/dlls/mfwmaaec/mfwmaaec.c
+@@ -1021,6 +1021,9 @@
+                 break;
+             case VT_I4:
+                 value->lVal = *(unsigned int *)((char *)aaec + property_def[i].offset);
++                /* Once capture runs, the frame size is the one in use, also when the caller left the choice to us (0). */
++                if (aaec->ac && IsEqualPropertyKey(*key, MFPKEY_WMAAECMA_FEATR_FRAME_SIZE))
++                    value->lVal = aaec->frame_length;
+                 break;
+             default:
+                 ERR("Unknown vt %d.\n", property_def[i].vt);

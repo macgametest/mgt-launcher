@@ -1,0 +1,283 @@
+From fe1b6f3d52352c66b9a13360373e08be855834e1 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:04 +0300
+Subject: [PATCH 09/80] main Wine
+ 1008-winegstreamer-Add-VP8-VP9-HEVC-and-AV1-decoder-transforms
+
+Carried unchanged from our earlier Wine series, patch 1008-winegstreamer-Add-VP8-VP9-HEVC-and-AV1-decoder-transforms.patch.
+---
+ dlls/winegstreamer/gst_private.h             |  6 ++
+ dlls/winegstreamer/main.c                    |  4 +-
+ dlls/winegstreamer/mfplat.c                  | 51 +++++++++++++++
+ dlls/winegstreamer/video_decoder.c           | 69 ++++++++++++++++++++
+ dlls/winegstreamer/wg_media_type.c           | 25 +++++++
+ dlls/winegstreamer/winegstreamer_classes.idl | 24 +++++++
+ 6 files changed, 178 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winegstreamer/gst_private.h b/dlls/winegstreamer/gst_private.h
+index 71ef1798..7d87c89e 100644
+--- a/dlls/winegstreamer/gst_private.h
++++ b/dlls/winegstreamer/gst_private.h
+@@ -181,6 +181,12 @@ bool wg_video_format_is_rgb(enum wg_video_format format);
+ 
+ HRESULT aac_decoder_create(REFIID riid, void **ret);
+ HRESULT h264_decoder_create(REFIID riid, void **ret);
++HRESULT vp8_decoder_create(REFIID riid, void **out);
++HRESULT vp9_decoder_create(REFIID riid, void **out);
++HRESULT hevc_decoder_create(REFIID riid, void **out);
++HRESULT av1_decoder_create(REFIID riid, void **out);
++HRESULT mfplat_register_decoders(void);
++void mfplat_unregister_decoders(void);
+ HRESULT h264_encoder_create(REFIID riid, void **ret);
+ 
+ extern const GUID MFAudioFormat_RAW_AAC;
+diff --git a/dlls/winegstreamer/main.c b/dlls/winegstreamer/main.c
+index 374a9bf3..5f598d32 100644
+--- a/dlls/winegstreamer/main.c
++++ b/dlls/winegstreamer/main.c
+@@ -1117,7 +1117,7 @@ HRESULT WINAPI DllRegisterServer(void)
+ 
+     IFilterMapper2_Release(mapper);
+ 
+-    return S_OK;
++    return mfplat_register_decoders();
+ }
+ 
+ HRESULT WINAPI DllUnregisterServer(void)
+@@ -1127,6 +1127,8 @@ HRESULT WINAPI DllUnregisterServer(void)
+ 
+     TRACE(".\n");
+ 
++    mfplat_unregister_decoders();
++
+     if (FAILED(hr = __wine_unregister_resources()))
+         return hr;
+ 
+diff --git a/dlls/winegstreamer/mfplat.c b/dlls/winegstreamer/mfplat.c
+index 65a10791..af08a319 100644
+--- a/dlls/winegstreamer/mfplat.c
++++ b/dlls/winegstreamer/mfplat.c
+@@ -123,6 +123,10 @@ static const IClassFactoryVtbl class_factory_vtbl =
+ static const GUID CLSID_GStreamerByteStreamHandler = {0x317df618, 0x5e5a, 0x468a, {0x9f, 0x15, 0xd8, 0x27, 0xa9, 0xa0, 0x81, 0x62}};
+ static const GUID CLSID_wg_aac_decoder = {0xe7889a8a,0x2083,0x4844,{0x83,0x70,0x5e,0xe3,0x49,0xb1,0x45,0x03}};
+ static const GUID CLSID_wg_h264_decoder = {0x1f1e273d,0x12c0,0x4b3a,{0x8e,0x9b,0x19,0x33,0xc2,0x49,0x8a,0xea}};
++static const GUID CLSID_wg_vp8_decoder = {0x3a7c1d52,0x8e0b,0x4f61,{0x9c,0x2a,0x5d,0x17,0xe4,0xb0,0x6a,0x31}};
++static const GUID CLSID_wg_vp9_decoder = {0x9f4b6e18,0x2c7d,0x4a35,{0xb0,0xe1,0x7c,0x83,0xd2,0xf9,0xa6,0x40}};
++static const GUID CLSID_wg_hevc_decoder = {0xc15e8a07,0x6d3f,0x4b92,{0x8a,0x14,0xe2,0x07,0x6b,0xd3,0xf1,0x58}};
++static const GUID CLSID_wg_av1_decoder = {0x6b2d9f43,0x1a8c,0x4e70,{0x92,0xd5,0x38,0xf1,0xc7,0x0a,0xe4,0xb2}};
+ static const GUID CLSID_wg_h264_encoder = {0x6c34de69,0x4670,0x46cd,{0x8c,0xb4,0x1f,0x2f,0xa1,0xdf,0xfb,0x65}};
+ 
+ static const struct class_object
+@@ -135,9 +139,56 @@ class_objects[] =
+     { &CLSID_GStreamerByteStreamHandler, &gstreamer_byte_stream_handler_create },
+     { &CLSID_wg_aac_decoder, &aac_decoder_create },
+     { &CLSID_wg_h264_decoder, &h264_decoder_create },
++    { &CLSID_wg_vp8_decoder, &vp8_decoder_create },
++    { &CLSID_wg_vp9_decoder, &vp9_decoder_create },
++    { &CLSID_wg_hevc_decoder, &hevc_decoder_create },
++    { &CLSID_wg_av1_decoder, &av1_decoder_create },
+     { &CLSID_wg_h264_encoder, &h264_encoder_create },
+ };
+ 
++/* So MFTEnum and MFTEnumEx find a decoder for these, as they do on Windows with the Store extensions. */
++HRESULT mfplat_register_decoders(void)
++{
++    MFT_REGISTER_TYPE_INFO vp8[] = {{MFMediaType_Video, MFVideoFormat_VP80}};
++    MFT_REGISTER_TYPE_INFO vp9[] = {{MFMediaType_Video, MFVideoFormat_VP90}};
++    MFT_REGISTER_TYPE_INFO hevc[] =
++    {
++        {MFMediaType_Video, MFVideoFormat_HEVC},
++        {MFMediaType_Video, MFVideoFormat_HEVC_ES},
++        {MFMediaType_Video, MFVideoFormat_H265},
++    };
++    MFT_REGISTER_TYPE_INFO av1[] = {{MFMediaType_Video, MFVideoFormat_AV1}};
++    MFT_REGISTER_TYPE_INFO outputs[] =
++    {
++        {MFMediaType_Video, MFVideoFormat_NV12},
++        {MFMediaType_Video, MFVideoFormat_YV12},
++        {MFMediaType_Video, MFVideoFormat_IYUV},
++        {MFMediaType_Video, MFVideoFormat_I420},
++        {MFMediaType_Video, MFVideoFormat_YUY2},
++    };
++    HRESULT hr;
++
++    if (FAILED(hr = MFTRegister(CLSID_wg_vp8_decoder, MFT_CATEGORY_VIDEO_DECODER, (WCHAR *)L"VP8 Video Decoder",
++            MFT_ENUM_FLAG_SYNCMFT, ARRAY_SIZE(vp8), vp8, ARRAY_SIZE(outputs), outputs, NULL)))
++        return hr;
++    if (FAILED(hr = MFTRegister(CLSID_wg_vp9_decoder, MFT_CATEGORY_VIDEO_DECODER, (WCHAR *)L"VP9 Video Decoder",
++            MFT_ENUM_FLAG_SYNCMFT, ARRAY_SIZE(vp9), vp9, ARRAY_SIZE(outputs), outputs, NULL)))
++        return hr;
++    if (FAILED(hr = MFTRegister(CLSID_wg_hevc_decoder, MFT_CATEGORY_VIDEO_DECODER, (WCHAR *)L"HEVC Video Decoder",
++            MFT_ENUM_FLAG_SYNCMFT, ARRAY_SIZE(hevc), hevc, ARRAY_SIZE(outputs), outputs, NULL)))
++        return hr;
++    return MFTRegister(CLSID_wg_av1_decoder, MFT_CATEGORY_VIDEO_DECODER, (WCHAR *)L"AV1 Video Decoder",
++            MFT_ENUM_FLAG_SYNCMFT, ARRAY_SIZE(av1), av1, ARRAY_SIZE(outputs), outputs, NULL);
++}
++
++void mfplat_unregister_decoders(void)
++{
++    MFTUnregister(CLSID_wg_vp8_decoder);
++    MFTUnregister(CLSID_wg_vp9_decoder);
++    MFTUnregister(CLSID_wg_hevc_decoder);
++    MFTUnregister(CLSID_wg_av1_decoder);
++}
++
+ HRESULT mfplat_get_class_object(REFCLSID rclsid, REFIID riid, void **obj)
+ {
+     struct class_factory *factory;
+diff --git a/dlls/winegstreamer/video_decoder.c b/dlls/winegstreamer/video_decoder.c
+index 00babc90..f7523301 100644
+--- a/dlls/winegstreamer/video_decoder.c
++++ b/dlls/winegstreamer/video_decoder.c
+@@ -1753,6 +1753,75 @@ HRESULT h264_decoder_create(REFIID riid, void **out)
+     return hr;
+ }
+ 
++/* Decoders Windows gets from Store extensions. GStreamer does the work, as for H.264. */
++static const GUID *const vp8_decoder_input_types[] = {&MFVideoFormat_VP80};
++static const GUID *const vp9_decoder_input_types[] = {&MFVideoFormat_VP90};
++static const GUID *const hevc_decoder_input_types[] = {&MFVideoFormat_HEVC, &MFVideoFormat_HEVC_ES, &MFVideoFormat_H265};
++static const GUID *const av1_decoder_input_types[] = {&MFVideoFormat_AV1};
++
++static HRESULT codec_decoder_create(const GUID *const *input_types, UINT input_type_count, REFIID riid, void **out)
++{
++    const MFVIDEOFORMAT output_format =
++    {
++        .dwSize = sizeof(MFVIDEOFORMAT),
++        .videoInfo = {.dwWidth = 1920, .dwHeight = 1080},
++        .guidFormat = MFVideoFormat_I420,
++    };
++    MFVIDEOFORMAT input_format =
++    {
++        .dwSize = sizeof(MFVIDEOFORMAT),
++        .guidFormat = *input_types[0],
++    };
++    struct video_decoder *decoder;
++    HRESULT hr;
++
++    TRACE("subtype %s, riid %s, out %p.\n", debugstr_guid(input_types[0]), debugstr_guid(riid), out);
++
++    if (FAILED(hr = check_video_transform_support(&input_format, &output_format)))
++    {
++        ERR_(winediag)("GStreamer doesn't support %s decoding\n", debugstr_guid(input_types[0]));
++        return hr;
++    }
++
++    if (FAILED(hr = video_decoder_create_with_types(input_types, input_type_count,
++            video_decoder_output_types, ARRAY_SIZE(video_decoder_output_types), NULL, &decoder)))
++        return hr;
++
++    decoder->input_info.dwFlags = MFT_INPUT_STREAM_WHOLE_SAMPLES | MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER
++            | MFT_INPUT_STREAM_FIXED_SAMPLE_SIZE;
++    decoder->input_info.cbSize = 0x1000;
++    decoder->output_info.dwFlags = MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER
++            | MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE;
++    decoder->output_info.cbSize = 1920 * 1088 * 2;
++
++    decoder->wg_transform_attrs.output_plane_align = 15;
++    decoder->wg_transform_attrs.allow_format_change = TRUE;
++
++    hr = IMFTransform_QueryInterface(&decoder->IMFTransform_iface, riid, out);
++    IMFTransform_Release(&decoder->IMFTransform_iface);
++    return hr;
++}
++
++HRESULT vp8_decoder_create(REFIID riid, void **out)
++{
++    return codec_decoder_create(vp8_decoder_input_types, ARRAY_SIZE(vp8_decoder_input_types), riid, out);
++}
++
++HRESULT vp9_decoder_create(REFIID riid, void **out)
++{
++    return codec_decoder_create(vp9_decoder_input_types, ARRAY_SIZE(vp9_decoder_input_types), riid, out);
++}
++
++HRESULT hevc_decoder_create(REFIID riid, void **out)
++{
++    return codec_decoder_create(hevc_decoder_input_types, ARRAY_SIZE(hevc_decoder_input_types), riid, out);
++}
++
++HRESULT av1_decoder_create(REFIID riid, void **out)
++{
++    return codec_decoder_create(av1_decoder_input_types, ARRAY_SIZE(av1_decoder_input_types), riid, out);
++}
++
+ extern GUID MFVideoFormat_IV50;
+ static const GUID *const iv50_decoder_input_types[] =
+ {
+diff --git a/dlls/winegstreamer/wg_media_type.c b/dlls/winegstreamer/wg_media_type.c
+index d4058397..2285c6b8 100644
+--- a/dlls/winegstreamer/wg_media_type.c
++++ b/dlls/winegstreamer/wg_media_type.c
+@@ -335,8 +335,33 @@ static void init_caps_from_video_mpeg(GstCaps *caps, const struct mpeg_video_for
+     gst_caps_set_simple(caps, "parsed", G_TYPE_BOOLEAN, TRUE, NULL);
+ }
+ 
++static void init_caps_from_video_codec(GstCaps *caps, const MFVIDEOFORMAT *format, UINT format_size, const char *name)
++{
++    init_caps_codec_data(caps, format + 1, format_size - sizeof(*format));
++
++    gst_structure_remove_field(gst_caps_get_structure(caps, 0), "format");
++    gst_structure_set_name(gst_caps_get_structure(caps, 0), name);
++}
++
+ static void init_caps_from_video_subtype(GstCaps *caps, const GUID *subtype, const void *format, UINT format_size)
+ {
++    if (IsEqualGUID(subtype, &MFVideoFormat_VP80))
++        return init_caps_from_video_codec(caps, format, format_size, "video/x-vp8");
++    if (IsEqualGUID(subtype, &MFVideoFormat_VP90))
++        return init_caps_from_video_codec(caps, format, format_size, "video/x-vp9");
++    if (IsEqualGUID(subtype, &MFVideoFormat_AV1))
++    {
++        init_caps_from_video_codec(caps, format, format_size, "video/x-av1");
++        gst_caps_set_simple(caps, "stream-format", G_TYPE_STRING, "obu-stream", NULL);
++        return;
++    }
++    if (IsEqualGUID(subtype, &MFVideoFormat_HEVC) || IsEqualGUID(subtype, &MFVideoFormat_HEVC_ES)
++            || IsEqualGUID(subtype, &MFVideoFormat_H265))
++    {
++        init_caps_from_video_codec(caps, format, format_size, "video/x-h265");
++        gst_caps_set_simple(caps, "stream-format", G_TYPE_STRING, "byte-stream", NULL);
++        return;
++    }
+     if (IsEqualGUID(subtype, &MFVideoFormat_CVID))
+         return init_caps_from_video_cinepak(caps, format, format_size);
+     if (IsEqualGUID(subtype, &MFVideoFormat_H264))
+diff --git a/dlls/winegstreamer/winegstreamer_classes.idl b/dlls/winegstreamer/winegstreamer_classes.idl
+index fd46ba3e..8812212d 100644
+--- a/dlls/winegstreamer/winegstreamer_classes.idl
++++ b/dlls/winegstreamer/winegstreamer_classes.idl
+@@ -83,6 +83,30 @@ coclass wg_wma_decoder {};
+ ]
+ coclass wg_aac_decoder {}
+ 
++[
++    threading(both),
++    uuid(3a7c1d52-8e0b-4f61-9c2a-5d17e4b06a31)
++]
++coclass wg_vp8_decoder {}
++
++[
++    threading(both),
++    uuid(9f4b6e18-2c7d-4a35-b0e1-7c83d2f9a640)
++]
++coclass wg_vp9_decoder {}
++
++[
++    threading(both),
++    uuid(c15e8a07-6d3f-4b92-8a14-e2076bd3f158)
++]
++coclass wg_hevc_decoder {}
++
++[
++    threading(both),
++    uuid(6b2d9f43-1a8c-4e70-92d5-38f1c70ae4b2)
++]
++coclass wg_av1_decoder {}
++
+ [
+     threading(both),
+     uuid(62ee5ddb-4f52-48e2-8928-787b0253a0bc)
+-- 
+2.54.0 (Apple Git-157)
+

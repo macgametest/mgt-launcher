@@ -1,0 +1,143 @@
+--- a/dlls/ntdll/unix/registry.c	2026-12-06 01:09:15
++++ b/dlls/ntdll/unix/registry.c	2026-12-06 01:09:42
+@@ -53,11 +53,16 @@
+  * it has grown past 64 KiB. Reads cost nothing; a write looks at the rule file at most once a second and, while
+  * keys are named, asks for the key's name once. Without the file nothing changes. With the store trace on
+  * (MGT_STORE_TRACE, file.c) the values written there are traced too.
++ * MGT (patch 0007): a line "save <key>" also asks the Wine server to write the registry to disk soon after a change
++ * there (NtFlushKey, which the server makes save within about a second, at most once every 10 s), so the app reads
++ * a game's new records within seconds, not after Wine's 30 s save. Where lines overlap, the longest decides, so a
++ * launcher's own keys under a "save" key can be plain lines (its own writes at every start save nothing early).
+  */
+ #define MGT_WATCH_MAX 64
+ static pthread_mutex_t mgt_watch_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static WCHAR *mgt_watch[MGT_WATCH_MAX];
+ static unsigned int mgt_watch_len[MGT_WATCH_MAX], mgt_watch_count;
++static BOOL mgt_watch_save[MGT_WATCH_MAX];
+ static struct timespec mgt_watch_checked;
+ static BOOL mgt_watch_seen;
+ static time_t mgt_watch_time;
+@@ -67,7 +72,7 @@
+ /* with mgt_watch_mutex held */
+ static void mgt_watch_load(void)
+ {
+-    char *path, line[1024];
++    char *path, line[1024], *start;
+     struct timespec now;
+     struct stat st;
+     unsigned int i;
+@@ -107,8 +112,16 @@
+         while (len && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ' ||
+                        line[len - 1] == '\\')) len--;
+         if (!len || line[0] == '#') continue;
++        start = line;
++        mgt_watch_save[mgt_watch_count] = FALSE;
++        if (len > 5 && !strncmp( line, "save ", 5 ))
++        {
++            mgt_watch_save[mgt_watch_count] = TRUE;
++            start += 5;
++            len -= 5;
++        }
+         if (!(key = malloc( (len + 1) * sizeof(WCHAR) ))) break;
+-        len = ntdll_umbstowcs( line, len, key, len );
++        len = ntdll_umbstowcs( start, len, key, len );
+         key[len] = 0;
+         for (i = 0; i < len; i++) key[i] = ntdll_towupper( key[i] );
+         mgt_watch[mgt_watch_count] = key;
+@@ -118,18 +131,25 @@
+     TRACE( "%u watched keys\n", mgt_watch_count );
+ }
+ 
+-/* with mgt_watch_mutex held */
+-static BOOL mgt_watched( const WCHAR *name, unsigned int len )
+-{
+-    unsigned int i, j;
++/* with mgt_watch_mutex held; *save: the longest matching line is a "save" line */
++static BOOL mgt_watched( const WCHAR *name, unsigned int len, BOOL *save )
++{
++    unsigned int i, j, best = 0;
++    BOOL found = FALSE;
+ 
++    *save = FALSE;
+     for (i = 0; i < mgt_watch_count; i++)
+     {
+         if (len < mgt_watch_len[i]) continue;
+         for (j = 0; j < mgt_watch_len[i]; j++) if (ntdll_towupper( name[j] ) != mgt_watch[i][j]) break;
+-        if (j == mgt_watch_len[i] && (len == j || name[j] == '\\')) return TRUE;
++        if (j == mgt_watch_len[i] && (len == j || name[j] == '\\') && (!found || j > best))
++        {
++            found = TRUE;
++            best = j;
++            *save = mgt_watch_save[i];
++        }
+     }
+-    return FALSE;
++    return found;
+ }
+ 
+ static void mgt_alert( const char *line, size_t len )
+@@ -173,7 +193,7 @@
+     KEY_NAME_INFORMATION *info = (KEY_NAME_INFORMATION *)buffer;
+     unsigned int count;
+     ULONG got;
+-    BOOL watched;
++    BOOL watched, save;
+     int len, more;
+ 
+     if (!config_dir) return;
+@@ -184,7 +204,7 @@
+     if (!count) return;
+     if (NtQueryKey( key, KeyNameInformation, info, sizeof(buffer) - sizeof(WCHAR), &got )) return;
+     pthread_mutex_lock( &mgt_watch_mutex );
+-    watched = mgt_watched( info->Name, info->NameLength / sizeof(WCHAR) );
++    watched = mgt_watched( info->Name, info->NameLength / sizeof(WCHAR), &save );
+     pthread_mutex_unlock( &mgt_watch_mutex );
+     if (!watched) return;
+ 
+@@ -200,6 +220,7 @@
+     line[len++] = '\n';
+     line[len] = 0;
+     mgt_alert( line, len );
++    if (save) NtFlushKey( key );
+     if (mgt_trace_on())
+     {
+         line[--len] = 0;
+--- a/server/registry.c	2026-12-06 01:09:15
++++ b/server/registry.c	2026-12-06 01:09:34
+@@ -127,6 +127,8 @@
+ static const timeout_t ticks_1601_to_1970 = (timeout_t)86400 * (369 * 365 + 89) * TICKS_PER_SEC;
+ static const timeout_t save_period = 30 * -TICKS_PER_SEC;  /* delay between periodic saves */
+ static struct timeout_user *save_timeout_user;  /* saving timer */
++/* MGT: when the periodic save is due, and when a flush last moved it (monotonic time) */
++static timeout_t save_due, early_save_at;
+ static enum prefix_type { PREFIX_UNKNOWN, PREFIX_32BIT, PREFIX_64BIT } prefix_type;
+ 
+ static const WCHAR wow6432node[] = {'W','o','w','6','4','3','2','N','o','d','e'};
+@@ -2100,6 +2102,7 @@
+ {
+     if (save_timeout_user) remove_timeout_user( save_timeout_user );
+     save_timeout_user = add_timeout_user( save_period, periodic_save, NULL );
++    save_due = monotonic_time - save_period;
+ }
+ 
+ /* save the modified registry branches to disk */
+@@ -2210,7 +2213,18 @@
+     struct key *key = get_hkey_obj( req->hkey, 0 );
+     if (key)
+     {
+-        /* we don't need to do anything here with the current implementation */
++        /* MGT (runtime/wines/rockstar patch 0007): Windows writes a flushed key's hive to disk. Here the periodic
++         * save is moved to a second from now, at most once every 10 s; it writes only modified branches, as
++         * always, and then waits its usual 30 s again. A store launcher's records reach the app within seconds. */
++        timeout_t due = monotonic_time + TICKS_PER_SEC;
++
++        if (early_save_at && due < early_save_at + 10 * TICKS_PER_SEC) due = early_save_at + 10 * TICKS_PER_SEC;
++        if (save_timeout_user && due < save_due)
++        {
++            remove_timeout_user( save_timeout_user );
++            save_timeout_user = add_timeout_user( monotonic_time - due, periodic_save, NULL );
++            save_due = early_save_at = due;
++        }
+         release_object( key );
+     }
+ }

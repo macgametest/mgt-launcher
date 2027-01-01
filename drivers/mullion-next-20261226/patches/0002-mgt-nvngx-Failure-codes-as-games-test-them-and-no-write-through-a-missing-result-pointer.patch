@@ -1,0 +1,75 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: nvngx: NGX's failure codes as games test them, and no write through a missing result pointer
+
+DEATHLOOP crashed about 20 s after its window appeared with DLSS on, inside this library (nvngx.dll+0x9a000, a
+store to address 0). Its code, read from the crashed process (Deathloop.exe+
+0x1799a88): with no parameter object of its own yet it calls NVSDK_NGX_D3D12_GetCapabilityParameters with NULL,
+tests the result with (result & 0xFFF00000) == 0xBAD00000, and on that failure calls the older
+NVSDK_NGX_D3D12_GetParameters with a pointer of its own. NVIDIA's core answers the first call with a failure.
+
+- The parameter functions return NVNGX_RESULT_INVALID_PARAMETER for a NULL result pointer instead of writing
+  through it (D3D11 and D3D12 GetCapabilityParameters, GetParameters through them, AllocateParameters).
+- The failure codes were one hex digit short (0x0BAD0000, 0x0BAD0001, 0x0BAD0005), which NVSDK_NGX_FAILED reads as
+  success; they are NGX's 0xBAD00000, 0xBAD00001, 0xBAD00005 now, and NVNGX_FAILED tests the way the SDK does.
+Tested without a game.
+---
+diff --git a/src/nvngx/nvngx.cpp b/src/nvngx/nvngx.cpp
+index c23eb3d655238f6a7efa888b0d70aa99ffe35d7b..1194bcec63d065cb4dc4a9e1e2543786a6c51884 100644
+--- a/src/nvngx/nvngx.cpp
++++ b/src/nvngx/nvngx.cpp
+@@ -229,6 +229,8 @@ NVSDK_NGX_D3D11_DestroyParameters(NVNGXParameter *params) {
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_AllocateParameters(NVNGXParameter **out_params) {
++  if (!out_params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
+   *out_params = new ParametersImpl();
+   return NVNGX_RESULT_OK;
+ }
+@@ -328,6 +330,10 @@ NVNGX_DLSS_GetStatsCallback(NVNGXParameter *params) {
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_GetCapabilityParameters(NVNGXParameter **out_params) {
++  // MGT: a game may pass no place for the result and go by the failure (DEATHLOOP calls this with NULL first and
++  // NVSDK_NGX_D3D12_GetParameters with its own pointer when that fails).
++  if (!out_params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
+   auto out_parameters = new ParametersImpl();
+ 
+   out_parameters->Set("SuperSampling.Available", 1u);
+diff --git a/src/nvngx/nvngx.hpp b/src/nvngx/nvngx.hpp
+index bcb1d563b6d46df9fc994d87f646efe629dde7f4..d3c4848f65a60ee03be9d44604be5d0e50ec6167 100644
+--- a/src/nvngx/nvngx.hpp
++++ b/src/nvngx/nvngx.hpp
+@@ -7,12 +7,14 @@ struct ID3D12Resource;
+ 
+ enum NVNGX_RESULT : unsigned int {
+   NVNGX_RESULT_OK = 1,
+-  NVNGX_RESULT_FAIL = 0xbad0000,
+-  NVNGX_RESULT_FEATURE_NOT_SUPPORTED = 0xbad0001,
+-  NVNGX_RESULT_INVALID_PARAMETER = 0xbad0005,
++  // MGT: NGX's failure codes are 0xBAD00000 | n, and a game tests (result & 0xFFF00000) == 0xBAD00000
++  // (NVSDK_NGX_FAILED). These were one digit short (0x0BAD000n), which a game reads as success.
++  NVNGX_RESULT_FAIL = 0xbad00000,
++  NVNGX_RESULT_FEATURE_NOT_SUPPORTED = 0xbad00001,
++  NVNGX_RESULT_INVALID_PARAMETER = 0xbad00005,
+ };
+ 
+-#define NVNGX_FAILED(result) (result & NVNGX_RESULT_FAIL) == NVNGX_RESULT_FAIL
++#define NVNGX_FAILED(result) (((result) & 0xfff00000) == NVNGX_RESULT_FAIL)
+ 
+ enum NVNGX_FEATURE : unsigned int {
+   NVNGX_FEATURE_SUPERSAMPLING = 1,
+diff --git a/src/nvngx/nvngx_d3d12.cpp b/src/nvngx/nvngx_d3d12.cpp
+index b87328679876b1672ac6258544392441af852018..276ad82a6bd47b2cec3eb81aa7a0e321b0b3a645 100644
+--- a/src/nvngx/nvngx_d3d12.cpp
++++ b/src/nvngx/nvngx_d3d12.cpp
+@@ -212,6 +212,8 @@ NVSDK_NGX_D3D12_GetScratchBufferSize(unsigned int feature, const NVNGXParameter
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_AllocateParameters(NVNGXParameter **out_params) {
+   Logger::debug("NGX: NVSDK_NGX_D3D12_AllocateParameters");
++  if (!out_params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
+   *out_params = new ParametersImpl();
+   return NVNGX_RESULT_OK;
+ }

@@ -1,0 +1,33 @@
+Subject: base/0026-JIT-handle-empty-code-validation.patch
+
+base/0026-JIT-handle-empty-code-validation.patch
+reworked: disk cache format version 52 -> 53 (codegen change; main's own number moved)
+---
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 70efebf42e..66662b3676 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -254,7 +254,7 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 55;
++  static constexpr uint16_t FormatVersion = 56;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index ae3ed51e4f..65ccfa92cf 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -365,7 +365,8 @@ DEF_OP(ValidateCode) {
+     WorkingReg = TMP1;
+   }
+ 
+-  sub(ARMEmitter::Size::i32Bit, Dst, TMP1, CRC32Reg);
++  // Empty decode entries have a zero CRC; TMP1 is only initialized for nonempty code.
++  sub(ARMEmitter::Size::i32Bit, Dst, WorkingReg, CRC32Reg);
+ 
+   ARMEmitter::ForwardLabel End;
+   cbz_OrRestart(ARMEmitter::Size::i32Bit, Dst, &End);

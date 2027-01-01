@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 15:00:00 +0300
+Subject: [PATCH] mgt ntdll: x64 code gets a signed DLL file as it is stored
+
+x64 code that opens an ARM64X DLL file with a system call of its own reads the file's x64 view. A signature in the file
+does not fit that view: a check of it fails with TRUST_E_BAD_DIGEST, and NVIDIA's NGX, run in a program that hooks
+NtCreateFile, refused the DLSS core for it. A file with a certificate table is now given as stored. Wine's own DLLs have
+none, so what the view is for (system call numbers read from ntdll.dll) stays.
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -2283,6 +2283,8 @@ static BOOL get_x64_view( OBJECT_ATTRIBUTES *attr, ACCESS_MASK access, ULONG opt
+     pe = x64_view_u32( header, 0x3c );
+     if (pe > sizeof(header) - 8 || x64_view_u32( header, pe ) != 0x4550 || x64_view_u16( header, pe + 4 ) != 0xaa64)
+         goto done;
++    /* a signed file keeps its bytes: the signature would not fit its x64 view (certificate table, data directory 4) */
++    if (pe <= sizeof(header) - 0xb0 && x64_view_u32( header, pe + 0x84 ) > 4 && x64_view_u32( header, pe + 0xac )) goto done;
+     if (SYSCALL_DIRECT(NtQueryInformationFile)( file, &io, &info, sizeof(info), FileNetworkOpenInformation )) goto done;
+     if (info.EndOfFile.QuadPart < sizeof(header) || info.EndOfFile.QuadPart > 64 * 1024 * 1024) goto done;
+     size = info.EndOfFile.QuadPart;

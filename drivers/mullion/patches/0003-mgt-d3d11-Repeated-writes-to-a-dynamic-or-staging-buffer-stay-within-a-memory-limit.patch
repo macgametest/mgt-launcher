@@ -1,0 +1,240 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: d3d11: Repeated writes to a dynamic or staging buffer stay within a memory limit
+
+Two places gave a write its own full-size allocation whenever the GPU had not released the one before, with nothing
+committing the context's commands for it and the allocations never given back:
+- a Map with WRITE_DISCARD of a dynamic buffer (DynamicBuffer::allocate);
+- a write Map of a staging resource that was just the source of a copy (StagingResource::allocate, "Renamable"),
+  which also copied the whole contents into the new allocation.
+A game that writes a large buffer faster than the GPU completes command buffers kept one full copy per write.
+Metro Last Light Redux (the 2026 update) writes an 88 MB and a 20 MB buffer about 510 times while it loads, without
+presenting: measured on the running game, 510-520 GPU allocations of 87.7 MB and as many of 20.4 MB (55 GB), all
+pages written, the Metal HUD's "60 GB", and the command buffer of that stretch failed with "Insufficient Memory"
+(Metro: Last Light Redux). The first version of this patch bounded only the
+dynamic buffers and the game's memory stayed the same: its writes go through staging buffers.
+
+- Past a limit of waiting bytes for one buffer (512 MB; MULLION_DISCARD_LIMIT_MB, 0 for none, which is the code as it
+  was) the immediate context commits what it recorded and waits: for a dynamic buffer for the command buffer the
+  oldest allocation waits for, which allocate() then takes again; for a staging resource for the GPU's use of the
+  allocation it has, which is then mapped with no new allocation and no copy (with D3D11_MAP_FLAG_DO_NOT_WAIT it
+  answers DXGI_ERROR_WAS_STILL_DRAWING). A Windows driver stalls a write past its renaming budget the same way.
+  Under the limit nothing changes.
+- A dynamic buffer's free allocations of 16 MB or more beyond two spares are given back when a later discard finds
+  them free. A staging resource's pool is not shrunk; the limit bounds it.
+Command lists (deferred contexts) and dynamic linear textures are not changed.
+Test without a game, 100 writes of a 48 MB buffer without a present, each way:
+dynamic 4800 MB before, 480 MB now; staging 4752 MB before, 432 MB now.
+
+Re-fitted 2026-12-01 to dttdrv/mullion main e43029f: upstream (2693f1f3) now gives free allocations beyond two back
+itself, for every size, so that part of this patch is gone. The limit on allocations still in use stays: upstream has none.
+---
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 2543708d632faa443ec7bb5909268e99771c0eff..2dacb7a9f08a17a84e821832802a3af185fe9fbe 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -176,6 +176,22 @@ public:
+         allocation->useSuballocation(next_sub);
+       });
+     } else {
++      // MGT: discards made faster than the GPU completes command buffers no longer keep a full copy each
++      // (DynamicBuffer::pendingOverLimit): past the limit, what was recorded is committed and the command buffer the
++      // oldest copy waits for is awaited, as a Windows driver stalls a discard past its renaming budget
++      if (auto pending = dynamic->pendingOverLimit(coherent_seq_id, DynamicBufferDiscardLimit())) {
++        if (*pending >= cmd_queue.CurrentSeqId()) {
++          InvalidateCurrentPass(true);
++          Commit();
++        }
++        auto &statistics = cmd_queue.CurrentFrameStatistics();
++        auto t0 = clock::now();
++        cmd_queue.WaitCPUFence(*pending);
++        statistics.sync_count++;
++        statistics.sync_interval += (clock::now() - t0);
++        current_seq_id = cmd_queue.CurrentSeqId();
++        coherent_seq_id = cmd_queue.CoherentSeqId();
++      }
+       dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
+       EmitST([allocation = dynamic->immediateName(),
+               buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+@@ -269,6 +285,24 @@ public:
+         if (result == StagingMapResult::Mapped)
+           return E_FAIL;
+         if (result == StagingMapResult::Renamable) {
++          // MGT: past the limit the write waits for the GPU's use of the allocation it has instead of taking
++          // another and copying into it (StagingResource::renameOverLimit)
++          if (auto busy = staging->renameOverLimit(coherent_seq_id, DynamicBufferDiscardLimit())) {
++            if (*busy >= cmd_queue.CurrentSeqId()) {
++              InvalidateCurrentPass(true);
++              Commit();
++            }
++            if (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT)
++              return DXGI_ERROR_WAS_STILL_DRAWING;
++            auto &statistics = cmd_queue.CurrentFrameStatistics();
++            auto t0 = clock::now();
++            cmd_queue.WaitCPUFence(*busy);
++            statistics.sync_count++;
++            statistics.sync_interval += (clock::now() - t0);
++            current_seq_id = cmd_queue.CurrentSeqId();
++            coherent_seq_id = cmd_queue.CoherentSeqId();
++            continue;
++          }
+           // when write to a buffer that is gpu-readonly
+           auto next_name = staging->allocate(coherent_seq_id);
+           // can't guarantee a full overwrite
+diff --git a/src/mullion/mullion_dynamic.cpp b/src/mullion/mullion_dynamic.cpp
+index ccd691d142b9d21be8fef38a15584eb782c888dd..30a1706be767539942c5c1f36384774af540d4e8 100644
+--- a/src/mullion/mullion_dynamic.cpp
++++ b/src/mullion/mullion_dynamic.cpp
+@@ -1,12 +1,23 @@
+ #include "mullion_dynamic.hpp"
+ #include "mullion_texture.hpp"
+ #include "mullion_ring_bump_allocator.hpp"
++#include "util_env.hpp"
++#include <cstdlib>
+ 
+ namespace mullion {
+ // Keep at most 2 idle allocations queued for reuse (enough for triple-buffered
+ // frames in flight) so burst MAP_DISCARD spikes don't pin GPU memory forever.
+ constexpr size_t kMaxIdleDynamicAllocations = 2;
+ 
++uint64_t
++DynamicBufferDiscardLimit() {
++  static const uint64_t limit = [] {
++    auto given = env::getEnvVar("MULLION_DISCARD_LIMIT_MB");
++    return (given.empty() ? 512ull : std::strtoull(given.c_str(), nullptr, 10)) << 20;
++  }();
++  return limit;
++}
++
+ DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags) :
+     buffer(buffer),
+     flags_(flags),
+@@ -28,8 +39,10 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id, std::optional<uint32_t> filled
+   std::lock_guard<mullion::mutex> lock(mutex_);
+   if (!fifo.empty() && fifo.front().will_free_at <= coherent_seq_id) {
+     auto ret = std::move(fifo.front().allocation);
++    fifo_bytes_ -= ret->info_.length;
+     fifo.pop();
+     while (fifo.size() > kMaxIdleDynamicAllocations && fifo.front().will_free_at <= coherent_seq_id) {
++      fifo_bytes_ -= fifo.front().allocation->info_.length;
+       fifo.pop();
+     }
+     return ret;
+@@ -40,11 +53,23 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id, std::optional<uint32_t> filled
+   return buffer->allocate(flags_, std::min<uint64_t>(names, kStagingBlockSize / align(name_->suballocation_size_, 16)));
+ }
+ 
++std::optional<uint64_t>
++DynamicBuffer::pendingOverLimit(uint64_t coherent_seq_id, uint64_t limit) {
++  std::lock_guard<mullion::mutex> lock(mutex_);
++  if (!limit || fifo.empty() || fifo.front().will_free_at <= coherent_seq_id)
++    return std::nullopt;
++  if (fifo_bytes_ + name_->info_.length <= limit)
++    return std::nullopt;
++  return fifo.front().will_free_at;
++}
++
+ void
+ DynamicBuffer::updateImmediateName(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation, uint32_t suballocation, bool owned_by_command_list) {
+   std::lock_guard<mullion::mutex> lock(mutex_);
+-  if (!owned_by_command_list_)
++  if (!owned_by_command_list_) {
++    fifo_bytes_ += name_->info_.length;
+     fifo.push(QueueEntry{.allocation = std::move(name_), .will_free_at = current_seq_id});
++  }
+   name_ = std::move(allocation);
+   name_suballocation_ = suballocation;
+   owned_by_command_list_ = owned_by_command_list;
+@@ -60,6 +85,7 @@ DynamicBuffer::recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocatio
+       return;
+     }
+   }
++  fifo_bytes_ += allocation->info_.length;
+   fifo.push(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
+ }
+ 
+diff --git a/src/mullion/mullion_dynamic.hpp b/src/mullion/mullion_dynamic.hpp
+index dd3da37550b590b7bf3988d725641a60777152f5..27958500f4633e0e7df38c8f19375eb0800e3842 100644
+--- a/src/mullion/mullion_dynamic.hpp
++++ b/src/mullion/mullion_dynamic.hpp
+@@ -16,6 +16,15 @@ public:
+   void recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation);
+   uint32_t nextSuballocation();
+ 
++  // MGT: a discard takes a new allocation while the oldest earlier one is still held by a command buffer that has
++  // not completed, so discards made faster than the GPU completes them (a game that discards a large buffer
++  // hundreds of times while it loads, without presenting) each kept a full copy: Metro Last Light Redux's 2026
++  // update held 520 copies of an 88 MB buffer and 519 of a 20 MB one, 56 GB. When the allocations waiting here plus
++  // the next one pass `limit` bytes, this gives the sequence of the command buffer the oldest waits for: the
++  // immediate context commits its commands and waits for that one, and allocate() then takes the oldest again.
++  // Nothing when the oldest is free already, or under the limit (small buffers discarded many times a frame).
++  std::optional<uint64_t> pendingOverLimit(uint64_t coherent_seq_id, uint64_t limit);
++
+   Rc<BufferAllocation>
+   immediateName() {
+     return name_;
+@@ -47,12 +56,16 @@ private:
+   Flags<BufferAllocationFlag> flags_;
+   std::atomic<uint32_t> refcount_ = {0u};
+   std::queue<QueueEntry> fifo;
++  uint64_t fifo_bytes_ = 0; // MGT: the bytes of the allocations in fifo
+   mullion::mutex mutex_;
+   Rc<BufferAllocation> name_;
+   uint32_t name_suballocation_ = 0;
+   bool owned_by_command_list_ = false;
+ };
+ 
++// MGT: the limit pendingOverLimit is asked with: MULLION_DISCARD_LIMIT_MB, 512 by default, 0 for none (as before)
++uint64_t DynamicBufferDiscardLimit();
++
+ class DynamicLinearTexture {
+ public:
+   void incRef();
+diff --git a/src/mullion/mullion_staging.cpp b/src/mullion/mullion_staging.cpp
+index aadd92b855b81d580300581b1160b389f3938467..497ddc6db10542f8fc1fddae2ec9992a9aaaa173 100644
+--- a/src/mullion/mullion_staging.cpp
++++ b/src/mullion/mullion_staging.cpp
+@@ -86,6 +86,16 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
+   return ret;
+ }
+ 
++std::optional<uint64_t>
++StagingResource::renameOverLimit(uint64_t coherent_seq_id, uint64_t limit) {
++  std::lock_guard<mullion::mutex> lock(mutex_);
++  if (!limit || (!fifo.empty() && fifo.front().will_free_at <= coherent_seq_id))
++    return std::nullopt;
++  if ((buffer_pool.size() + 1) * length <= limit)
++    return std::nullopt;
++  return gpu_occupied_until_finished_seq_id;
++}
++
+ void
+ StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocation) {
+   std::lock_guard<mullion::mutex> lock(mutex_);
+diff --git a/src/mullion/mullion_staging.hpp b/src/mullion/mullion_staging.hpp
+index ee6ac38b3669da26dead347e8d6a7640e699aeb8..0aa76a16b7fe9788d105c4c1f900af7968982a8c 100644
+--- a/src/mullion/mullion_staging.hpp
++++ b/src/mullion/mullion_staging.hpp
+@@ -4,6 +4,7 @@
+ #include "thread.hpp"
+ #include <cstdint>
+ #include <atomic>
++#include <optional>
+ #include <queue>
+ 
+ namespace mullion {
+@@ -28,6 +29,15 @@ public:
+   uint64_t allocate(uint64_t coherent_seq_id);
+   void updateImmediateName(uint64_t current_seq_id, uint64_t allocation);
+ 
++  // MGT: a write to a staging resource the GPU still reads (it was just the source of a copy) takes another
++  // allocation and copies the whole contents into it, and the pool keeps every allocation: a game that fills a
++  // staging buffer and copies it out hundreds of times while it loads, without presenting, held a full copy per
++  // write (Metro Last Light Redux's 2026 update: 510 copies of an 88 MB buffer and 509 of a 20 MB one, 55 GB).
++  // When no allocation is free and one more would take the pool past `limit` bytes, this gives the sequence of
++  // the command buffer the GPU's use ends with: the immediate context commits and waits for it, and the write then
++  // maps the allocation it has, with no copy. Nothing under the limit, or with the limit 0.
++  std::optional<uint64_t> renameOverLimit(uint64_t coherent_seq_id, uint64_t limit);
++
+   void *
+   mappedImmediateMemory() {
+     return buffer_pool[immediate_name_]->mappedMemory(0);

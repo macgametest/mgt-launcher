@@ -1,0 +1,15 @@
+# The signing name of each graphics driver's Mac file in the app (its path in Contents).
+# A name never changes by itself: not with an update, not with another file name. Changing one is a decision. Metal may
+# use a driver's signature for its saved shaders (not known), so a change may mean long first starts.
+# app/scripts/build_app.sh signs these files with these names and, in debug and release, with the same options: the same
+# file gets the same signature hash in both. It stops when a driver's file is not listed or is signed otherwise.
+Resources/graphics/kosmickrisp-detroit/libvulkan_kosmickrisp_detroit.dylib      libvulkan_kosmickrisp_detroit
+Resources/graphics/kosmickrisp/libvulkan_kosmickrisp.dylib                      libvulkan_kosmickrisp
+Resources/graphics/layers/refused-rays/aarch64-unix/refusedrays.so                  refusedrays
+Resources/graphics/mgt-kiln/libvulkan_kiln.dylib                                libvulkan_kiln
+Resources/graphics/mgt-dxmt/aarch64-unix/winemetal.so                           winemetal
+Resources/graphics/mgt-orbit/bridge/aarch64-unix/ksabridge.so                   ksabridge
+Resources/graphics/mgt-orbit/libvulkan_orbit.dylib                              libvulkan_orbit
+Resources/graphics/mtld3d/aarch64-unix/mtld3d.so                                mtld3d
+Resources/graphics/winemetalgl/aarch64-unix/libwinemetalgl.dylib                libwinemetalgl
+Resources/graphics/winemetalgl/aarch64-unix/winemetalgl.so                      winemetalgl

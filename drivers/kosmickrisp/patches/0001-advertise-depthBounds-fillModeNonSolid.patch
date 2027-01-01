@@ -1,0 +1,28 @@
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 8f627aa..3c02971 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1380,7 +1380,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+ 
+    if ((IS_DIRTY(DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+         IS_DIRTY(DS_DEPTH_BOUNDS_TEST_BOUNDS)) &&
+-       pdev->vk.supported_features.depthBounds) {
++       pdev->info.gpu_apple_family >= 10) {
+       /* Metal does not expose a separate flag for enabling the depth bounds
+        * test. Instead, it treats [0, 1] as disabled. */
+       bool bounds_enable = dyn->ds.depth.bounds_test.enable;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 65b99ed..3b97718 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -227,8 +227,9 @@ kk_get_device_features(
+       /* Vulkan 1.0 */
+       .alphaToOne = true,
+       .depthBiasClamp = true,
+-      .depthBounds = pdev->info.gpu_apple_family >= 10,
++      .depthBounds = true,
+       .depthClamp = true,
++      .fillModeNonSolid = true,
+       .drawIndirectFirstInstance = true,
+       .dualSrcBlend = true,
+       .fragmentStoresAndAtomics = true,

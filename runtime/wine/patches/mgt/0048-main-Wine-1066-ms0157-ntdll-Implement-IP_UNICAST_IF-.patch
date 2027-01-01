@@ -1,0 +1,68 @@
+From 5c1d6ffd1cd1ae8b0a05d5f4472a5a98f81fde57 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:36:05 +0300
+Subject: [PATCH 48/80] main Wine
+ 1066-ms0157-ntdll-Implement-IP_UNICAST_IF-and-IPV6_UNICAST_IF-wi
+
+Carried unchanged from our earlier Wine series, patch 1066-ms0157-ntdll-Implement-IP_UNICAST_IF-and-IPV6_UNICAST_IF-wi.patch.
+---
+ dlls/ntdll/unix/socket.c | 36 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index 5850e412..ef424140 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -2610,6 +2610,35 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ 
+         case IOCTL_AFD_WINE_SET_IP_UNICAST_IF:
+             return do_setsockopt( handle, io, IPPROTO_IP, IP_UNICAST_IF, in_buffer, in_size );
++#elif defined(IP_BOUND_IF)
++        /* the same option on macOS, which takes the interface index in host byte order;
++         * Windows, like Linux, takes it in network byte order */
++        case IOCTL_AFD_WINE_GET_IP_UNICAST_IF:
++        {
++            IO_STATUS_BLOCK host_io;
++            NTSTATUS ret;
++            int index = 0;
++
++            if (!out_size) return do_getsockopt( handle, io, IPPROTO_IP, IP_BOUND_IF, out_buffer, out_size );
++            if ((ret = do_getsockopt( handle, &host_io, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index) )))
++                return ret;
++            index = htonl( index );
++            io->Information = min( out_size, sizeof(index) );
++            memcpy( out_buffer, &index, io->Information );
++            io->Status = STATUS_SUCCESS;
++            return STATUS_SUCCESS;
++        }
++
++        case IOCTL_AFD_WINE_SET_IP_UNICAST_IF:
++        {
++            int index;
++
++            if (in_size < sizeof(index))
++                return do_setsockopt( handle, io, IPPROTO_IP, IP_BOUND_IF, in_buffer, in_size );
++            memcpy( &index, in_buffer, sizeof(index) );
++            index = ntohl( index );
++            return do_setsockopt( handle, io, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index) );
++        }
+ #endif
+ 
+ #ifdef IPV6_ADD_MEMBERSHIP
+@@ -2782,6 +2811,13 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ 
+         case IOCTL_AFD_WINE_SET_IPV6_UNICAST_IF:
+             return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_UNICAST_IF, in_buffer, in_size );
++#elif defined(IPV6_BOUND_IF)
++        /* the same option on macOS */
++        case IOCTL_AFD_WINE_GET_IPV6_UNICAST_IF:
++            return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_BOUND_IF, out_buffer, out_size );
++
++        case IOCTL_AFD_WINE_SET_IPV6_UNICAST_IF:
++            return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_BOUND_IF, in_buffer, in_size );
+ #endif
+ 
+         case IOCTL_AFD_WINE_GET_IPV6_V6ONLY:
+-- 
+2.54.0 (Apple Git-157)
+

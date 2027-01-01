@@ -1,0 +1,176 @@
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 16e874c..4cabaec 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -19,6 +19,8 @@
+ #include <spawn.h>
+ #include <stdatomic.h>
+ #include <sys/stat.h>
++#include <sys/mman.h>
++#include <fcntl.h>
+ #include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -33,6 +35,83 @@
+ static atomic_ulong stat_lib_file, stat_lib_offline, stat_lib_source, stat_lib_failed, stat_pipe_archive,
+    stat_pipe_compiled, stat_text_written;
+ static atomic_ullong stat_lib_ns, stat_pipe_ns;
++static atomic_ulong stat_lib_pack;
++
++#define PACK_ENTRY 56
++static const unsigned char *pack_base, *pack_index;
++static size_t pack_size;
++static uint32_t pack_count;
++
++static void
++pack_open(void)
++{
++   NSString *path = [store_dir stringByAppendingPathComponent:@"store.pack"];
++   int fd = open(path.fileSystemRepresentation, O_RDONLY);
++   if (fd < 0)
++      return;
++   struct stat st;
++   if (fstat(fd, &st) == 0 && st.st_size >= 32) {
++      void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++      if (map != MAP_FAILED) {
++         const unsigned char *base = map;
++         uint32_t version, count;
++         uint64_t index_offset;
++         memcpy(&version, base + 8, 4);
++         memcpy(&count, base + 12, 4);
++         memcpy(&index_offset, base + 16, 8);
++         if (memcmp(base, "MGTDKP1", 8) == 0 && version == 1 && index_offset <= (uint64_t)st.st_size &&
++             (uint64_t)count * PACK_ENTRY <= (uint64_t)st.st_size - index_offset) {
++            pack_base = base;
++            pack_size = (size_t)st.st_size;
++            pack_count = count;
++            pack_index = base + index_offset;
++         } else {
++            munmap(map, (size_t)st.st_size);
++         }
++      }
++   }
++   close(fd);
++}
++
++static bool
++pack_find(const char *key, const unsigned char **text, uint32_t *text_size, const unsigned char **lib, uint32_t *lib_size)
++{
++   if (pack_base == NULL)
++      return false;
++   unsigned char raw[32];
++   for (int i = 0; i < 32; i++) {
++      int hi = key[2 * i], lo = key[2 * i + 1];
++      hi = hi <= '9' ? hi - '0' : (hi | 0x20) - 'a' + 10;
++      lo = lo <= '9' ? lo - '0' : (lo | 0x20) - 'a' + 10;
++      raw[i] = (unsigned char)(hi << 4 | lo);
++   }
++   uint32_t low = 0, high = pack_count;
++   while (low < high) {
++      uint32_t mid = low + (high - low) / 2;
++      const unsigned char *entry = pack_index + (size_t)mid * PACK_ENTRY;
++      int order = memcmp(raw, entry, 32);
++      if (order == 0) {
++         uint64_t text_offset, lib_offset;
++         uint32_t text_length, lib_length;
++         memcpy(&text_offset, entry + 32, 8);
++         memcpy(&lib_offset, entry + 40, 8);
++         memcpy(&text_length, entry + 48, 4);
++         memcpy(&lib_length, entry + 52, 4);
++         if (text_offset + text_length > pack_size || lib_offset + lib_length > pack_size)
++            return false;
++         *text = pack_base + text_offset;
++         *text_size = text_length;
++         *lib = pack_base + lib_offset;
++         *lib_size = lib_length;
++         return true;
++      }
++      if (order < 0)
++         high = mid;
++      else
++         low = mid + 1;
++   }
++   return false;
++}
+ 
+ static uint64_t
+ store_now(void)
+@@ -59,12 +138,11 @@
+       store_build = build && build[0] && strcmp(build, "0");
+       store_stats = stats && stats[0] && strcmp(stats, "0");
+       store_dir = [[NSString alloc] initWithUTF8String:dir];
+-      NSFileManager *fm = [NSFileManager defaultManager];
+-      for (NSString *sub in @[ @"msl", @"lib", @"archives" ])
+-         [fm createDirectoryAtPath:[store_dir stringByAppendingPathComponent:sub]
+-            withIntermediateDirectories:YES
+-                             attributes:nil
+-                                  error:nil];
++      [[NSFileManager defaultManager] createDirectoryAtPath:[store_dir stringByAppendingPathComponent:@"archives"]
++                                withIntermediateDirectories:YES
++                                                 attributes:nil
++                                                      error:nil];
++      pack_open();
+    });
+ }
+ 
+@@ -97,6 +175,10 @@
+       CC_SHA256_Final(digest, &ctx);
+       for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+          snprintf(key + 2 * i, 3, "%02x", digest[i]);
++      const unsigned char *packed_text, *packed_lib;
++      uint32_t packed_text_size, packed_lib_size;
++      if (pack_find(key, &packed_text, &packed_text_size, &packed_lib, &packed_lib_size) && packed_text_size)
++         return;
+       NSString *path = store_path(@"msl", key, @".z");
+       if (access(path.fileSystemRepresentation, F_OK) == 0)
+          return;
+@@ -111,7 +193,11 @@
+ static char *
+ store_get_text(const char *key)
+ {
+-   NSData *packed = [NSData dataWithContentsOfFile:store_path(@"msl", key, @".z")];
++   const unsigned char *packed_text, *packed_lib;
++   uint32_t packed_text_size, packed_lib_size;
++   NSData *packed = pack_find(key, &packed_text, &packed_text_size, &packed_lib, &packed_lib_size) && packed_text_size
++                       ? [NSData dataWithBytesNoCopy:(void *)packed_text length:packed_text_size freeWhenDone:NO]
++                       : [NSData dataWithContentsOfFile:store_path(@"msl", key, @".z")];
+    NSData *text = [packed decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+    if (text == nil)
+       return NULL;
+@@ -156,10 +242,22 @@
+    @autoreleasepool {
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+       uint64_t begin = store_now();
+-      NSString *path = store_path(@"lib", key, @".metallib");
+-      NSURL *url = [NSURL fileURLWithPath:path];
+       id<MTLLibrary> lib = nil;
+       char *loaded = NULL;
++      const unsigned char *packed_text, *packed_lib;
++      uint32_t packed_text_size, packed_lib_size;
++      if (pack_find(key, &packed_text, &packed_text_size, &packed_lib, &packed_lib_size) && packed_lib_size) {
++         dispatch_data_t data = dispatch_data_create(packed_lib, packed_lib_size, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{});
++         lib = [comp.device newLibraryWithData:data error:nil];
++         dispatch_release(data);
++         if (lib) {
++            atomic_fetch_add(&stat_lib_pack, 1);
++            atomic_fetch_add(&stat_lib_ns, store_now() - begin);
++            return lib;
++         }
++      }
++      NSString *path = store_path(@"lib", key, @".metallib");
++      NSURL *url = [NSURL fileURLWithPath:path];
+       if (access(path.fileSystemRepresentation, F_OK) == 0) {
+          lib = [comp.device newLibraryWithURL:url error:nil];
+          if (lib)
+@@ -202,9 +300,9 @@
+       }
+       if (store_stats)
+          fprintf(stderr,
+-                 "KK Detroit store: libraries from file %lu, made offline %lu, compiled from source %lu, failed %lu (%.1f s); "
++                 "KK Detroit store: libraries from the pack %lu, from file %lu, made offline %lu, compiled from source %lu, failed %lu (%.1f s); "
+                  "pipelines from archive %lu, compiled %lu (%.1f s); texts written %lu\n",
+-                 atomic_load(&stat_lib_file), atomic_load(&stat_lib_offline), atomic_load(&stat_lib_source),
++                 atomic_load(&stat_lib_pack), atomic_load(&stat_lib_file), atomic_load(&stat_lib_offline), atomic_load(&stat_lib_source),
+                  atomic_load(&stat_lib_failed), atomic_load(&stat_lib_ns) / 1e9, atomic_load(&stat_pipe_archive),
+                  atomic_load(&stat_pipe_compiled), atomic_load(&stat_pipe_ns) / 1e9, atomic_load(&stat_text_written));
+    }

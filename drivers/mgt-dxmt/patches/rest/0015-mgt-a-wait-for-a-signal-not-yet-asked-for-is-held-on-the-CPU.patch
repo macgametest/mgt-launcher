@@ -1,0 +1,138 @@
+Metal gives up a wait on the GPU after about five seconds. A queue's wait for a value that nobody was asked to signal yet is held on the CPU until it was.
+
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -413,6 +413,7 @@
+   std::deque<Job> jobs_;                    // the first one is the one that's running
+   unsigned presents_pending_ = 0;
+   bool jobs_stop_ = false;
++  bool held_ = false; // MGT: the running job waits for a fence value to be asked for (HoldForSignal)
+   dxmt::thread encode_thread_;
+   std::atomic<DWORD> encode_thread_id_{0};
+   // Waits put off to the start of the next command buffer (queueopt 2): the event (as it was when the game asked for
+@@ -477,6 +478,33 @@
+     }
+   }
+ 
++  // MGT: a Wait for a value nobody was asked to signal yet holds the queue here, on its encoding thread (see
++  // Fence::waitAsked): what comes after it stays in the queue's order, and the GPU gets no wait it would give up.
++  // Nothing is encoded meanwhile. False: the queue goes away, there is nothing to wait for any more.
++  bool
++  HoldForSignal(Fence *fence, uint64_t value) {
++    if (!OnEncodeThread() || fence->waitAsked(value, 0))
++      return true;
++    auto began = std::chrono::steady_clock::now();
++    auto held = [this](bool on) {
++      std::lock_guard<dxmt::mutex> lock(mutex_jobs_);
++      held_ = on;
++      cond_jobs_done_.notify_all();
++      return !jobs_stop_;
++    };
++    bool goes_on = held(true);
++    while (goes_on && !fence->waitAsked(value, 50)) {
++      std::lock_guard<dxmt::mutex> lock(mutex_jobs_);
++      goes_on = !jobs_stop_;
++    }
++    held(false);
++    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
++    static std::atomic<int> logged{0};
++    if (ms >= 1000 && logged.fetch_add(1, std::memory_order_relaxed) < 10)
++      Logger::info(str::format("D3D12 queue: held ", ms, " ms until a fence's value ", value, " was signalled"));
++    return goes_on;
++  }
++
+   // queueopt 2: whether the job after the running one (a Wait) is an ExecuteCommandLists call.
+   bool
+   NextJobIsExecute() {
+@@ -524,7 +552,8 @@
+       encode_thread_ = dxmt::thread([this] { EncodeThread(); });
+     if (jobs_.size() >= kMaxPendingJobs) {
+       debug_stats::PhaseTimer wait_timer(debug_stats::PhGameWaitsEncode);
+-      cond_jobs_done_.wait(lock, [this] { return jobs_.size() < kMaxPendingJobs; });
++      // (MGT: not while the queue is held: the thread that asks for the value may be this one)
++      cond_jobs_done_.wait(lock, [this] { return held_ || jobs_.size() < kMaxPendingJobs; });
+     }
+     jobs_.push_back(std::move(job));
+     cond_jobs_.notify_one();
+@@ -4057,6 +4086,8 @@
+   Wait(ID3D12Fence *pFence, UINT64 Value) {
+     Run([this, fence = static_cast<MTLD3D12Fence *>(pFence)->fence, Value] {
+       debug_stats::PhaseTimer fence_timer(debug_stats::PhFenceJob);
++      if (!HoldForSignal(fence.ptr(), Value))
++        return;
+       const uint32_t queue_opt = debug_stats::QueueOpt();
+       const bool gpu_events = queue_opt & debug_stats::QueueOptGpuEvents;
+       if ((queue_opt & debug_stats::QueueOptSkipDoneWaits) && fence->completedValue() >= Value) {
+@@ -4313,7 +4344,7 @@
+     std::unique_lock<dxmt::mutex> lock(mutex_jobs_);
+     if (presents_pending_ > 1) {
+       debug_stats::PhaseTimer wait_timer(debug_stats::PhGameWaitsEncode);
+-      cond_jobs_done_.wait(lock, [this] { return presents_pending_ <= 1; });
++      cond_jobs_done_.wait(lock, [this] { return presents_pending_ <= (held_ ? 3u : 1u); });
+     }
+     return S_OK;
+   }
+--- a/src/dxmt/dxmt_fence.hpp
++++ b/src/dxmt/dxmt_fence.hpp
+@@ -21,6 +21,7 @@
+ #include "Metal.hpp"
+ #include "thread.hpp"
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ 
+ namespace dxmt {
+@@ -106,6 +107,7 @@
+   WMT::Reference<WMT::SharedEvent>
+   signalRelayed(const void *queue, WMT::CommandBuffer cmdbuf, uint64_t value, bool &gpu_event, bool start) {
+     std::lock_guard<dxmt::mutex> lock(gpu_mutex_);
++    asked_cond_.notify_all(); // (they look once this lets go of the lock)
+     gpu_event = false;
+     if (shared_) {
+       signal(cmdbuf, value);
+@@ -168,11 +170,28 @@
+     return true;
+   }
+ 
++  /*
++   * MGT: Direct3D 12 lets a queue wait for a value nobody was asked to signal yet, for as long as that takes. Metal
++   * gives up a GPU wait after some 5 seconds ("Caused GPU Timeout Error") and then refuses the queues' work. So a
++   * command queue encodes a wait only once the value was asked for: by a Signal a queue encoded (what is left to wait
++   * for is that queue's work) or by the CPU. Waits until then, on the CPU, at most `ms`; true: the value was asked
++   * for, or nobody here can know (a fence shared with others: they signal it unseen).
++   */
++  bool
++  waitAsked(uint64_t value, uint32_t ms) {
++    std::unique_lock<dxmt::mutex> lock(gpu_mutex_);
++    auto asked = [&] { return shared_ || exported_ || last_signaled_ >= value || event_.signaledValue() >= value; };
++    if (!asked() && ms)
++      asked_cond_.wait_for(lock, std::chrono::milliseconds(ms));
++    return asked();
++  }
++
+   // The fence is shared with another process or adapter: GPU waits only for its shared event.
+   void
+   disableGpuEvents() {
+     std::lock_guard<dxmt::mutex> lock(gpu_mutex_);
+     gpu_waits_ok_ = false;
++    exported_ = true;
+   }
+ 
+   // ID3D12Fence::Signal: as signal(value), never at once with a relay; GPU waits only for the shared event from now on.
+@@ -181,6 +200,7 @@
+     std::lock_guard<dxmt::mutex> lock(gpu_mutex_);
+     gpu_waits_ok_ = false;
+     signal(value);
++    asked_cond_.notify_all();
+   }
+ 
+   // Once the GPU has done the command buffer a relayed Signal is in: the shared event `event` (the fence's then) is
+@@ -200,6 +220,8 @@
+   std::atomic<uint32_t> refcount_ = {0u};
+   // (queueopt 4, see signalRelayed)
+   dxmt::mutex gpu_mutex_;
++  dxmt::condition_variable asked_cond_; // MGT: a value was asked for (waitAsked)
++  bool exported_ = false;               // MGT: others may signal it
+   WMT::Reference<WMT::Event> gpu_event_;
+   uint64_t gpu_base_ = 0; // the fence's value before the first relayed Signal
+   uint64_t gpu_max_ = 0;  // the highest value the GPU-only event was asked to have

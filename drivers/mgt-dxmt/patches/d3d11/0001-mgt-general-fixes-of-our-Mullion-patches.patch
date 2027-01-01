@@ -1,0 +1,261 @@
+General fixes, written again from our Mullion patches 0002, 0003, 0004, 0007, 0008, 0011, 0014 and 0024.
+
+diff -ruN a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+--- a/src/d3d11/d3d11_context_imm.cpp	2026-12-22 13:51:26
++++ b/src/d3d11/d3d11_context_imm.cpp	2026-12-22 13:51:35
+@@ -128,6 +128,21 @@
+         allocation->useSuballocation(next_sub);
+       });
+     } else {
++      // MGT: past the limit, what was recorded is committed and the command buffer the oldest copy waits for is
++      // awaited, as a Windows driver stalls a discard past its renaming budget (DynamicBuffer::pendingOverLimit)
++      if (auto pending = dynamic->pendingOverLimit(coherent_seq_id, DynamicBufferDiscardLimit())) {
++        if (*pending >= cmd_queue.CurrentSeqId()) {
++          InvalidateCurrentPass(true);
++          Commit();
++        }
++        auto &statistics = cmd_queue.CurrentFrameStatistics();
++        auto t0 = clock::now();
++        cmd_queue.WaitCPUFence(*pending);
++        statistics.sync_count++;
++        statistics.sync_interval += (clock::now() - t0);
++        current_seq_id = cmd_queue.CurrentSeqId();
++        coherent_seq_id = cmd_queue.CoherentSeqId();
++      }
+       dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
+       EmitST([allocation = dynamic->immediateName(),
+               buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+@@ -258,6 +273,23 @@
+         if (result == StagingMapResult::Mapped)
+           return E_FAIL;
+         if (result == StagingMapResult::Renamable) {
++          // MGT: past the limit the write waits for the GPU's use of the allocation it has (renameOverLimit)
++          if (auto busy = staging->renameOverLimit(coherent_seq_id, DynamicBufferDiscardLimit())) {
++            if (*busy >= cmd_queue.CurrentSeqId()) {
++              InvalidateCurrentPass(true);
++              Commit();
++            }
++            if (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT)
++              return DXGI_ERROR_WAS_STILL_DRAWING;
++            auto &statistics = cmd_queue.CurrentFrameStatistics();
++            auto t0 = clock::now();
++            cmd_queue.WaitCPUFence(*busy);
++            statistics.sync_count++;
++            statistics.sync_interval += (clock::now() - t0);
++            current_seq_id = cmd_queue.CurrentSeqId();
++            coherent_seq_id = cmd_queue.CoherentSeqId();
++            continue;
++          }
+           // when write to a buffer that is gpu-readonly
+           auto next_name = staging->allocate(coherent_seq_id);
+           // can't guarantee a full overwrite
+diff -ruN a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+--- a/src/dxmt/dxmt_buffer.cpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_buffer.cpp	2026-12-22 13:51:35
+@@ -19,6 +19,7 @@
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_format.hpp"
+ #include "thread.hpp"
++#include "util_env.hpp"
+ #include "util_likely.hpp"
+ #include "util_math.hpp"
+ #include "wsi_platform.hpp"
+@@ -168,10 +169,16 @@
+   return BufferViewKey(i, std::nullopt);;
+ }
+ 
++bool
++MapMemoryWriteCombined() {
++  static const bool wanted = env::getEnvVar("DXMT_WRITE_COMBINED") == "1";
++  return wanted;
++}
++
+ Rc<BufferAllocation>
+ Buffer::allocate(Flags<BufferAllocationFlag> flags) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+-  if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(BufferAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(BufferAllocationFlag::CpuInvisible)) {
+@@ -190,7 +197,7 @@
+ Rc<BufferAllocation>
+ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+-  if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(BufferAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(BufferAllocationFlag::CpuInvisible)) {
+diff -ruN a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+--- a/src/dxmt/dxmt_buffer.hpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_buffer.hpp	2026-12-22 13:51:35
+@@ -29,6 +29,11 @@
+ 
+ namespace dxmt {
+ 
++// MGT: whether memory a program maps and writes itself (CpuWriteCombined) is asked of Metal as write-combined. Not by
++// default: x86 code translated by FEX stores through ordered instructions (STLUR), and one such store into
++// write-combined memory takes about 130 ns where it takes 0.5 ns into ordinary memory. DXMT_WRITE_COMBINED=1 asks for it.
++bool MapMemoryWriteCombined();
++
+ enum class BufferAllocationFlag : uint32_t {
+   GpuReadonly = 0,
+   NoTracking = 0,
+diff -ruN a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+--- a/src/dxmt/dxmt_context.cpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_context.cpp	2026-12-22 13:51:35
+@@ -1299,8 +1299,10 @@
+       auto render = reinterpret_cast<RenderEncoderData *>(latter);
+       auto clear = reinterpret_cast<ClearEncoderData *>(former);
+ 
++      // MGT: not `break`, which leaves the loop and goes on as if both were Clear passes, reading the Render pass as
++      // a Clear pass (its fields there hold numbers, such as a clear colour, used as a texture pointer)
+       if (render->render_target_array_length != clear->array_length)
+-        break;
++        return hasDataDependency(latter, former) ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;
+ 
+       if (clear->clear_dsv) {
+         if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
+@@ -1343,7 +1345,7 @@
+           return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+         }
+       }
+-      break;
++      return hasDataDependency(latter, former) ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;
+     }
+     if (latter->type == EncoderType::Clear && former->type == EncoderType::Render) {
+       auto render = reinterpret_cast<RenderEncoderData *>(former);
+diff -ruN a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
+--- a/src/dxmt/dxmt_dynamic.cpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_dynamic.cpp	2026-12-22 13:51:35
+@@ -1,7 +1,29 @@
+ #include "dxmt_dynamic.hpp"
+ #include "dxmt_texture.hpp"
++#include "util_env.hpp"
++#include <algorithm>
++#include <cstdlib>
+ 
+ namespace dxmt {
++uint64_t
++DynamicBufferDiscardLimit() {
++  static const uint64_t limit = [] {
++    auto given = env::getEnvVar("DXMT_DISCARD_LIMIT_MB");
++    return (given.empty() ? 512ull : std::strtoull(given.c_str(), nullptr, 10)) << 20;
++  }();
++  return limit;
++}
++
++std::optional<uint64_t>
++DynamicBuffer::pendingOverLimit(uint64_t coherent_seq_id, uint64_t limit) {
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (!limit || fifo.empty() || fifo.front().will_free_at <= coherent_seq_id)
++    return std::nullopt;
++  if ((fifo.size() + 1) * std::max<uint64_t>(buffer->length(), 16384) <= limit)
++    return std::nullopt;
++  return fifo.front().will_free_at;
++}
++
+ DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags) :
+     buffer(buffer),
+     flags_(flags),
+diff -ruN a/src/dxmt/dxmt_dynamic.hpp b/src/dxmt/dxmt_dynamic.hpp
+--- a/src/dxmt/dxmt_dynamic.hpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_dynamic.hpp	2026-12-22 13:51:35
+@@ -1,14 +1,24 @@
+ #pragma once
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_texture.hpp"
++#include <optional>
+ #include <queue>
+ 
+ namespace dxmt {
+ 
++// MGT: the most bytes the waiting copies of one buffer may take: DXMT_DISCARD_LIMIT_MB, 512 by default, 0 for no limit
++uint64_t DynamicBufferDiscardLimit();
++
+ class DynamicBuffer {
+ public:
+   void incRef();
+   void decRef();
++
++  // MGT: a discard takes a new allocation while the oldest earlier one is still held by a command buffer that has not
++  // completed, so discards made faster than the GPU completes them each kept a full copy (Metro Last Light Redux:
++  // 520 copies of an 88 MB buffer). Past `limit` bytes this gives the sequence the oldest waits for: the immediate
++  // context commits and waits for it, and allocate() then takes that one again.
++  std::optional<uint64_t> pendingOverLimit(uint64_t coherent_seq_id, uint64_t limit);
+ 
+   Rc<BufferAllocation> allocate(uint64_t coherent_seq_id);
+   void updateImmediateName(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation, uint32_t suballocation, bool owned_by_command_list);
+diff -ruN a/src/dxmt/dxmt_staging.cpp b/src/dxmt/dxmt_staging.cpp
+--- a/src/dxmt/dxmt_staging.cpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_staging.cpp	2026-12-22 13:51:35
+@@ -86,6 +86,16 @@
+   return ret;
+ }
+ 
++std::optional<uint64_t>
++StagingResource::renameOverLimit(uint64_t coherent_seq_id, uint64_t limit) {
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (!limit || (!fifo.empty() && fifo.front().will_free_at <= coherent_seq_id))
++    return std::nullopt;
++  if ((buffer_pool.size() + 1) * length <= limit)
++    return std::nullopt;
++  return gpu_occupied_until_finished_seq_id;
++}
++
+ void
+ StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocation) {
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+diff -ruN a/src/dxmt/dxmt_staging.hpp b/src/dxmt/dxmt_staging.hpp
+--- a/src/dxmt/dxmt_staging.hpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_staging.hpp	2026-12-22 13:51:35
+@@ -4,6 +4,7 @@
+ #include "thread.hpp"
+ #include <cstdint>
+ #include <atomic>
++#include <optional>
+ #include <queue>
+ 
+ namespace dxmt {
+@@ -27,6 +28,11 @@
+ 
+   uint64_t allocate(uint64_t coherent_seq_id);
+   void updateImmediateName(uint64_t current_seq_id, uint64_t allocation);
++
++  // MGT: a write to a staging resource the GPU still reads takes another allocation and copies the whole contents into
++  // it, and the pool keeps every one. When none is free and one more would pass `limit` bytes, this gives the sequence
++  // the GPU's use ends with: the context commits and waits, and the write maps the allocation it has, without a copy.
++  std::optional<uint64_t> renameOverLimit(uint64_t coherent_seq_id, uint64_t limit);
+ 
+   void *
+   mappedImmediateMemory() {
+diff -ruN a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+--- a/src/dxmt/dxmt_texture.cpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_texture.cpp	2026-12-22 13:51:35
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dxmt_texture.hpp"
++#include "dxmt_buffer.hpp"
+ #include "dxmt_residency.hpp"
+ #include "wsi_platform.hpp"
+ #include <atomic>
+@@ -178,7 +179,7 @@
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   WMTTextureInfo info = info_; // copy
+   info.mach_port = 0;
+-  if (flags.test(TextureAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(TextureAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(TextureAllocationFlag::CpuInvisible)) {
+@@ -208,7 +209,7 @@
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   WMTTextureInfo info = info_; // copy
+   info.mach_port = 0;
+-  if (flags.test(TextureAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(TextureAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(TextureAllocationFlag::CpuInvisible)) {

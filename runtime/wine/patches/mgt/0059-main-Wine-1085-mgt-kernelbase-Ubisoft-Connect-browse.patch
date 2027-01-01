@@ -1,0 +1,45 @@
+From a88d9b54e79c6a876b65fc8f5905c9e294a36d23 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:37:13 +0300
+Subject: [PATCH 59/80] main Wine
+ 1085-mgt-kernelbase-Ubisoft-Connect-browser-draws-in-software
+
+Carried unchanged from our earlier Wine series, patch 1085-mgt-kernelbase-Ubisoft-Connect-browser-draws-in-software.patch.
+---
+ dlls/kernelbase/launchers.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/kernelbase/launchers.c b/dlls/kernelbase/launchers.c
+index f7b62e68..13f2a29e 100644
+--- a/dlls/kernelbase/launchers.c
++++ b/dlls/kernelbase/launchers.c
+@@ -76,7 +76,10 @@ static const struct launcher_process_policy launcher_process_policies[] =
+         {L"--type=", L"--in-process-gpu", NULL},
+         L" --in-process-gpu",
+     },
+-    /* MetalSharp-Internal: launcher-compat/ubisoft-connect-in-process-gpu-v1. */
++    /* MetalSharp-Internal: launcher-compat/ubisoft-connect-in-process-gpu-v1.
++     * MetalSharp 0165: and SwiftShader for WebGL only, as for Steam's web helper. Otherwise Ubisoft Connect's browser
++     * (upc.exe itself) draws its UI through ANGLE on Direct3D 11, and its window stops updating under FEX. Only the
++     * browser gets these, so its renderers (UplayWebCore.exe --type=...) are left as they are. */
+     {
+         L"upc.exe",
+         L"\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\",
+@@ -84,7 +87,13 @@ static const struct launcher_process_policy launcher_process_policies[] =
+         NULL,
+         NULL,
+         {L"--type=", L"--in-process-gpu", NULL},
+-        L" --in-process-gpu",
++        L" --no-sandbox"
++        L" --in-process-gpu"
++        L" --disable-gpu"
++        L" --disable-d3d11"
++        L" --enable-unsafe-swiftshader"
++        L" --use-gl=angle"
++        L" --use-angle=swiftshader-webgl",
+     },
+ };
+ 
+-- 
+2.54.0 (Apple Git-157)
+

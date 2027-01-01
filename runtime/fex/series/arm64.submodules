@@ -1,0 +1,8 @@
+# The submodules the Windows build needs, at the commits FEX main 77f89219b6 (2026-12-30) records (path owner/repo commit).
+# range-v3 is newer than FEX 42b6753 had it (until 2026-12-30); the other five are the same.
+External/fmt fmtlib/fmt c07e2aa4b130b4fd359a1c6455a5201b17af01fa
+External/range-v3 ericniebler/range-v3 fe8e14a2ff16693575dfe2b24cbe1312c8592191
+External/rpmalloc FEX-Emu/rpmalloc ed227446afce6ff505b312bae1e10a3daaeeea39
+External/unordered_dense martinus/unordered_dense 3234af2c03549bc85656bfd3a86993bf1cd8aef1
+External/xxhash Cyan4973/xxHash e626a72bc2321cd320e953a0ccf1584cad60f363
+Source/Common/cpp-optparse Sonicadvance1/cpp-optparse 9f94388a339fcbb0bc95c17768eb786c85988f6e

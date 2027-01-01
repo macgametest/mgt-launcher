@@ -1,0 +1,16 @@
+idtech-metal: two more vertex formats for ray tracing builds (MGT)
+
+R16G16B16_UNORM and R16G16B16_SNORM (84, 85), which Wolfenstein: Youngblood's bottom level
+structures use: Metal's ushort3 / short3 normalised formats, not float3 (the default).
+
+--- a/src/render/rn_rt.m	2026-12-08 17:18:07
++++ b/src/render/rn_rt.m	2026-12-08 17:18:07
+@@ -353,6 +353,8 @@
+     case 83:  return MTLAttributeFormatHalf2;
+     case 91:  return MTLAttributeFormatUShort3Normalized;    // R16G16B16A16_UNORM
+     case 92:  return MTLAttributeFormatShort3Normalized;     // R16G16B16A16_SNORM
++    case 84:  return MTLAttributeFormatUShort3Normalized;    // R16G16B16_UNORM (MGT: Wolfenstein: Youngblood's)
++    case 85:  return MTLAttributeFormatShort3Normalized;     // R16G16B16_SNORM
+     default: { static int said; if (said++ < 10) RN_LOG("rt: vertex format %d not mapped (float3 assumed)\n", (int)f); }
+         return MTLAttributeFormatFloat3;
+     }

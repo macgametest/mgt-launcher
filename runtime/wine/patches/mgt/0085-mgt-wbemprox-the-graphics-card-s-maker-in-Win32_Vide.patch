@@ -1,0 +1,57 @@
+From 0a015491447130264131cee47cf7680751baf1bc Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 30 Nov 2026 20:08:05 +0300
+Subject: [PATCH 85/87] mgt: wbemprox: the graphics card's maker in
+ Win32_VideoController
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/wbemprox/builtin.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/wbemprox/builtin.c b/dlls/wbemprox/builtin.c
+index f1c0b24..125eafa 100644
+--- a/dlls/wbemprox/builtin.c
++++ b/dlls/wbemprox/builtin.c
+@@ -561,7 +561,7 @@ static const struct column col_sysrestore[] =
+ static const struct column col_videocontroller[] =
+ {
+     { L"AcceleratorCapabilities",     CIM_UINT16|CIM_FLAG_ARRAY },
+-    { L"AdapterCompatibility",        CIM_STRING },
++    { L"AdapterCompatibility",        CIM_STRING|COL_FLAG_DYNAMIC },
+     { L"AdapterDACType",              CIM_STRING|COL_FLAG_DYNAMIC },
+     { L"AdapterRAM",                  CIM_UINT32 },
+     { L"Availability",                CIM_UINT16 },
+@@ -4696,6 +4696,7 @@ struct display_adapter
+     WCHAR *driver_date;
+     WCHAR *driver_desc;
+     WCHAR *driver_version;
++    WCHAR *provider;
+     WCHAR *pnpdevice_id;
+     WCHAR *dac_type;
+     DWORD  memory_size;
+@@ -4780,6 +4781,7 @@ static struct display_adapter *get_display_adapters( UINT *count )
+         ret[i].driver_date = get_reg_value( key_instance, L"DriverDate" );
+         ret[i].driver_desc = get_reg_value( key_instance, L"DriverDesc" );
+         ret[i].driver_version = get_reg_value( key_instance, L"DriverVersion" );
++        ret[i].provider = get_reg_value( key_instance, L"ProviderName" ); /* MGT: set by win32u */
+         ret[i].pnpdevice_id = instance_id;
+         ret[i].dac_type = get_reg_value( key_instance, L"HardwareInformation.DacType" );
+         ret[i].memory_size = get_reg_value_dword( key_instance, L"HardwareInformation.MemorySize" );
+@@ -4794,6 +4796,7 @@ static struct display_adapter *get_display_adapters( UINT *count )
+                     free( ret[i].driver_date );
+                     free( ret[i].driver_desc );
+                     free( ret[i].driver_version );
++                    free( ret[i].provider );
+                     free( ret[i].pnpdevice_id );
+                     free( ret[i].dac_type );
+                 }
+@@ -4869,7 +4872,7 @@ static enum fill_status fill_videocontroller( struct table *table, const struct
+     for (i = 0; i < count; i++)
+     {
+         rec = (struct record_videocontroller *)(table->data + offset);
+-        rec->adapter_compatibility = L"(Standard display types)";
++        rec->adapter_compatibility = adapters[i].provider ? adapters[i].provider : wcsdup( L"(Standard display types)" );
+         rec->adapter_dactype       = adapters[i].dac_type;
+         rec->adapter_ram           = adapters[i].memory_size;
+         rec->availability          = 3; /* Running or Full Power */

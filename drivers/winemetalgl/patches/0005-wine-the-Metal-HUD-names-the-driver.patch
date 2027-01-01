@@ -1,0 +1,65 @@
+The Metal Performance HUD names this driver once it shows a picture in a visible window (MGT_HUD_DRIVERS, from MGT
+Launcher). A program that only makes an OpenGL window to see what there is, and draws with another driver, gets no line.
+
+--- a/src/wine/unix/unix_wgl.c
++++ b/src/wine/unix/unix_wgl.c
+@@ -709,6 +709,7 @@
+      * compositor would; SwapBuffers itself succeeds. Presenting may wait for
+      * a drawable: not under the lock. */
+     wmgl.surface_swap( surface );
++    if (params->window.visible) wmgl_window_name_driver();
+     params->ret = TRUE;
+     return STATUS_SUCCESS;
+ done:
+--- a/src/wine/unix/unix_window.m
++++ b/src/wine/unix/unix_window.m
+@@ -276,6 +276,38 @@
+     __atomic_store_n( &host->placed, 0, __ATOMIC_RELEASE );
+ }
+ 
++/* The Metal Performance HUD names this driver once it shows a picture in a visible window; a program that only makes an
++ * OpenGL window to ask what there is gets no line. MGT_HUD_DRIVERS lists the names, "<driver>=<text>|<driver>=<text>";
++ * ours is winemetalgl, not a library's name, which Wine would add as soon as winemac makes a layer. Apple documents no
++ * way to add a line: where a class or a method is missing there is none, and nothing else changes. */
++void wmgl_window_name_driver( void )
++{
++    static dispatch_once_t once;
++
++    dispatch_once( &once, ^{ @autoreleasepool {
++        const char *drivers = getenv( "MGT_HUD_DRIVERS" );
++        NSString *text = nil, *key = @"com.macgametest.driver.winemetalgl", *after = @"com.apple.hud-graph.default";
++        BOOL service = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27;
++        Class class = objc_lookUpClass( service ? "MTLHUDService" : "_CADeveloperHUDProperties" );
++        SEL instance = sel_registerName( "instance" ), update = sel_registerName( "updateLabel:value:" );
++        SEL add = sel_registerName( service ? "insertMetric:after:name:unit:nameColor:valueColor:visualType:options:"
++                                            : "addLabel:after:" );
++        id hud;
++
++        for (NSString *entry in [@(drivers ? drivers : "") componentsSeparatedByString:@"|"])
++            if ([entry hasPrefix:@"winemetalgl="]) text = [entry substringFromIndex:strlen( "winemetalgl=" )];
++        if (!text || !class || ![(id)class respondsToSelector:instance]) return;
++        hud = ((id (*)(id, SEL))objc_msgSend)( (id)class, instance );
++        if (![hud respondsToSelector:add] || ![hud respondsToSelector:update]) return;
++        if (service)
++            ((BOOL (*)(id, SEL, id, id, id, id, uint32_t, uint32_t, uint32_t, uint64_t))objc_msgSend)
++                ( hud, add, key, after, @"", @"", UINT32_MAX, UINT32_MAX, 1, 0 );
++        else
++            ((BOOL (*)(id, SEL, id, id))objc_msgSend)( hud, add, key, after );
++        ((void (*)(id, SEL, id, id))objc_msgSend)( hud, update, key, text );
++    } } );
++}
++
+ void *wmgl_window_create( const struct wmgl_placement *placement, void *device, void **layer )
+ {
+     struct macdrv_functions_t *functions = winemac_functions();
+--- a/src/wine/unix/wmgl_window.h
++++ b/src/wine/unix/wmgl_window.h
+@@ -43,6 +43,8 @@
+ double wmgl_window_refresh_period( void *host );
+ /* Takes the layer off the window, and frees the host. */
+ void wmgl_window_destroy( void *host );
++/* The Metal HUD gets a line with this driver's name (MGT_HUD_DRIVERS); once. */
++void wmgl_window_name_driver( void );
+ /* The Metal device the core renders with. */
+ void *wmgl_window_default_device( void );
+ 

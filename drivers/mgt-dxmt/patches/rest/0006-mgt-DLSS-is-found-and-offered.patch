@@ -1,0 +1,100 @@
+DLSS for Direct3D 11 and 12 is found and offered by the driver's own NGX core and NVAPI.
+
+MGT: DLSS after a game on another driver (Hogwarts Legacy after a Kiln game, 2026-12-22): NVIDIA's loader reads nvlddmkm's
+NGXCore NGXPath before NGXCore FullPath, so both name this driver's core at each start (as Mullion's DXGI); values of the setup
+aren't taken out by a program without DLSS. NvAPI_GetLogicalGPUFromPhysicalGPU, which Streamline asks. The Metal HUD's line in
+Direct3D 12 too (Alloy took it out).
+--- a/src/dxgi/dxgi.cpp
++++ b/src/dxgi/dxgi.cpp
+@@ -22,7 +22,9 @@
+ #ifdef __i386__
+   return;
+ #endif
+-  HKEY key1 = nullptr, key2 = nullptr, key3 = nullptr;
++  if (env::getEnvVar("DXMT_ENABLE_NVEXT") != "1")
++    return;
++  HKEY key1 = nullptr, key2 = nullptr, key3 = nullptr, key4 = nullptr;
+   auto name1 = L"{41FCC608-8496-4DEF-B43E-7D9BD675A6FF}";
+   auto name2 = L"FullPath";
+   WCHAR value3[] = L"C:\\Windows\\System32";
+@@ -34,18 +36,19 @@
+                       0, KEY_ALL_ACCESS, nullptr, &key2, nullptr) ||
+       RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                       L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", 0,
+-                      nullptr, 0, KEY_ALL_ACCESS, nullptr, &key3, nullptr)) {
++                      nullptr, 0, KEY_ALL_ACCESS, nullptr, &key3, nullptr) ||
++      RegCreateKeyExW(HKEY_LOCAL_MACHINE,
++                      L"SYSTEM\\ControlSet001\\Services\\nvlddmkm\\NGXCore", 0,
++                      nullptr, 0, KEY_ALL_ACCESS, nullptr, &key4, nullptr)) {
+     goto cleanup;
+   }
+-  if (env::getEnvVar("DXMT_ENABLE_NVEXT") != "1") {
+-    RegDeleteValueW(key1, name1);
+-    RegDeleteValueW(key2, name1);
+-    RegDeleteValueW(key3, name2);
+-  } else {
++  {
+     DWORD _1 = 1;
+     RegSetValueExW(key1, name1, 0, REG_DWORD, (const BYTE *)&_1, sizeof(_1));
+     RegSetValueExW(key2, name1, 0, REG_DWORD, (const BYTE *)&_1, sizeof(_1));
+     RegSetValueExW(key3, name2, 0, REG_SZ, (const BYTE *)value3, sizeof(value3));
++    // NVIDIA's loader reads this one first; another driver's DLSS may have left its own folder in it
++    RegSetValueExW(key4, L"NGXPath", 0, REG_SZ, (const BYTE *)value3, sizeof(value3));
+     Logger::info("Vendor extension enabled: NVEXT");
+     g_extension_enabled = VendorExtension::Nvidia;
+   }
+@@ -53,6 +56,7 @@
+   if (key1) RegCloseKey(key1);
+   if (key2) RegCloseKey(key2);
+   if (key3) RegCloseKey(key3);
++  if (key4) RegCloseKey(key4);
+ };
+ 
+ // NGX, inside the game, loads its core (nvngx.dll) only when the file's signature chains to a trusted root. With NVEXT
+--- a/src/nvapi/nvapi.cpp
++++ b/src/nvapi/nvapi.cpp
+@@ -282,6 +282,22 @@
+   }
+ 
+   return NVAPI_OK;
++}
++
++// a logical GPU is one physical one here, both named by the Metal device's registry ID (as in Mullion)
++NVAPI_INTERFACE
++NvAPI_GetLogicalGPUFromPhysicalGPU(NvPhysicalGpuHandle hPhysicalGPU, NvLogicalGpuHandle *pLogicalGPU) {
++  if (!pLogicalGPU)
++    return NVAPI_INVALID_ARGUMENT;
++
++  auto devices = WMT::CopyAllDevices();
++  for (unsigned i = 0; i < devices.count(); i++) {
++    if (uint64_t(hPhysicalGPU) == devices.object(i).registryID()) {
++      *pLogicalGPU = (NvLogicalGpuHandle)hPhysicalGPU;
++      return NVAPI_OK;
++    }
++  }
++  return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
+ }
+ 
+ NVAPI_INTERFACE
+@@ -913,6 +929,8 @@
+     return (void *)&NvAPI_EnumPhysicalGPUs;
+   case 0x48b3ea59:
+     return (void *)&NvAPI_EnumLogicalGPUs;
++  case 0xadd604d1:
++    return (void *)&NvAPI_GetLogicalGPUFromPhysicalGPU;
+   case 0x34ef9506:
+     return (void *)&NvAPI_GetPhysicalGPUsFromDisplay;
+   case 0x351da224:
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -241,8 +241,8 @@
+       init_refresh_rate_ = (double)current_mode.refreshRate.numerator / (double)current_mode.refreshRate.denominator;
+     }
+ 
+-    // Nothing of the engine's goes on Apple's Metal HUD (it had a "Custom Metrics" section naming the engine; the
+-    // user asked for it gone, 2026-12-08). The engine and the DXMT version it's built from are in the log.
++    // MGT: Alloy shows nothing of its own on Apple's Metal HUD; MGT Launcher names the driver there
++    hud.initialize(GetVersionDescriptionText(12, device_->GetFeatureLevel()));
+     Logger::info(str::format("Alloy Game Engine DirectX 1–12, built from ", GetVersionDescriptionText(12, device_->GetFeatureLevel())));
+ 
+     backbuffer_desc_ = D3D12_RESOURCE_DESC{

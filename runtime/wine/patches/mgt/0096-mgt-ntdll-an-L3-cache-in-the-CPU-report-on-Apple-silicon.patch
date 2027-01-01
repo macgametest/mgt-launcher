@@ -1,0 +1,46 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: ntdll: an L3 cache in the CPU report on Apple silicon
+
+macOS gives no hw.l3cachesize on Apple silicon, so GetLogicalProcessorInformation(Ex) listed no L3. Every x64 PC has
+one, and a program may count on it: Indiana Jones and the Great Circle divides the L3's size by the number of L3 caches
+and stopped with a divide by zero before its first frame. When the Mac gives no size, one L3 shared by all logical CPUs
+is reported, as large as the largest L2 (the performance cores').
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -1396,6 +1396,7 @@
+     ULONG_PTR all_cpus_mask = 0;
+     CACHE_DESCRIPTOR cache[10];
+     LONGLONG cache_size, cache_line_size, cache_sharing[10];
++    BOOL l3_for_all = FALSE;
+     size_t size;
+     unsigned int p, i, j, k;
+ 
+@@ -1456,6 +1457,17 @@
+     size = sizeof(cache_size);
+     if (!sysctlbyname("hw.l3cachesize", &cache_size, &size, NULL, 0))
+         cache[4].Size = cache_size;
++    if (!cache[4].Size)
++    {
++        /* MGT: Apple silicon has no hw.l3cachesize, and x64 programs expect the L3 every x64 PC reports (some size
++         * work by it). Report one L3 shared by all logical CPUs, as large as the largest L2 (the performance cores'). */
++        size = sizeof(cache_size);
++        if (!sysctlbyname("hw.perflevel0.l2cachesize", &cache_size, &size, NULL, 0) && cache_size > 0)
++            cache[4].Size = cache_size;
++        else
++            cache[4].Size = cache[3].Size;
++        l3_for_all = TRUE;
++    }
+ 
+     size = sizeof(cache_sharing);
+     if (sysctlbyname("hw.cacheconfig", cache_sharing, &size, NULL, 0) < 0)
+@@ -1472,6 +1484,7 @@
+         cache_sharing[3] = cache_sharing[2];
+         cache_sharing[2] = cache_sharing[1];
+     }
++    if (l3_for_all) cache_sharing[4] = lcpu_no;   /* MGT: the reported L3 is shared by all */
+ 
+     for(p = 0; p < pkgs_no; ++p)
+     {

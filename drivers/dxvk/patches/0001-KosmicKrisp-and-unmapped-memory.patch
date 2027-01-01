@@ -1,0 +1,132 @@
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index 28077e6d..c7f55a3e 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -58,15 +58,18 @@ namespace dxvk {
+     this->disableA8RT                   = config.getOption<bool>        ("d3d9.disableA8RT",                   false);
+     this->memoryTrackTest               = config.getOption<bool>        ("d3d9.memoryTrackTest",               false);
+     this->forceSamplerTypeSpecConstants = config.getOption<bool>        ("d3d9.forceSamplerTypeSpecConstants", false);
++    // The Mac drivers: both run on tile-based Apple GPUs, and the fork's shader converter emits
++    // texture slots for the de-aliased bindings.
++    const bool isMoltenVK = adapter != nullptr && (adapter->matchesDriver(VK_DRIVER_ID_MOLTENVK)
++                                                || adapter->matchesDriver(VK_DRIVER_ID_MESA_KOSMICKRISP));
+     Tristate deAliasSamplers            = config.getOption<Tristate>    ("d3d9.deAliasedSamplers",              Tristate::Auto);
+     this->deAliasedSamplers             = deAliasSamplers == Tristate::Auto
+-      ? adapter != nullptr && adapter->matchesDriver(VK_DRIVER_ID_MOLTENVK)
++      ? isMoltenVK
+       : deAliasSamplers == Tristate::True;
+ 
+     // Tile-based Apple GPUs cannot read a render target that is being rendered to (pixels of
+     // neighbouring tiles may still be in tile memory: black lines along 32x32 tiles in GTA IV),
+     // and MoltenVK cannot implement the by-region barrier DXVK uses, so sample a copy instead.
+-    const bool isMoltenVK = adapter != nullptr && adapter->matchesDriver(VK_DRIVER_ID_MOLTENVK);
+     Tristate hazardCopies               = config.getOption<Tristate>    ("d3d9.renderTargetHazardCopies",       Tristate::Auto);
+     this->renderTargetHazardCopies      = hazardCopies == Tristate::Auto ? isMoltenVK : hazardCopies == Tristate::True;
+     this->sharedRenderTargetHazardCopies = isMoltenVK && !this->renderTargetHazardCopies;
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index db09fba2..c119a849 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -852,7 +852,7 @@ namespace dxvk {
+       ENABLE_FEATURE(core.features, fillModeNonSolid, true),
+       ENABLE_FEATURE(core.features, fragmentStoresAndAtomics, true),
+       ENABLE_FEATURE(core.features, fullDrawIndexUint32, true),
+-      ENABLE_FEATURE(core.features, geometryShader, true),
++      ENABLE_FEATURE(core.features, geometryShader, false),
+       ENABLE_FEATURE(core.features, imageCubeArray, true),
+       ENABLE_FEATURE(core.features, independentBlend, true),
+       ENABLE_FEATURE(core.features, largePoints, false),
+@@ -950,7 +950,7 @@ namespace dxvk {
+       ENABLE_EXT_FEATURE(extCustomBorderColor, customBorderColorWithoutFormat, false),
+ 
+       /* Depth clip matches D3D semantics where depth clamp does not */
+-      ENABLE_EXT_FEATURE(extDepthClipEnable, depthClipEnable, true),
++      ENABLE_EXT_FEATURE(extDepthClipEnable, depthClipEnable, false),
+ 
+       /* Controls depth bias behaviour with emulated depth formats */
+       ENABLE_EXT_FEATURE(extDepthBiasControl, depthBiasControl, false),
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index 2c5334dc..fedbb835 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -588,8 +588,13 @@ namespace dxvk {
+ 
+     // Set up depth clip state. Require depth clip support,
+     // this is *not* equivalent to disabling depth clamp.
+-    rsDepthClipInfo.pNext = std::exchange(rsInfo.pNext, &rsDepthClipInfo);
+-    rsDepthClipInfo.depthClipEnable = state.rs.depthClipEnable();
++    // Without the extension, clip follows depth clamp: correct for D3D9, where depth clip is always on.
++    if (device->features().extDepthClipEnable.depthClipEnable) {
++      rsDepthClipInfo.pNext = std::exchange(rsInfo.pNext, &rsDepthClipInfo);
++      rsDepthClipInfo.depthClipEnable = state.rs.depthClipEnable();
++    } else {
++      rsInfo.depthClampEnable = !state.rs.depthClipEnable();
++    }
+ 
+     // Set up conservative rasterization if requested by the application.
+     if (state.rs.conservativeMode() != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT) {
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index fc18044d..5c09f044 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -888,7 +888,7 @@ namespace dxvk {
+       }
+ 
+       if (size * minResourcesPerChunk > maxChunkSize) {
+-        DxvkDeviceMemory memory = allocateDeviceMemory(type, requirements.size, nullptr);
++        DxvkDeviceMemory memory = allocateDeviceMemory(type, requirements.size, allocationInfo.properties, nullptr);
+ 
+         if (!memory.memory)
+           continue;
+@@ -924,7 +924,7 @@ namespace dxvk {
+ 
+     for (auto typeIndex : bit::BitMask(requirements.memoryTypeBits & getMemoryTypeMask(allocationInfo.properties))) {
+       auto& type = m_memTypes[typeIndex];
+-      memory = allocateDeviceMemory(type, requirements.size, next);
++      memory = allocateDeviceMemory(type, requirements.size, allocationInfo.properties, next);
+ 
+       if (likely(memory.memory != VK_NULL_HANDLE)) {
+         mapDeviceMemory(memory, allocationInfo.properties);
+@@ -1337,6 +1337,7 @@ namespace dxvk {
+   DxvkDeviceMemory DxvkMemoryAllocator::allocateDeviceMemory(
+           DxvkMemoryType&       type,
+           VkDeviceSize          size,
++          VkMemoryPropertyFlags properties,
+     const void*                 next) {
+     auto vk = m_device->vkd();
+ 
+@@ -1356,6 +1357,13 @@ namespace dxvk {
+     }
+ 
+     VkMemoryAllocateInfo memoryInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, next };
++
++    // Tells our Wine that this memory is never mapped, so a 32-bit process needs no
++    // low-address import for it. KosmicKrisp can't place textures in imported memory.
++    VkMemoryDedicatedAllocateInfo unmappedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
++
++    if (env::is32BitHostPlatform() && !next && !(properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++      memoryInfo.pNext = &unmappedInfo;
+     memoryInfo.allocationSize = size;
+     memoryInfo.memoryTypeIndex = type.index;
+ 
+@@ -1508,7 +1516,7 @@ namespace dxvk {
+     DxvkDeviceMemory chunk = { };
+ 
+     while (!chunk.memory && desiredSize >= std::max(requiredSize, DxvkMemoryPool::MinChunkSize)) {
+-      chunk = allocateDeviceMemory(type, desiredSize, nullptr);
++      chunk = allocateDeviceMemory(type, desiredSize, properties, nullptr);
+       desiredSize /= 2u;
+     }
+ 
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index a8e4486f..4e44612c 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -1403,6 +1403,7 @@ namespace dxvk {
+     DxvkDeviceMemory allocateDeviceMemory(
+             DxvkMemoryType&       type,
+             VkDeviceSize          size,
++            VkMemoryPropertyFlags properties,
+       const void*                 next);
+ 
+     void assignMemoryDebugName(

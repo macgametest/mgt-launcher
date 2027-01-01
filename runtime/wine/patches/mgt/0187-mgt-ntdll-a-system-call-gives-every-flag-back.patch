@@ -1,0 +1,82 @@
+ntdll: a program's own system call gives every flag back
+
+Windows: a system call leaves the flags as they were. On CrossArchitecture the thread goes back into the program with
+the flags of the ARM context, which has no direction, parity and auxiliary flag, so those three were lost. r11 holds the
+program's flags at that point (the syscall instruction puts them there): they are taken from it.
+
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -2364,20 +2364,23 @@
+  */
+ static BOOL read_x64_memory( const void *addr, void *buffer, SIZE_T size );
+ 
+-static void mgt_return_to_program( ARM64_NT_CONTEXT *context )
++/* returns whether r11 holds the program's flags, all of them: the ARM ones have no direction, parity and auxiliary flag */
++static BOOL mgt_return_to_program( ARM64_NT_CONTEXT *context )
+ {
+     BYTE code[2];
+-    if (context->Pc < emulator_code_start || context->Pc >= emulator_code_end || context->X0 < 0x10000) return;
+-    if (read_x64_memory( (void *)(context->X0 - 2), code, 2 ) && (code[0] != 0x0f || code[1] != 0x05)) return;
++    if (context->Pc < emulator_code_start || context->Pc >= emulator_code_end || context->X0 < 0x10000) return FALSE;
++    if (read_x64_memory( (void *)(context->X0 - 2), code, 2 ) && (code[0] != 0x0f || code[1] != 0x05)) return FALSE;
+     context->Pc = context->X0;
+-    context->Cpsr = eflags_to_cpsr( context->X5 );  /* r11 holds the program's flags */
++    context->Cpsr = eflags_to_cpsr( context->X5 );
++    return TRUE;
+ }
+ 
+ NTSTATUS WINAPI mgt_refused_syscall(void);
+ NTSTATUS WINAPI __attribute__((used)) mgt_refused_syscall(void) { return STATUS_INVALID_SYSTEM_SERVICE; }
+ 
+-static void mgt_emulate_call( ARM64_NT_CONTEXT *context )
++static void mgt_emulate_call( ARM64_NT_CONTEXT *context, BOOL flags_in_r11 )
+ {
++    if (flags_in_r11) context->X8 |= 0x4000000000000000ull;
+     if (context->Cpsr & 0x200000)  /* the trap flag */
+     {
+         context->Cpsr &= ~0x200000;
+@@ -2388,7 +2391,8 @@
+ 
+ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+ {
+-    mgt_return_to_program( context );
++    BOOL flags_in_r11 = mgt_return_to_program( context );
++
+     if (context->X8 >= 0x1000 && mgt_win32_syscalls[0] && context->X8 - 0x1000 < (ULONG_PTR)mgt_win32_syscalls[1])
+     {
+         context->X0 = context->X4;
+@@ -2396,7 +2400,7 @@
+         context->Sp -= 0xc00;  /* see invoke_arm64ec_syscall */
+         context->Pc = (ULONG_PTR)invoke_arm64ec_syscall;
+         get_arm64ec_cpu_area()->InSimulation = 1;
+-        mgt_emulate_call( context );
++        mgt_emulate_call( context, flags_in_r11 );
+     }
+     if (context->X8 < __nb_syscalls)  /* syscall number in rax */
+     {
+@@ -2420,7 +2424,7 @@
+ 
+     /* return to x64 code so that the syscall entry thunk is invoked properly */
+     get_arm64ec_cpu_area()->InSimulation = 1;
+-    mgt_emulate_call( context );
++    mgt_emulate_call( context, flags_in_r11 );
+ }
+ 
+ 
+diff --git a/dlls/ntdll/signal_x86_64.c b/dlls/ntdll/signal_x86_64.c
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -156,7 +156,10 @@
+                    ".seh_setframe %rbp,0\n\t"
+                    ".seh_endprologue\n\t"
+                    "pushq %r11\n\t"
+-                   "btrq $63,%rax\n\t"          /* the trap flag was set */
++                   "btrq $62,%rax\n\t"          /* r11 has all of the program's flags */
++                   "jnc 8f\n\t"
++                   "movq %r11,24(%rbp)\n"
++                   "8:\tbtrq $63,%rax\n\t"      /* the trap flag was set */
+                    "jnc 7f\n\t"
+                    "orl $0x100,24(%rbp)\n"
+                    "7:\t"

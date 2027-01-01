@@ -1,0 +1,3864 @@
+Ray tracing, stage 2: state objects, shader tables and DispatchRays.
+
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -575,6 +575,33 @@
+   const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
+ );
+ 
++/* MGT: ray tracing pipelines (dxil_converter_rayshader.cpp) */
++struct MGT_RAY_LIBRARY {
++  const void *container; /* a whole DXBC container */
++  size_t size;
++};
++
++struct MGT_RAY_SHADER {
++  struct MGT_RAY_LIBRARY library;
++  const struct MGT_RAY_LIBRARY *others; /* the libraries whose functions it may call */
++  size_t other_count;
++  const char *name; /* of its function */
++  const void *global_root; /* containers of root signatures, or null */
++  size_t global_root_size;
++  const void *local_root;
++  size_t local_root_size;
++  uint64_t local_static_samplers; /* the address of the local root signature's, encoded */
++  bool only_check; /* whether its root signatures bind every resource it uses: nothing is compiled */
++};
++
++/* The functions of a library, as MGT_RAY_FUNCTION in airconv_ray.h says */
++AIRCONV_API int MGTRayLibraryRead(const struct MGT_RAY_LIBRARY *library, sm50_bitcode_t *list, sm50_error_t *error);
++/* One ray tracing shader as a Metal library of a visible function, `name` */
++AIRCONV_API int MGTRayShaderCompile(
++  const struct MGT_RAY_SHADER *shader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args, const char *name,
++  sm50_bitcode_t *bitcode, sm50_error_t *error
++);
++
+ AIRCONV_API void SM50GetArgumentsInfo(
+   sm50_shader_t pShader, struct MTL_SM50_SHADER_ARGUMENT *pConstantBuffers,
+   struct MTL_SM50_SHADER_ARGUMENT *pArguments
+--- /dev/null
++++ b/src/airconv/airconv_ray.h
+@@ -0,0 +1,126 @@
++/*
++ * MGT: what ray tracing pipelines share between the shader converter (dxil_converter_rayshader.cpp), the Metal runtime
++ * (dxmt_command.metal) and Direct3D 12 (d3d12_state_object.cpp). Plain C, also read as Metal. The design is Mullion's
++ * (dttdrv/mullion, LGPL-2.1+).
++ *
++ * Every ray tracing shader is a Metal visible function with a slot of its own, the same in every pipeline of the
++ * process. A pipeline's function table holds the runtime's functions and its shaders at their slots.
++ */
++#pragma once
++
++#ifdef __METAL_VERSION__
++typedef ulong mgt_ray_qword;
++typedef uint mgt_ray_dword;
++#else
++#include <stdint.h>
++typedef uint64_t mgt_ray_qword;
++typedef uint32_t mgt_ray_dword;
++#endif
++
++enum MGT_RAY_SLOT {
++  MGT_RAY_SLOT_NONE,
++  MGT_RAY_SLOT_TRACE,
++  MGT_RAY_SLOT_REPORT_HIT,
++  MGT_RAY_SLOT_CALL,
++  MGT_RAY_SLOT_FIRST_SHADER,
++};
++
++/* A shader identifier: the slots of a hit group's closest hit, any hit and intersection shaders, 0 for none; any
++   other shader is the first. In a shader table the local root arguments follow it. */
++struct MGT_RAY_IDENTIFIER {
++  mgt_ray_dword function[3];
++  mgt_ray_dword reserved[5];
++};
++
++/* D3D12_DISPATCH_RAYS_DESC as the kernel gets it */
++struct MGT_RAY_DISPATCH {
++  mgt_ray_qword ray_generation_record;
++  mgt_ray_qword miss_table;
++  mgt_ray_qword miss_stride;
++  mgt_ray_qword hit_group_table;
++  mgt_ray_qword hit_group_stride;
++  mgt_ray_qword callable_table;
++  mgt_ray_qword callable_stride;
++  mgt_ray_dword dimensions[3];
++  mgt_ray_dword pipeline_flags; /* D3D12_RAYTRACING_PIPELINE_FLAGS, which are ray flags for every trace */
++};
++
++/* TraceRay's arguments but the payload, in DXIL's order */
++struct MGT_RAY_TRACE {
++  mgt_ray_qword scene; /* the address of the acceleration structure's memory */
++  mgt_ray_dword flags;
++  mgt_ray_dword mask;
++  mgt_ray_dword ray_contribution;
++  mgt_ray_dword geometry_multiplier;
++  mgt_ray_dword miss_index;
++  float origin[3];
++  float tmin;
++  float direction[3];
++  float tmax;
++  mgt_ray_dword padding;
++};
++
++/* what an any hit shader decided: it accepts its hit unless it calls IgnoreHit or AcceptHitAndEndSearch */
++enum MGT_RAY_VERDICT {
++  MGT_RAY_VERDICT_ACCEPT,
++  MGT_RAY_VERDICT_IGNORE,
++  MGT_RAY_VERDICT_END_SEARCH,
++};
++
++/* A root argument that a command of an indirect dispatch sets. */
++struct MGT_RAY_ROOT_COPY {
++  mgt_ray_dword from; /* in dwords, in the command */
++  mgt_ray_dword to;   /* in dwords, in the root arguments */
++  mgt_ray_dword count;
++  mgt_ray_dword reserved;
++};
++
++/* An indirect dispatch: mgt_ray_dispatch_arguments makes what the kernel reads of one command, and the count of its
++   threadgroups. */
++struct MGT_RAY_INDIRECT {
++  mgt_ray_qword command; /* addresses: of the command */
++  mgt_ray_qword count;   /* of how many commands run, or 0 */
++  mgt_ray_qword dispatch;
++  mgt_ray_qword threadgroups; /* three dwords */
++  mgt_ray_qword root_copies;  /* MGT_RAY_ROOT_COPY, of the root arguments that the command sets */
++  mgt_ray_qword root_arguments;
++  mgt_ray_dword index;        /* of this command */
++  mgt_ray_dword pipeline_flags;
++  mgt_ray_dword root_copy_count;
++  mgt_ray_dword rays;         /* where the D3D12_DISPATCH_RAYS_DESC is, in dwords in the command */
++};
++
++#define MGT_RAY_THREADGROUP_WIDTH 8
++#define MGT_RAY_THREADGROUP_HEIGHT 4
++
++/* What MGTRayLibraryRead gives: for each function of a library one of these, then its name, then `imports` names of
++   other libraries' functions that it calls. A name is its length (a mgt_ray_dword) and its bytes. */
++struct MGT_RAY_FUNCTION {
++  mgt_ray_dword kind; /* MGT_RAY_KIND, 0 for a function that is no ray tracing shader */
++  mgt_ray_dword payload_size;
++  mgt_ray_dword attribute_size;
++  mgt_ray_dword imports;
++};
++
++/* DXIL's kinds of ray tracing shaders */
++enum MGT_RAY_KIND {
++  MGT_RAY_KIND_NONE = 0,
++  MGT_RAY_KIND_RAY_GENERATION = 7,
++  MGT_RAY_KIND_INTERSECTION = 8,
++  MGT_RAY_KIND_ANY_HIT = 9,
++  MGT_RAY_KIND_CLOSEST_HIT = 10,
++  MGT_RAY_KIND_MISS = 11,
++  MGT_RAY_KIND_CALLABLE = 12,
++};
++
++/* the kernel's buffers, after the root arguments (0) and static samplers (1) */
++enum MGT_RAY_BINDING {
++  MGT_RAY_BINDING_DISPATCH = 2,
++  MGT_RAY_BINDING_FUNCTIONS = 3,
++};
++
++/* the kernel's function constants */
++enum MGT_RAY_CONSTANT {
++  MGT_RAY_CONSTANT_ANY_HIT = 0x110,
++  MGT_RAY_CONSTANT_INTERSECTION = 0x111,
++};
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -29,9 +29,28 @@
+ 
+ class RootSignatureBindingMap : public BindingMap {
+ public:
++  // MGT: a ray tracing shader is no entry point, so its root arguments and static samplers aren't arguments of its
++  // function: these say where they are, and at which byte each field of `RootArgumentsType` is.
++  llvm::Value *RootArguments = nullptr;
++  llvm::Value *StaticSamplers = nullptr;
++  llvm::StructType *RootArgumentsType = nullptr;
++  std::vector<uint32_t> RootArgumentOffsets;
++
+   llvm::Value *
++  GetRayArgumentPointer(llvm::air::AIRBuilder &AIR, uint32_t Index, llvm::Type *Type) {
++    auto &B = AIR.builder;
++    return B.CreatePointerCast(
++        B.CreateGEP(B.getInt8Ty(), RootArguments, B.getInt32(RootArgumentOffsets[Index])), Type->getPointerTo(2)
++    );
++  }
++
++  llvm::Value *
+   GetArgument(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
+     auto &B = AIR.builder;
++    if (RootArguments) {
++      auto Type = RootArgumentsType->getElementType(Index);
++      return B.CreateLoad(Type, GetRayArgumentPointer(AIR, Index, Type));
++    }
+     auto Fn = B.GetInsertBlock()->getParent();
+     auto Arg = Fn->getArg(TableIndex);
+     auto TyArg = llvm::cast<llvm::PointerType>(Arg->getType())->getNonOpaquePointerElementType();
+@@ -89,6 +108,8 @@
+   llvm::Value *
+   GetRootConstantPointer(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
+     auto &B = AIR.builder;
++    if (RootArguments)
++      return GetRayArgumentPointer(AIR, Index, AIR.getIntTy(4));
+     auto Fn = B.GetInsertBlock()->getParent();
+     auto Arg = Fn->getArg(TableIndex);
+     auto TyArg = llvm::cast<llvm::PointerType>(Arg->getType())->getNonOpaquePointerElementType();
+@@ -107,7 +128,7 @@
+     auto DescriptorOffset = Iter->second.second;
+     if (DescriptorOffset == ~0u - 1) {
+       auto Pointer = GetRootConstantPointer(Builder, RootSignatureArgumentIndex, CBuf.arg_index);
+-      return ConstantBufferDescriptor{Pointer, nullptr};
++      return ConstantBufferDescriptor{Pointer, nullptr, RootArguments ? 4u : 16u};
+     }
+     if (DescriptorOffset == ~0u) {
+       auto Pointer = GetArgument(Builder, RootSignatureArgumentIndex, CBuf.arg_index);
+@@ -168,7 +189,10 @@
+       if (~StaticSamplerArgumentIndex == 0)
+         return {};
+       auto [SamplerH, CubeSampler, Metadata] = GetSamplerDescriptor(
+-          Builder, Builder.builder.GetInsertBlock()->getParent()->getArg(StaticSamplerArgumentIndex), Index,
++          Builder,
++          StaticSamplers ? StaticSamplers
++                         : Builder.builder.GetInsertBlock()->getParent()->getArg(StaticSamplerArgumentIndex),
++          Index,
+           Sampler.range.lower_bound, Sampler.arg_index
+       );
+       return SamplerDescriptor{SamplerH, CubeSampler, Metadata};
+@@ -393,7 +417,7 @@
+ setup_binding_rootsig(
+     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
+     microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type, const void *bytecode, size_t bytecode_length,
+-    uint32_t root_sig_slot, uint32_t static_sampler_slot
++    uint32_t root_sig_slot, uint32_t static_sampler_slot, const RayRootArguments *ray
+ ) {
+   using namespace microsoft;
+   using namespace dxmt::dxbc;
+@@ -636,6 +660,31 @@
+ 
+   auto [type, metadata] = builder.Build(module.getContext(), module.getDataLayout());
+ 
++  if (ray) {
++    binding_map->RootSignatureArgumentIndex = 0;
++    binding_map->RootArguments = ray->root_arguments;
++    binding_map->RootArgumentsType = type;
++    auto &offsets = binding_map->RootArgumentOffsets;
++    if (ray->local) {
++      // a shader record's arguments: each aligned to its own size, root constants being DWORDs (DXR spec, "Shader table
++      // memory initialization")
++      uint32_t offset = 0;
++      for (unsigned i = 0; i < root_sig.NumParameters; i++) {
++        auto &Parameter = root_sig.pParameters[i];
++        if (Parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
++          for (unsigned x = 0; x < std::max(1u, (Parameter.Constants.Num32BitValues + 1) / 2); x++)
++            offsets.push_back(offset + 8 * x);
++          offset += 4 * Parameter.Constants.Num32BitValues;
++        } else {
++          offset = (offset + 7) & ~7u;
++          offsets.push_back(offset);
++          offset += 8;
++        }
++      }
++    }
++    while (offsets.size() < type->getNumElements())
++      offsets.push_back(8 * offsets.size());
++  } else
+   binding_map->RootSignatureArgumentIndex = func_signature.DefineInput(air::ArgumentBindingIndirectBuffer{
+       .location_index = root_sig_slot, // SM50_BINDING_INDEX_ROOT_ARGUMENTS
+       .array_size = 1,
+@@ -665,6 +714,12 @@
+     }
+   }
+ 
++  if (ray) {
++    binding_map->StaticSamplerArgumentIndex = 0;
++    binding_map->StaticSamplers = ray->static_samplers;
++    return binding_map;
++  }
++
+   binding_map->StaticSamplerArgumentIndex = func_signature.DefineInput(air::ArgumentBindingBuffer{
+       .buffer_size = {},
+       .location_index = static_sampler_slot, // SM50_BINDING_INDEX_STATIC_SAMPLERS
+@@ -677,6 +732,75 @@
+   });
+ 
+   return binding_map;
++}
++
++/** MGT: a ray tracing shader has a local and a global root signature, and finds each resource in one of them. */
++class CombinedBindingMap : public BindingMap {
++public:
++  std::unique_ptr<BindingMap> maps[2];
++
++  template <typename Get>
++  auto
++  First(Get &&get) -> decltype(get(*maps[0])) {
++    for (auto &map : maps)
++      if (map)
++        if (auto found = get(*map))
++          return found;
++    return {};
++  }
++
++  llvm::Optional<ConstantBufferDescriptor>
++  GetConstantBuffer(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) override {
++    return First([&](BindingMap &map) { return map.GetConstantBuffer(Builder, Range, Index); });
++  }
++  llvm::Optional<SamplerDescriptor>
++  GetSampler(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) override {
++    return First([&](BindingMap &map) { return map.GetSampler(Builder, Range, Index); });
++  }
++  llvm::Optional<TextureDescirptor>
++  GetSRVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) override {
++    return First([&](BindingMap &map) { return map.GetSRVTexture(Builder, Range, Index); });
++  }
++  llvm::Optional<TextureDescirptor>
++  GetUAVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) override {
++    return First([&](BindingMap &map) { return map.GetUAVTexture(Builder, Range, Index); });
++  }
++  llvm::Optional<BufferDescriptor>
++  GetSRVBuffer(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) override {
++    return First([&](BindingMap &map) { return map.GetSRVBuffer(Builder, Range, Index); });
++  }
++  llvm::Optional<BufferDescriptor>
++  GetUAVBuffer(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) override {
++    return First([&](BindingMap &map) { return map.GetUAVBuffer(Builder, Range, Index); });
++  }
++  llvm::Optional<CounterDescriptor>
++  GetUAVCounter(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) override {
++    return First([&](BindingMap &map) { return map.GetUAVCounter(Builder, Range, Index); });
++  }
++  llvm::Optional<TextureDescirptor>
++  GetHeapTexture(llvm::air::AIRBuilder &Builder, llvm::Value *Index, const TextureDescirptor &Kinds) override {
++    return First([&](BindingMap &map) { return map.GetHeapTexture(Builder, Index, Kinds); });
++  }
++  llvm::Optional<BufferDescriptor>
++  GetHeapBuffer(llvm::air::AIRBuilder &Builder, llvm::Value *Index, uint32_t Stride, bool Coherent) override {
++    return First([&](BindingMap &map) { return map.GetHeapBuffer(Builder, Index, Stride, Coherent); });
++  }
++  llvm::Optional<ConstantBufferDescriptor>
++  GetHeapConstantBuffer(llvm::air::AIRBuilder &Builder, llvm::Value *Index) override {
++    return First([&](BindingMap &map) { return map.GetHeapConstantBuffer(Builder, Index); });
++  }
++  llvm::Optional<SamplerDescriptor>
++  GetHeapSampler(llvm::air::AIRBuilder &Builder, llvm::Value *Index) override {
++    return First([&](BindingMap &map) { return map.GetHeapSampler(Builder, Index); });
++  }
++};
++
++std::unique_ptr<BindingMap>
++combine_bindings(std::unique_ptr<BindingMap> first, std::unique_ptr<BindingMap> second) {
++  auto combined = std::make_unique<CombinedBindingMap>();
++  combined->maps[0] = std::move(first);
++  combined->maps[1] = std::move(second);
++  return combined;
+ }
+ 
+ } // namespace dxmt::dxbc
+\ No newline at end of file
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -28,11 +28,6 @@
+ 
+ #include "ftl.hpp"
+ 
+-class SM50CompiledBitcodeInternal {
+-public:
+-  llvm::SmallVector<char, 0> vec;
+-};
+-
+ namespace dxmt::dxbc {
+ 
+ inline dxmt::shader::common::ResourceType
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -22,6 +22,11 @@
+ 
+ #include "airconv_public.h"
+ 
++class SM50CompiledBitcodeInternal {
++public:
++  llvm::SmallVector<char, 0> vec;
++};
++
+ namespace dxmt::dxbc {
+ 
+ struct ResourceRange {
+@@ -245,6 +250,10 @@
+   std::function<void()> call_emit;
+   std::function<void()> call_cut;
+ 
++  // MGT: a ray tracing shader's context, and the payload and attributes it is called with (dxil_converter_rayshader.cpp)
++  llvm::Value *ray_context = nullptr;
++  llvm::Value *ray_arguments[2] = {};
++
+   // DirectX 12 mesh and amplification shaders (dxil_converter_mesh.cpp). mesh_stage is set for both.
+   const MeshStageInfo *mesh_stage = nullptr;
+   llvm::Value *mesh_payload = nullptr;         // the payload argument (object data), an i32 pointer; null: none
+@@ -502,12 +511,24 @@
+     uint32_t argbuffer_constant_slot = SM50_BINDING_INDEX_CONSTANT_BUFFER, uint32_t argbuffer_slot = SM50_BINDING_INDEX_ARGUMENT_TABLE
+ );
+ 
++// MGT: where a ray tracing shader finds a root signature's arguments (dxil_converter_rayshader.cpp): an i8 pointer to
++// them in constant memory, laid out as the global ones are or as a shader record's, and one to the static samplers.
++struct RayRootArguments {
++  llvm::Value *root_arguments;
++  llvm::Value *static_samplers;
++  bool local;
++};
++
+ std::unique_ptr<BindingMap> setup_binding_rootsig(
+     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
+     microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type, const void *bytecode, size_t bytecode_length,
+     uint32_t root_sig_slot = SM50_BINDING_INDEX_ROOT_ARGUMENTS,
+-    uint32_t static_sampler_slot = SM50_BINDING_INDEX_STATIC_SAMPLERS
++    uint32_t static_sampler_slot = SM50_BINDING_INDEX_STATIC_SAMPLERS, const RayRootArguments *ray = nullptr
+ );
++
++// MGT: looks in `first`, then in `second`; either may be null
++std::unique_ptr<BindingMap>
++combine_bindings(std::unique_ptr<BindingMap> first, std::unique_ptr<BindingMap> second);
+ 
+ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version);
+ 
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -1246,6 +1246,10 @@
+         if (auto err = record_usage(true, false, false, false))
+           return err;
+         break;
++      case kOpTraceRay: // MGT
++        if (auto err = record_usage(true, false, false, false))
++          return err;
++        break;
+       case kOpRayQuery_TraceRayInline: // MGT
+         if (auto err = record_usage(true, false, false, false, 2))
+           return err;
+--- /dev/null
++++ b/src/airconv/dxil_converter_rayshader.cpp
+@@ -0,0 +1,765 @@
++/*
++ * MGT: the shaders of ray tracing pipelines (DXIL libraries) as Metal visible functions, for the runtime in
++ * dxmt_command.metal. The design follows Mullion's (dttdrv/mullion, LGPL-2.1+): a shader takes its context, its
++ * payload (or a callable shader's parameter) and a hit's attributes; its system values are fields of the context, and
++ * what it calls (TraceRay, ReportHit, CallShader) are functions of the pipeline's function table.
++ *
++ * Every shader is a Metal library of its own, so that each is compiled once, on its own and beside the others.
++ */
++#include "airconv_context.hpp"
++#include "airconv_error.hpp"
++#include "airconv_ray.h"
++#include "dxbc_converter.hpp"
++#include "dxil_metadata.hpp"
++#include "metallib_writer.hpp"
++#include "nt/air_builder.hpp"
++#include "nt/dxil_constants.hpp"
++#include "nt/dxil_converter_base.hpp"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Linker/Linker.h"
++#include "llvm/Support/Error.h"
++#include "llvm/Support/raw_ostream.h"
++#include "llvm/Transforms/Utils/Cloning.h"
++#include <algorithm>
++#include <cstddef>
++#include <cstring>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace dxmt::dxil {
++
++using namespace llvm;
++
++std::optional<uint32_t> asU32(llvm::Value *value);
++Error initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info);
++Expected<BasicBlock *>
++convert_basicblocks(const EntryPoint &entry, dxmt::dxbc::context &ctx, BasicBlock *return_bb);
++
++namespace {
++
++// MGTRayContext in dxmt_command.metal, field for field
++enum RayField : unsigned {
++  RayShaders,
++  RayDispatch,
++  RayRootArgument,
++  RayStaticSamplers,
++  RayLocalArguments,
++  RayPayload,
++  RayIndex,
++  RayFlags,
++  RayWorldOrigin,
++  RayTMin,
++  RayWorldDirection,
++  RayTCurrent,
++  RayObjectOrigin,
++  RayInstanceIndex,
++  RayObjectDirection,
++  RayInstanceID,
++  RayObjectToWorld,
++  RayWorldToObject,
++  RayGeometryIndex,
++  RayPrimitiveIndex,
++  RayHitKind,
++  RayVerdict,
++  RayReportedT,
++  RayReportedKind,
++  RayReportedSize,
++  RayAccepted,
++  RayAnyHit,
++  RayEnded,
++  RayCommitted,
++  RayCallable,
++  RayAttributes,
++};
++
++StructType *
++RayContextType(LLVMContext &context) {
++  if (auto type = StructType::getTypeByName(context, "struct.MGTRayContext"))
++    return type;
++  auto table = StructType::getTypeByName(context, "struct._visible_function_table_t");
++  if (!table)
++    table = StructType::create(context, "struct._visible_function_table_t");
++  Type *i32 = Type::getInt32Ty(context), *i64 = Type::getInt64Ty(context), *f32 = Type::getFloatTy(context);
++  auto vector = ArrayType::get(f32, 3), matrix = ArrayType::get(f32, 12);
++  return StructType::create(
++      context,
++      {table->getPointerTo(1), i32->getPointerTo(2), i64->getPointerTo(2), i64->getPointerTo(2), i64,
++       Type::getInt8PtrTy(context), ArrayType::get(i32, 3), i32, vector, f32, vector, f32, vector, i32, vector, i32,
++       matrix, matrix, i32, i32, i32, i32, f32, i32, i32, i32, i32, i32, i32, i32, ArrayType::get(i32, 16)},
++      "struct.MGTRayContext"
++  );
++}
++
++bool
++IsDxilOp(const Function *function) {
++  return function && function->getName().startswith("dx.op.");
++}
++
++// A function that another library is to define.
++bool
++IsImport(const Function *function) {
++  return function && function->isDeclaration() && !function->isMaterializable() && !function->isIntrinsic() &&
++         !IsDxilOp(function);
++}
++
++// The DXIL part of a container.
++Expected<StringRef>
++DxilPart(const MGT_RAY_LIBRARY &library) {
++  StringRef container((const char *)library.container, library.size);
++  auto word = [&](size_t at) {
++    uint32_t value = 0;
++    if (at + sizeof(value) <= container.size())
++      memcpy(&value, container.data() + at, sizeof(value));
++    return value;
++  };
++  if (container.size() >= 32 && container.startswith("DXBC"))
++    for (uint32_t i = 0, count = word(28); i < count && 32 + 4 * (size_t)i + 4 <= container.size(); i++) {
++      size_t at = word(32 + 4 * (size_t)i);
++      if (at + 8 <= container.size() && container.substr(at, 4) == "DXIL" && word(at + 4) <= container.size() - at - 8)
++        return container.substr(at + 8, word(at + 4));
++    }
++  return unsupported("dxil: the container has no DXIL library");
++}
++
++// The functions of other libraries that a function calls, itself or through others of its module.
++Error
++CollectImports(Function *of, std::set<std::string> &imports) {
++  SmallPtrSet<Function *, 8> seen{of};
++  SmallVector<Function *, 8> next{of};
++  while (!next.empty()) {
++    auto function = next.pop_back_val();
++    if (auto err = function->materialize())
++      return err;
++    for (auto &inst : instructions(function)) {
++      auto call = dyn_cast<CallInst>(&inst);
++      auto callee = call ? call->getCalledFunction() : nullptr;
++      if (!callee || callee->isIntrinsic() || IsDxilOp(callee))
++        continue;
++      if (IsImport(callee))
++        imports.insert(callee->getName().str());
++      else if (seen.insert(callee).second)
++        next.push_back(callee);
++    }
++  }
++  return Error::success();
++}
++
++uint32_t
++PropertyOf(const EntryPoint &entry, EntryPropertyTag tag) {
++  for (auto &property : entry.properties)
++    if (property.tag == tag)
++      return property.value;
++  return 0;
++}
++
++Error
++ReadLibrary(const MGT_RAY_LIBRARY &library, raw_ostream &out) {
++  auto part = DxilPart(library);
++  if (!part)
++    return part.takeError();
++  LLVMContext context;
++  context.setOpaquePointers(false);
++  auto module = parse_dxil_library(*part, context);
++  if (!module)
++    return module.takeError();
++  auto info = parse(**module);
++  if (!info)
++    return info.takeError();
++  if (info->shader_model.stage != "lib")
++    return unsupported("dxil: the container is no library");
++  bool imports = any_of(**module, [](Function &function) { return IsImport(&function); });
++  auto put = [&](uint32_t value) { out.write((const char *)&value, sizeof(value)); };
++  auto name = [&](StringRef text) {
++    put(text.size());
++    out << text;
++  };
++  auto add = [&](Function *function, const EntryPoint *entry) -> Error {
++    std::set<std::string> needed;
++    if (imports)
++      if (auto err = CollectImports(function, needed))
++        return err;
++    MGT_RAY_FUNCTION record{};
++    if (entry) {
++      record.kind = PropertyOf(*entry, EntryPropertyTag::ShaderKind);
++      record.payload_size = PropertyOf(*entry, EntryPropertyTag::RayPayloadSize);
++      record.attribute_size = PropertyOf(*entry, EntryPropertyTag::RayAttribSize);
++    }
++    record.imports = needed.size();
++    out.write((const char *)&record, sizeof(record));
++    name(function->getName());
++    for (auto &import : needed)
++      name(import);
++    return Error::success();
++  };
++  SmallPtrSet<const Function *, 16> shaders;
++  for (auto &entry : info->entry_points) {
++    auto kind = PropertyOf(entry, EntryPropertyTag::ShaderKind);
++    if (!entry.function || kind < MGT_RAY_KIND_RAY_GENERATION || kind > MGT_RAY_KIND_CALLABLE)
++      continue;
++    shaders.insert(entry.function);
++    if (auto err = add(const_cast<Function *>(entry.function), &entry))
++      return err;
++  }
++  // what other libraries may call: `needed` above has no bodies but the shaders', so any with a body is listed
++  for (auto &function : **module)
++    if (!function.isIntrinsic() && !IsDxilOp(&function) && !IsImport(&function) && !function.hasLocalLinkage() &&
++        !shaders.count(&function))
++      if (auto err = add(&function, nullptr))
++        return err;
++  return Error::success();
++}
++
++// A library names a resource by its variable: createHandleForLib takes the variable's value, or for an array of
++// resources an element's. dx.resources lists each variable with its range, so the handle becomes createHandle of
++// that range, at its first register plus the element. `first_id` moves the ranges' numbers.
++Error
++LowerHandles(Function &function, uint32_t first_id) {
++  auto &M = *function.getParent();
++  auto &context = M.getContext();
++  auto i32 = Type::getInt32Ty(context), i8 = Type::getInt8Ty(context);
++  auto resources = M.getNamedMetadata("dx.resources");
++  auto lists = resources && resources->getNumOperands() ? resources->getOperand(0) : nullptr;
++  auto number = [](const MDOperand &operand) {
++    auto value = mdconst::dyn_extract_or_null<ConstantInt>(operand);
++    return value ? (uint32_t)value->getZExtValue() : 0;
++  };
++  SmallVector<CallInst *, 32> calls;
++  for (auto &inst : instructions(function))
++    if (auto call = dyn_cast<CallInst>(&inst);
++        call && call->getCalledFunction() &&
++        call->getCalledFunction()->getName().startswith("dx.op.createHandleForLib"))
++      calls.push_back(call);
++  for (auto call : calls) {
++    auto load = dyn_cast<LoadInst>(call->getArgOperand(1));
++    if (!load || !lists)
++      return unsupported("dxil: a library's resource handle is not of a variable");
++    Value *variable = load->getPointerOperand(), *element = ConstantInt::get(i32, 0);
++    if (auto gep = dyn_cast<GEPOperator>(variable)) {
++      variable = gep->getPointerOperand();
++      element = gep->getOperand(gep->getNumOperands() - 1);
++    }
++    variable = variable->stripPointerCasts();
++    Value *handle = nullptr;
++    for (unsigned of = 0; of < lists->getNumOperands() && of < 4 && !handle; of++) {
++      auto list = dyn_cast_or_null<MDNode>(lists->getOperand(of).get());
++      if (!list)
++        continue;
++      for (auto &operand : list->operands()) {
++        auto record = cast<MDNode>(operand.get());
++        auto symbol = mdconst::dyn_extract_or_null<Constant>(record->getOperand(1));
++        if (!symbol || symbol->stripPointerCasts() != variable)
++          continue;
++        IRBuilder<> ir(call);
++        auto create = M.getOrInsertFunction(
++            "dx.op.createHandle", FunctionType::get(call->getType(), {i32, i8, i32, i32, ir.getInt1Ty()}, false)
++        );
++        handle = ir.CreateCall(
++            create, {ir.getInt32(kOpCreateHandle), ir.getInt8(of), ir.getInt32(first_id + number(record->getOperand(0))),
++                     ir.CreateAdd(ir.getInt32(number(record->getOperand(4))), ir.CreateZExtOrTrunc(element, i32)),
++                     ir.getFalse()}
++        );
++        break;
++      }
++    }
++    if (!handle)
++      return unsupported("dxil: a library's resource variable has no range");
++    call->replaceAllUsesWith(handle);
++    call->eraseFromParent();
++    if (load->use_empty())
++      load->eraseFromParent();
++  }
++  return Error::success();
++}
++
++std::vector<Resource>
++ResourcesOf(const Info &info) {
++  // an entry point without a function has the library's resources
++  for (auto &entry : info.entry_points)
++    if (!entry.function)
++      return entry.resources;
++  return {};
++}
++
++// Puts everything the shader calls into its function, handles of its resources and all: from its own library, and
++// from the others where its library only declares a function. Gives the resources that it uses.
++Error
++LinkShader(Module &M, Function &shader, const MGT_RAY_SHADER &data, std::vector<Resource> &resources) {
++  uint32_t next_id = 0x10000;
++  std::set<std::string> looked_for;
++  auto inline_all = [&]() -> Error {
++    for (bool again = true; again;) {
++      again = false;
++      SmallVector<CallInst *, 16> calls;
++      for (auto &inst : instructions(shader))
++        if (auto call = dyn_cast<CallInst>(&inst)) {
++          auto callee = call->getCalledFunction();
++          if (callee && !callee->isIntrinsic() && !IsDxilOp(callee) && !IsImport(callee))
++            calls.push_back(call);
++        }
++      for (auto call : calls) {
++        auto callee = call->getCalledFunction();
++        if (callee == &shader)
++          return unsupported("dxil: a ray tracing shader calls itself");
++        if (auto err = callee->materialize())
++          return err;
++        if (auto err = LowerHandles(*callee, 0))
++          return err;
++        InlineFunctionInfo unused;
++        if (auto result = InlineFunction(*call, unused); !result.isSuccess())
++          return unsupported("dxil: a library's function can't be inlined: " + std::string(result.getFailureReason()));
++        again = true;
++      }
++    }
++    return Error::success();
++  };
++  auto missing = [&]() -> Function * {
++    for (auto &inst : instructions(shader))
++      if (auto call = dyn_cast<CallInst>(&inst); call && IsImport(call->getCalledFunction()))
++        return call->getCalledFunction();
++    return nullptr;
++  };
++
++  if (auto err = shader.materialize())
++    return err;
++  if (auto err = LowerHandles(shader, 0))
++    return err;
++  if (auto err = inline_all())
++    return err;
++  while (auto needed = missing()) {
++    auto name = needed->getName().str();
++    if (!looked_for.insert(name).second)
++      return unsupported("dxil: the library function " + name + " calls itself or has another type");
++    std::unique_ptr<Module> definition;
++    for (size_t i = 0; i < data.other_count && !definition; i++) {
++      auto part = DxilPart(data.others[i]);
++      if (!part)
++        return part.takeError();
++      auto other = parse_dxil_library(*part, M.getContext());
++      if (!other)
++        return other.takeError();
++      if (auto found = (*other)->getFunction(name); found && !IsImport(found))
++        definition = std::move(*other);
++    }
++    if (!definition)
++      return unsupported("dxil: no library defines " + name);
++    // its resources go behind those there are, under other numbers
++    auto info = parse(*definition);
++    if (!info)
++      return info.takeError();
++    if (auto err = definition->materializeAll())
++      return err;
++    for (auto &function : *definition)
++      if (!function.isDeclaration())
++        if (auto err = LowerHandles(function, next_id))
++          return err;
++    for (auto resource : ResourcesOf(*info)) {
++      resource.id += next_id;
++      resources.push_back(resource);
++    }
++    next_id += 0x10000;
++    while (!definition->named_metadata_empty())
++      definition->named_metadata_begin()->eraseFromParent();
++    if (auto err = M.materializeAll())
++      return err;
++    if (Linker::linkModules(M, std::move(definition), Linker::Flags::LinkOnlyNeeded))
++      return unsupported("dxil: the library that defines " + name + " can't be linked");
++    if (auto err = inline_all())
++      return err;
++  }
++
++  // nothing else of the module is converted
++  for (auto &function : M)
++    if (&function != &shader && !function.isDeclaration() && !function.isMaterializable()) {
++      function.deleteBody();
++      function.setComdat(nullptr);
++    }
++  for (auto &global : M.globals())
++    global.removeDeadConstantUsers();
++
++  // a library's shaders may each have another resource at a register, so only this one's own are bound
++  std::set<std::pair<uint32_t, uint32_t>> used;
++  for (auto &inst : instructions(shader)) {
++    auto call = dyn_cast<CallInst>(&inst);
++    auto callee = call ? call->getCalledFunction() : nullptr;
++    if (!callee)
++      continue;
++    if (callee->getName() == "dx.op.createHandle") {
++      auto of = asU32(call->getArgOperand(1)), id = asU32(call->getArgOperand(2));
++      if (of && id)
++        used.insert({*of, *id});
++    } else if (callee->getName().startswith("dx.op.createHandleFromBinding")) {
++      if (auto found = find_resource_by_binding(call->getArgOperand(1), resources))
++        used.insert({(uint32_t)found->first, found->second});
++    }
++  }
++  erase_if(resources, [&](const Resource &resource) {
++    return !used.count({(uint32_t)resource.resource_class, resource.id});
++  });
++  return Error::success();
++}
++
++Error
++ConvertRayShader(
++    dxmt::dxbc::SM50ShaderInternal *shader, const MGT_RAY_SHADER &data, const char *name, LLVMContext &context,
++    Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++) {
++  using namespace dxmt::dxbc;
++  auto shader_info = &shader->shader_info;
++  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
++  SM50_SHADER_FLAG shader_flags = {};
++  SM50_SHADER_COMMON_DATA *common = nullptr;
++  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common)) {
++    metal_version = common->metal_version;
++    shader_flags = common->flags;
++  }
++
++  io_binding_map resource_map;
++  air::AirType types(context);
++  auto type = RayContextType(context);
++  auto i8p = Type::getInt8PtrTy(context);
++  auto function = Function::Create(
++      FunctionType::get(Type::getVoidTy(context), {type->getPointerTo(), i8p, i8p}, false),
++      GlobalValue::ExternalLinkage, name, module
++  );
++  function->addFnAttr(Attribute::Convergent);
++  function->addFnAttr(Attribute::NoUnwind);
++  auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
++  auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
++  IRBuilder<> builder(entry_bb);
++  raw_null_ostream nulldbg{};
++  llvm::air::AIRBuilder air(
++      {
++          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
++          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++      },
++      builder, nulldbg
++  );
++  setup_metal_version(module, metal_version);
++  setup_temp_register(shader_info, resource_map, types, module, builder);
++  setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
++
++  auto ray = function->getArg(0);
++  auto field = [&](RayField i) {
++    return builder.CreateLoad(type->getElementType(i), builder.CreateStructGEP(type, ray, i));
++  };
++  auto constant = builder.getInt8Ty()->getPointerTo(2);
++  // a root parameter is visible to these shaders as D3D12_SHADER_VISIBILITY_ALL only, as to a compute shader
++  air::FunctionSignatureBuilder unused;
++  auto bind = [&](const void *root, size_t size, RayRootArguments arguments) {
++    return root ? setup_binding_rootsig(
++                      shader_info, unused, module, shader->shader_type, root, size, SM50_BINDING_INDEX_ROOT_ARGUMENTS,
++                      SM50_BINDING_INDEX_STATIC_SAMPLERS, &arguments
++                  )
++                : nullptr;
++  };
++  auto samplers = type->getElementType(RayStaticSamplers);
++  auto local = bind(
++      data.local_root, data.local_root_size,
++      {builder.CreateIntToPtr(field(RayLocalArguments), constant),
++       builder.CreateIntToPtr(builder.getInt64(data.local_static_samplers), samplers), true}
++  );
++  auto global = bind(
++      data.global_root, data.global_root_size,
++      {builder.CreatePointerCast(field(RayRootArgument), constant), field(RayStaticSamplers), false}
++  );
++  if ((data.local_root && !local) || (data.global_root && !global))
++    return unsupported("dxil: a ray tracing shader's root signature can't be read");
++  auto binding_map = combine_bindings(std::move(local), std::move(global));
++  if (data.only_check) {
++    auto one = [&](uint32_t register_index) { return (Value *)builder.getInt32(register_index); };
++    bool bound = true;
++    for (auto &[id, range] : shader_info->cbufferMap)
++      bound &= binding_map->GetConstantBuffer(air, id, one(range.range.lower_bound)).has_value();
++    for (auto &[id, range] : shader_info->samplerMap)
++      bound &= binding_map->GetSampler(air, id, one(range.range.lower_bound)).has_value();
++    for (auto &[id, range] : shader_info->srvMap)
++      bound &= binding_map->GetSRVBuffer(air, id, one(range.range.lower_bound)).has_value() ||
++               binding_map->GetSRVTexture(air, id, one(range.range.lower_bound)).has_value();
++    for (auto &[id, range] : shader_info->uavMap)
++      bound &= binding_map->GetUAVBuffer(air, id, one(range.range.lower_bound)).has_value() ||
++               binding_map->GetUAVTexture(air, id, one(range.range.lower_bound)).has_value();
++    return bound ? Error::success() : unsupported("dxil: a root signature does not bind every resource");
++  }
++  resource_map.ray_context = ray;
++  resource_map.ray_arguments[0] = function->getArg(1);
++  resource_map.ray_arguments[1] = function->getArg(2);
++
++  struct context ctx{
++      .builder = builder,
++      .air = air,
++      .binding = *binding_map,
++      .llvm = context,
++      .module = module,
++      .function = function,
++      .resource = resource_map,
++      .types = types,
++      .pso_sample_mask = 0xffffffff,
++      .shader_type = shader->shader_type,
++      .metal_version = metal_version,
++  };
++  setup_shader_opt(ctx, shader_flags, pArgs);
++  auto body = convert_basicblocks(shader->dxil_entry, ctx, epilogue_bb);
++  if (!body)
++    return body.takeError();
++  builder.SetInsertPoint(entry_bb);
++  builder.CreateBr(*body);
++  builder.SetInsertPoint(epilogue_bb);
++  builder.CreateRetVoid();
++
++  auto node = [&](std::initializer_list<Metadata *> nodes) { return MDNode::get(context, nodes); };
++  auto argument = [&](unsigned i, const char *type_name) {
++    return node({ConstantAsMetadata::get(builder.getInt32(i)), MDString::get(context, "air.visible_input"),
++                 MDString::get(context, "air.arg_type_name"), MDString::get(context, type_name)});
++  };
++  module.getOrInsertNamedMetadata("air.visible")
++      ->addOperand(node(
++          {ValueAsMetadata::get(function), node({}),
++           node({argument(0, "MGTRayContext"), argument(1, "void"), argument(2, "void")})}
++      ));
++  return Error::success();
++}
++
++} // namespace
++
++Expected<Value *>
++Converter::EmitRayShaderOp(CallInst &Call, uint32_t OpId) {
++  auto *Ray = ctx.resource.ray_context;
++  auto *Type = RayContextType(ir.getContext());
++  Value *Args[16] = {};
++  // what isn't a resource handle
++  for (unsigned i = 1; i < Call.arg_size() && i < std::size(Args); i++) {
++    if (OpId == kOpTraceRay && i == 1)
++      continue;
++    auto Arg = Get(Call.getArgOperand(i));
++    if (!Arg)
++      return Arg.takeError();
++    Args[i] = *Arg;
++  }
++  auto Field = [&](unsigned i) { return ir.CreateStructGEP(Type, Ray, i); };
++  auto Load = [&](unsigned i) -> Value * { return ir.CreateLoad(Type->getElementType(i), Field(i)); };
++  auto Element = [&](unsigned i, Value *Index) -> Value * {
++    auto *Array = Type->getElementType(i);
++    return ir.CreateLoad(
++        Array->getArrayElementType(),
++        ir.CreateInBoundsGEP(Array, Field(i), {ir.getInt32(0), ir.CreateZExtOrTrunc(Index, ir.getInt32Ty())})
++    );
++  };
++  auto CallSlot = [&](uint32_t Slot, Value *First, Value *Second) {
++    auto *I8P = ir.getInt8PtrTy();
++    auto *Table = Load(RayShaders);
++    auto Lookup = ctx.module.getOrInsertFunction(
++        "air.get_function_pointer_visible_function_table",
++        FunctionType::get(I8P, {Table->getType(), ir.getInt32Ty()}, false)
++    );
++    if (auto *Function = dyn_cast<llvm::Function>(Lookup.getCallee())) {
++      Function->addFnAttr(Attribute::ArgMemOnly);
++      Function->addFnAttr(Attribute::NoUnwind);
++      Function->addFnAttr(Attribute::ReadOnly);
++      Function->addFnAttr(Attribute::WillReturn);
++    }
++    auto *Shader = FunctionType::get(ir.getVoidTy(), {Ray->getType(), I8P, I8P}, false);
++    auto Untyped = [&](Value *V) -> Value * {
++      return V ? ir.CreateBitCast(V, I8P) : ConstantPointerNull::get(I8P);
++    };
++    auto *Pointer = ir.CreateBitCast(ir.CreateCall(Lookup, {Table, ir.getInt32(Slot)}), Shader->getPointerTo());
++    auto *Made = ir.CreateCall(Shader, Pointer, {Ray, Untyped(First), Untyped(Second)});
++    Made->addFnAttr(Attribute::Convergent);
++    Made->addFnAttr(Attribute::NoUnwind);
++  };
++
++  switch (OpId) {
++  case kOpInstanceID:
++    return Load(RayInstanceID);
++  case kOpInstanceIndex:
++    return Load(RayInstanceIndex);
++  case kOpGeometryIndex:
++    return Load(RayGeometryIndex);
++  case kOpPrimitiveIndex:
++    return Load(RayPrimitiveIndex);
++  case kOpHitKind:
++    return Load(RayHitKind);
++  case kOpRayFlags:
++    return Load(RayFlags);
++  case kOpRayTMin:
++    return Load(RayTMin);
++  case kOpRayTCurrent:
++    return Load(RayTCurrent);
++  case kOpDispatchRaysIndex:
++    return Element(RayIndex, Args[1]);
++  case kOpDispatchRaysDimensions:
++    return (Value *)ir.CreateLoad(
++        ir.getInt32Ty(),
++        ir.CreateGEP(
++            ir.getInt32Ty(), Load(RayDispatch),
++            ir.CreateAdd(
++                ir.CreateZExtOrTrunc(Args[1], ir.getInt32Ty()),
++                ir.getInt32(offsetof(MGT_RAY_DISPATCH, dimensions) / sizeof(uint32_t))
++            )
++        )
++    );
++  case kOpWorldRayOrigin:
++    return Element(RayWorldOrigin, Args[1]);
++  case kOpWorldRayDirection:
++    return Element(RayWorldDirection, Args[1]);
++  case kOpObjectRayOrigin:
++    return Element(RayObjectOrigin, Args[1]);
++  case kOpObjectRayDirection:
++    return Element(RayObjectDirection, Args[1]);
++  case kOpObjectToWorld:
++  case kOpWorldToObject: {
++    auto *Row = ir.CreateZExtOrTrunc(Args[1], ir.getInt32Ty()), *Column = ir.CreateZExtOrTrunc(Args[2], ir.getInt32Ty());
++    return Element(
++        OpId == kOpObjectToWorld ? RayObjectToWorld : RayWorldToObject,
++        ir.CreateAdd(ir.CreateMul(Row, ir.getInt32(4)), Column)
++    );
++  }
++  case kOpIgnoreHit:
++  case kOpAcceptHitAndEndSearch:
++    // its `unreachable` then leaves the shader (TranslateTerminator)
++    ir.CreateStore(
++        ir.getInt32(OpId == kOpIgnoreHit ? MGT_RAY_VERDICT_IGNORE : MGT_RAY_VERDICT_END_SEARCH), Field(RayVerdict)
++    );
++    return nullptr;
++  case kOpReportHit: {
++    auto *Attributes = cast<PointerType>(Args[3]->getType())->getNonOpaquePointerElementType();
++    ir.CreateStore(Args[1], Field(RayReportedT));
++    ir.CreateStore(Args[2], Field(RayReportedKind));
++    ir.CreateStore(
++        ir.getInt32(ctx.module.getDataLayout().getTypeStoreSize(Attributes).getFixedSize()), Field(RayReportedSize)
++    );
++    CallSlot(MGT_RAY_SLOT_REPORT_HIT, Args[3], nullptr);
++    auto *Accepted = ir.CreateICmpNE(Load(RayAccepted), ir.getInt32(0));
++    // a hit that ends the search stops the shader that reported it (DXR spec, "Intersection shaders - procedural
++    // primitive geometry")
++    auto *Continue = BasicBlock::Create(ir.getContext(), "", ctx.function);
++    ir.CreateCondBr(ir.CreateICmpNE(Load(RayEnded), ir.getInt32(0)), return_bb_, Continue);
++    ir.SetInsertPoint(Continue);
++    return Accepted;
++  }
++  case kOpCallShader:
++    ir.CreateStore(Args[1], Field(RayCallable));
++    CallSlot(MGT_RAY_SLOT_CALL, Args[2], nullptr);
++    return nullptr;
++  case kOpTraceRay: {
++    auto Scene = ResolveHandleOperand(Call.getArgOperand(1));
++    if (!Scene)
++      return Scene.takeError();
++    auto Buffer = GetBufferDescriptor(*Scene);
++    if (!Buffer)
++      return unsupported("dxil: no descriptor for an acceleration structure");
++    // MGT_RAY_TRACE, in the order of the operation's arguments
++    llvm::Type *F32 = ir.getFloatTy(), *I32 = ir.getInt32Ty();
++    auto *Vector = ArrayType::get(F32, 3);
++    auto *TraceType = StructType::get(ir.getInt64Ty(), I32, I32, I32, I32, I32, Vector, F32, Vector, F32, I32);
++    auto &Entry = ctx.function->getEntryBlock();
++    auto *Trace = IRBuilder<>(&Entry, Entry.getFirstInsertionPt()).CreateAlloca(TraceType);
++    auto Store = [&](Value *V, unsigned Index) { ir.CreateStore(V, ir.CreateStructGEP(TraceType, Trace, Index)); };
++    auto StoreElement = [&](Value *V, unsigned Index, unsigned Component) {
++      ir.CreateStore(
++          V, ir.CreateInBoundsGEP(TraceType, Trace, {ir.getInt32(0), ir.getInt32(Index), ir.getInt32(Component)})
++      );
++    };
++    Store(ir.CreatePtrToInt(Buffer->Pointer, ir.getInt64Ty()), 0);
++    for (unsigned i = 0; i < 5; i++)
++      Store(Args[2 + i], 1 + i);
++    for (unsigned i = 0; i < 3; i++) {
++      StoreElement(Args[7 + i], 6, i);
++      StoreElement(Args[11 + i], 8, i);
++    }
++    Store(Args[10], 7);
++    Store(Args[14], 9);
++    CallSlot(MGT_RAY_SLOT_TRACE, Trace, Args[15]);
++    return nullptr;
++  }
++  }
++  return unsupported("dxil: unsupported ray tracing operation " + std::to_string(OpId));
++}
++
++} // namespace dxmt::dxil
++
++AIRCONV_API int
++MGTRayLibraryRead(const struct MGT_RAY_LIBRARY *library, sm50_bitcode_t *list, sm50_error_t *ppError) {
++  using namespace dxmt::dxbc;
++  if (ppError)
++    *ppError = nullptr;
++  auto errorObj = std::make_unique<SM50ErrorInternal>();
++  auto read = std::make_unique<SM50CompiledBitcodeInternal>();
++  llvm::raw_svector_ostream out(read->vec);
++  if (auto err = dxmt::dxil::ReadLibrary(*library, out)) {
++    llvm::raw_svector_ostream(errorObj->buf) << llvm::toString(std::move(err));
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
++  *list = (sm50_bitcode_t)read.release();
++  return 0;
++}
++
++AIRCONV_API int
++MGTRayShaderCompile(
++    const struct MGT_RAY_SHADER *data, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *name,
++    sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  using namespace dxmt;
++  using namespace dxmt::dxbc;
++  if (ppError)
++    *ppError = nullptr;
++  auto errorObj = std::make_unique<SM50ErrorInternal>();
++  auto fail = [&](llvm::Error err) {
++    llvm::raw_svector_ostream(errorObj->buf) << llvm::toString(std::move(err));
++    if (ppError)
++      *ppError = (sm50_error_t)errorObj.release();
++    return 1;
++  };
++
++  auto part = dxil::DxilPart(data->library);
++  if (!part)
++    return fail(part.takeError());
++  SM50ShaderInternal shader;
++  shader.dxil_context = std::make_unique<llvm::LLVMContext>();
++  shader.dxil_context->setOpaquePointers(false);
++  auto library = dxil::parse_dxil_library(*part, *shader.dxil_context);
++  if (!library)
++    return fail(library.takeError());
++  shader.dxil = std::move(*library);
++  auto info = dxil::parse(*shader.dxil);
++  if (!info)
++    return fail(info.takeError());
++  auto function = shader.dxil->getFunction(data->name);
++  if (!function || dxil::IsImport(function))
++    return fail(dxil::unsupported("dxil: the library has no function " + std::string(data->name)));
++  dxil::EntryPoint entry;
++  entry.function = function;
++  entry.resources = dxil::ResourcesOf(*info);
++  if (auto err = dxil::LinkShader(*shader.dxil, *function, *data, entry.resources))
++    return fail(std::move(err));
++  // everything a compute shader has not is an operation of its own (EmitRayShaderOp)
++  dxil::Info alone;
++  alone.shader_model = info->shader_model;
++  alone.shader_model.stage = "cs";
++  alone.entry_points.push_back(std::move(entry));
++  if (auto err = dxil::initialize_shader(&shader, alone))
++    return fail(std::move(err));
++
++  llvm::LLVMContext context;
++  context.setOpaquePointers(false);
++  auto module = std::make_unique<llvm::Module>("shader.air", context);
++  initializeModule(*module);
++  if (auto err = dxil::ConvertRayShader(&shader, *data, name, context, *module, pArgs))
++    return fail(std::move(err));
++  if (data->only_check)
++    return 0;
++  if (shader.shader_info.use_msad)
++    linkMSAD(*module);
++  if (shader.shader_info.use_samplepos)
++    linkSamplePos(*module);
++  runOptimizationPasses(*module, late_shader_opt(pArgs), late_shader_opt_stats(pArgs));
++
++  auto compiled = new SM50CompiledBitcodeInternal();
++  llvm::raw_svector_ostream out(compiled->vec);
++  metallib::MetallibWriter().Write(*module, out);
++  *ppBitcode = (sm50_bitcode_t)compiled;
++  return 0;
++}
+--- a/src/airconv/dxil_metadata.cpp
++++ b/src/airconv/dxil_metadata.cpp
+@@ -6,6 +6,7 @@
+ #include "llvm/IR/LLVMContext.h"
+ #include "llvm/IR/Metadata.h"
+ #include "llvm/IR/Module.h"
++#include "llvm/Bitcode/BitcodeReader.h"
+ #include "llvm/IRReader/IRReader.h"
+ #include "llvm/Support/Error.h"
+ #include "llvm/Support/MemoryBufferRef.h"
+@@ -316,6 +317,15 @@
+     property.as_state = ASState{*num_threads, (uint32_t)*payload_size};
+     break;
+   }
++  case EntryPropertyTag::RayPayloadSize:
++  case EntryPropertyTag::RayAttribSize:
++  case EntryPropertyTag::ShaderKind: {
++    auto value = r.asUint();
++    if (!value)
++      return value.takeError();
++    property.value = *value;
++    break;
++  }
+   default:
+     break;
+   }
+@@ -445,6 +455,14 @@
+   if (!bitcode)
+     return bitcode.takeError();
+   return parse_bitcode(MemoryBufferRef(*bitcode, ""));
++}
++
++Expected<std::unique_ptr<Module>>
++parse_dxil_library(StringRef blob, LLVMContext &context) {
++  auto bitcode = extract_dxil_bitcode(blob);
++  if (!bitcode)
++    return bitcode.takeError();
++  return getLazyBitcodeModule(MemoryBufferRef(*bitcode, ""), context);
+ }
+ 
+ std::optional<std::pair<ResourceClass, uint32_t>>
+--- a/src/airconv/dxil_metadata.hpp
++++ b/src/airconv/dxil_metadata.hpp
+@@ -213,6 +213,7 @@
+     DSState ds_state;
+     MSState ms_state;
+     ASState as_state;
++    uint32_t value; // MGT: RayPayloadSize, RayAttribSize, ShaderKind
+   };
+ };
+ 
+@@ -262,6 +263,9 @@
+ };
+ 
+ llvm::Expected<ParsedModule> parse_dxil_blob(llvm::StringRef blob);
++// MGT: a DXIL library's module, whose functions are read when they are materialized, and what its metadata says
++llvm::Expected<std::unique_ptr<llvm::Module>> parse_dxil_library(llvm::StringRef blob, llvm::LLVMContext &context);
++llvm::Expected<Info> parse(const llvm::Module &mod);
+ 
+ /// Shader Model 6.6 names a resource by its binding instead of its range ID: dx.op.createHandleFromBinding takes a
+ /// %dx.types.ResBind {i32 lower bound, i32 upper bound, i32 space, i8 class}. This finds the resource of `resources`
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -14,6 +14,7 @@
+  'dxil_converter.cpp',
+  'dxil_converter_mesh.cpp',
+  'dxil_converter_ray.cpp',
++ 'dxil_converter_rayshader.cpp',
+  'dxil_metadata.cpp',
+  'dxil_metadata_reader.cpp',
+  'metallib_writer.cpp',
+--- a/src/airconv/metallib_writer.cpp
++++ b/src/airconv/metallib_writer.cpp
+@@ -286,6 +286,47 @@
+       }
+     }
+ 
++    auto visibleFns = module.getNamedMetadata("air.visible");
++    if (visibleFns) {
++      for (auto fn : visibleFns->operands()) {
++        fn_count++;
++        auto func = dyn_cast<Function>(
++          dyn_cast<ConstantAsMetadata>(fn->getOperand(0).get())->getValue()
++        );
++        auto name = func->getName();
++        function_def_stream << "NAME";
++        function_def_stream << value((uint16_t)(name.size() + 1));
++        function_def_stream << name << '\0';
++        function_def_stream
++          << value(MTLB_TYPE_TAG{.type = FunctionType::Visible});
++        function_def_stream << value(MTLB_HASH_TAG{.hash = hash});
++        function_def_stream
++          << value(MTLB_MDSZ_TAG{.bitcodeSize = bitcode.size()});
++        function_def_stream << value(MTLB_OFFT_TAG{
++          .PublicMetadataOffset = public_metadata_stream.tell(),
++          .PrivateMetadataOffset = private_metadata_stream.tell(),
++          .BitcodeOffset = 0, // ??
++        });
++        function_def_stream << value(MTLB_VERS_TAG{
++          .airVersionMajor = 2,
++          .airVersionMinor = 6,
++          .languageVersionMajor = 3,
++          .languageVersionMinor = 1,
++        });
++        function_def_stream << "ENDT";
++
++        SmallVector<char, 0> fn_public_metadata;
++        raw_svector_ostream fn_public_metadata_stream(fn_public_metadata);
++        fn_public_metadata_stream << "ENDT";
++
++        public_metadata_stream << value((uint32_t)fn_public_metadata.size());
++        public_metadata_stream << fn_public_metadata;
++
++        private_metadata_stream << value(4);
++        private_metadata_stream << "ENDT";
++      }
++    }
++
+     auto objectFns = module.getNamedMetadata("air.object");
+     if (objectFns) {
+       for (auto fn : objectFns->operands()) {
+--- a/src/airconv/metallib_writer.hpp
++++ b/src/airconv/metallib_writer.hpp
+@@ -59,6 +59,7 @@
+   Vertex = 0x00,
+   Fragment = 0x01,
+   Kernel = 0x02,
++  Visible = 0x04,
+   Mesh = 0x07,
+   Object = 0x08,
+ };
+--- a/src/airconv/nt/dxbc_binding_map.hpp
++++ b/src/airconv/nt/dxbc_binding_map.hpp
+@@ -8,6 +8,8 @@
+ struct ConstantBufferDescriptor {
+   llvm::Value *Pointer;
+   llvm::Value *Metadata; // may be null
++  // MGT: of its rows. The root constants in a ray tracing shader's record can be at any DWORD.
++  unsigned Alignment = 16;
+ };
+ 
+ struct SamplerDescriptor {
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -178,6 +178,13 @@
+ Converter::Run(llvm::BasicBlock *ReturnBB) {
+   return_bb_ = ReturnBB;
+   private_init_ = llvm::BasicBlock::Create(air.getContext(), "private_init", ctx.function);
++  if (ctx.resource.ray_context) { // MGT: a ray tracing shader is called with its payload and attributes, untyped
++    auto &Entry = ctx.function->getEntryBlock();
++    llvm::IRBuilder<> Begin(&Entry, Entry.getFirstInsertionPt());
++    for (auto &Argument : entry.function->args())
++      value_map_[&Argument] =
++          Begin.CreateBitCast(ctx.resource.ray_arguments[Argument.getArgNo()], MapType(Argument.getType()));
++  }
+   auto *Module = entry.function ? entry.function->getParent() : (pcf_ ? pcf_->getParent() : nullptr);
+   if (Module) {
+     if (auto err = CreatePrivateGlobals(*const_cast<llvm::Module *>(Module)))
+@@ -553,7 +560,15 @@
+       ir.CreateBr(block_map_[Branch->getSuccessor(0)]);
+     }
+   } else if (llvm::isa<llvm::UnreachableInst>(Inst)) {
+-    ir.CreateUnreachable();
++    // MGT: IgnoreHit and AcceptHitAndEndSearch end an any hit shader
++    auto *Last = llvm::dyn_cast_or_null<llvm::CallInst>(Inst->getPrevNonDebugInstruction());
++    auto LastOp = Last && Last->getCalledFunction() && Last->getCalledFunction()->getName().startswith("dx.op.")
++                      ? asU32(Last->getArgOperand(0))
++                      : std::nullopt;
++    if (LastOp && (*LastOp == kOpIgnoreHit || *LastOp == kOpAcceptHitAndEndSearch))
++      ir.CreateBr(ReturnBB);
++    else
++      ir.CreateUnreachable();
+   } else if (auto *Switch = dyn_cast<SwitchInst>(Inst)) {
+     auto Cond = Get(Switch->getCondition());
+     if (!Cond)
+@@ -1579,6 +1594,9 @@
+   case kOpAllocateRayQuery2:
+     return EmitAllocateRayQuery(Call);
+   default:
++    if (ctx.resource.ray_context &&
++        ((*Op >= kOpInstanceID && *Op <= kOpCallShader) || *Op == kOpPrimitiveIndex || *Op == kOpGeometryIndex))
++      return EmitRayShaderOp(Call, *Op);
+     if (*Op >= kOpRayQuery_TraceRayInline && *Op <= kOpRayQuery_CommittedInstanceContributionToHitGroupIndex &&
+         Call.arg_size() > 1)
+       return EmitRayQueryOp(Call, *Op);
+@@ -1901,7 +1919,9 @@
+       ir.CreateGEP(air.getIntTy(4), Descriptor->Pointer, {*Index}),
+       PackedType->getPointerTo(Descriptor->Pointer->getType()->getPointerAddressSpace())
+   );
+-  auto *PackedLoad = ir.CreateLoad(PackedType, PackedPtr);
++  auto *PackedLoad = Descriptor->Alignment < 16
++                         ? ir.CreateAlignedLoad(PackedType, PackedPtr, llvm::Align(Descriptor->Alignment))
++                         : ir.CreateLoad(PackedType, PackedPtr);
+   llvm::Value *Result = PoisonValue::get(TyResult);
+   for (unsigned i = 0; i < PackedType->getNumElements(); i++)
+     Result = ir.CreateInsertValue(Result, ir.CreateExtractElement(PackedLoad, (uint64_t)i), i);
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -178,6 +178,8 @@
+   llvm::BasicBlock *return_bb_ = nullptr;
+   llvm::Expected<llvm::Value *> EmitAllocateRayQuery(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitRayQueryOp(llvm::CallInst &Call, uint32_t OpId);
++  // MGT: ray tracing shaders (dxil_converter_rayshader.cpp)
++  llvm::Expected<llvm::Value *> EmitRayShaderOp(llvm::CallInst &Call, uint32_t OpId);
+   // DirectX 12 mesh and amplification shaders (dxil_converter_mesh.cpp)
+   llvm::Expected<llvm::Value *> EmitMeshOp(llvm::CallInst &Call, uint32_t OpId);
+   llvm::Expected<llvm::Value *> EmitMeshThreadId(llvm::CallInst &Call, ThreadBuiltin Kind);
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1,4 +1,6 @@
+ #include "d3d12_raytracing.hpp"
++#include "d3d12_state_object.hpp"
++#include "airconv_ray.h"
+ /*
+  * Copyright 2026 Feifan He for CodeWeavers
+  *
+@@ -449,6 +451,7 @@
+   uint64_t rootarg_graphics_staging_[72]; // 64 qwords of root arguments at most, then the heap addresses
+ 
+   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
++  Com<MTLD3D12StateObject, false> pso_rays_; // MGT
+   Com<MTLD3D12RootSignature, false> rootsig_compute_;
+   uint64_t rootarg_compute_staging_[72];
+ 
+@@ -467,6 +470,7 @@
+ 
+   void
+   ResetState(ID3D12PipelineState *pInitialPipelineState) {
++    pso_rays_ = nullptr;
+     pso_graphics_ = nullptr;
+     pso_compute_ = nullptr;
+     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
+@@ -1462,9 +1466,8 @@
+     }
+   }
+ 
+-  bool
+-  PreDispatch(bool SkipResourceBinding = false, bool ForceSerial = false) {
+-    EnsureComputePipeline();
++  void
++  BeginComputePass(bool ForceSerial) {
+     if (list_current_encoder_type_ != EncoderType::Compute) {
+       auto pass = StartCommandListPass<ComputeEncoderData>();
+       const uint32_t comp_opt = debug_stats::comp_opt.load(std::memory_order_relaxed);
+@@ -1473,7 +1476,13 @@
+       dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+       dirty_state_.set(DirtyState::ComputePipelineState);
+     }
++  }
+ 
++  bool
++  PreDispatch(bool SkipResourceBinding = false, bool ForceSerial = false) {
++    EnsureComputePipeline();
++    BeginComputePass(ForceSerial);
++
+     if (!pso_compute_)
+         return false;
+ 
+@@ -1485,7 +1494,14 @@
+       dirty_state_.clr(DirtyState::ComputePipelineState);
+     }
+ 
+-    if (dirty_state_.test(DirtyState::ComputeRootArguments) && !SkipResourceBinding) {
++    if (!SkipResourceBinding)
++      EncodeComputeRoot();
++    return true;
++  }
++
++  void
++  EncodeComputeRoot() {
++    if (dirty_state_.test(DirtyState::ComputeRootArguments)) {
+       if (rootsig_compute_) {
+         ProbeCopyDstUses(true);
+         auto Args = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_);
+@@ -1498,7 +1514,7 @@
+       dirty_state_.clr(DirtyState::ComputeRootArguments);
+     }
+ 
+-    if (dirty_state_.test(DirtyState::ComputeRootSignature) && !SkipResourceBinding) {
++    if (dirty_state_.test(DirtyState::ComputeRootSignature)) {
+       if (rootsig_compute_) {
+         auto Samplers = EncodeStaticSamplers(rootsig_compute_.ptr());
+         auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+@@ -1509,8 +1525,6 @@
+       }
+       dirty_state_.clr(DirtyState::ComputeRootSignature);
+     }
+-
+-    return true;
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -3128,6 +3142,8 @@
+   ) {
+     DumpNoteDraw("ExecuteIndirect", MaxCommandCount);
+     auto sig = static_cast<MTLD3D12CommandSignature *>(pCommandSignature);
++    if (unlikely(sig && sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS && RaytracingReported()))
++      return ExecuteIndirectRays(sig, MaxCommandCount, pArgBuffer, ArgBufferOffset, pCountBuffer, CountBufferOffset);
+     // Mesh dispatches have their own path; a rays signature is only made so games that create it at start keep
+     // going, and nothing can run it.
+     if (unlikely(sig && (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ||
+@@ -3777,12 +3793,174 @@
+ 
+   void STDMETHODCALLTYPE
+   SetPipelineState1(ID3D12StateObject *pStateObject) {
+-    ERR("SetPipelineState1: ray tracing is not supported");
++    if (!RaytracingReported()) {
++      ERR("SetPipelineState1: ray tracing is not supported");
++      return;
++    }
++    pso_rays_ = static_cast<MTLD3D12StateObject *>(pStateObject);
+   }
+ 
+   void STDMETHODCALLTYPE
+   DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc) {
+-    ERR("DispatchRays: ray tracing is not supported");
++    if (!RaytracingReported() || !pDesc) {
++      ERR("DispatchRays: ray tracing is not supported");
++      return;
++    }
++    if (!pDesc->Width || !pDesc->Height || !pDesc->Depth)
++      return;
++    // MGT: see d3d12_state_object.cpp
++    RayPipeline rays;
++    if (!PreDispatchRays(rays))
++      return;
++    auto dispatch = allocator_->AllocateGPUHeap(sizeof(MGT_RAY_DISPATCH), 16);
++    auto &data = *static_cast<MGT_RAY_DISPATCH *>(dispatch.ptr);
++    data.ray_generation_record = pDesc->RayGenerationShaderRecord.StartAddress;
++    data.miss_table = pDesc->MissShaderTable.StartAddress;
++    data.miss_stride = pDesc->MissShaderTable.StrideInBytes;
++    data.hit_group_table = pDesc->HitGroupTable.StartAddress;
++    data.hit_group_stride = pDesc->HitGroupTable.StrideInBytes;
++    data.callable_table = pDesc->CallableShaderTable.StartAddress;
++    data.callable_stride = pDesc->CallableShaderTable.StrideInBytes;
++    data.dimensions[0] = pDesc->Width;
++    data.dimensions[1] = pDesc->Height;
++    data.dimensions[2] = pDesc->Depth;
++    data.pipeline_flags = rays.flags;
++
++    SetRayPipeline(rays, pDesc->Height > 1 ? WMTSize{MGT_RAY_THREADGROUP_WIDTH, MGT_RAY_THREADGROUP_HEIGHT, 1}
++                                           : WMTSize{32, 1, 1});
++    BindRayDispatch(dispatch);
++    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
++    cmd.type = WMTComputeCommandDispatchThreads;
++    cmd.size = {pDesc->Width, pDesc->Height, pDesc->Depth};
++    NoteComputeDispatch();
++  }
++
++  // MGT: the pipeline that SetPipelineState1 set, in a compute pass
++  bool
++  PreDispatchRays(RayPipeline &rays) {
++    debug_stats::Add(debug_stats::Dispatch);
++    if (!pso_rays_ || !pso_rays_->Use(rays)) {
++      debug_stats::Add(debug_stats::DispatchSkipped);
++      return false;
++    }
++    BeginComputePass(false);
++    // the next dispatch sets its own pipeline again
++    dirty_state_.set(DirtyState::ComputePipelineState);
++    return true;
++  }
++
++  void
++  SetRayPipeline(const RayPipeline &rays, WMTSize threadgroup_size) {
++    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
++    cmd.type = WMTComputeCommandSetPSO;
++    cmd.pso = rays.pipeline;
++    cmd.threadgroup_size = threadgroup_size;
++    auto &table = allocator_->EncodeComputeCommand<wmtcmd_compute_setfunctiontable>();
++    table.type = WMTComputeCommandSetFunctionTable;
++    table.table = rays.table;
++    table.index = MGT_RAY_BINDING_FUNCTIONS;
++  }
++
++  void
++  BindRayDispatch(const GPUHeapSlice &dispatch) {
++    BindComputeSlice(MGT_RAY_BINDING_DISPATCH, dispatch);
++    if (rootsig_compute_) {
++      EncodeComputeRoot();
++    } else {
++      // the kernel has the arguments, whether or not a shader reads them
++      BindComputeSlice(SM50_BINDING_INDEX_ROOT_ARGUMENTS, dispatch);
++      BindComputeSlice(SM50_BINDING_INDEX_STATIC_SAMPLERS, dispatch);
++    }
++  }
++
++  void
++  BindComputeSlice(uint8_t index, const GPUHeapSlice &slice) {
++    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
++    cmd.type = WMTComputeCommandSetBuffer;
++    cmd.buffer = slice.buffer;
++    cmd.offset = slice.offset;
++    cmd.index = index;
++  }
++
++  // MGT: ExecuteIndirect of ray dispatches. Their arguments are 64-bit addresses that only the GPU has, so a kernel
++  // copies each command's to where the pipeline's reads them, with the count of its threadgroups.
++  void
++  ExecuteIndirectRays(
++      MTLD3D12CommandSignature *sig, UINT MaxCommandCount, ID3D12Resource *pArgBuffer, UINT64 ArgBufferOffset,
++      ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
++  ) {
++    if (!sig->PlainDispatch) {
++      static std::atomic<int> logged{0};
++      if (logged.fetch_add(1, std::memory_order_relaxed) < 3)
++        ERR("ExecuteIndirect: a ray dispatch signature isn't supported, nothing traced");
++      return;
++    }
++    auto arguments = static_cast<MTLD3D12Resource *>(pArgBuffer), count = static_cast<MTLD3D12Resource *>(pCountBuffer);
++    if (!arguments || !arguments->buffer || (count && !count->buffer) || !MaxCommandCount)
++      return;
++    RayPipeline rays;
++    if (!PreDispatchRays(rays))
++      return;
++    auto barrier = [&]() {
++      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
++      cmd.type = WMTComputeCommandMemoryBarrier;
++      cmd.scope = WMTBarrierScope(WMTBarrierScopeBuffers | WMTBarrierScopeTextures);
++    };
++    // the arguments may come from a dispatch before it in the pass
++    barrier();
++    auto &setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
++    setpso.type = WMTComputeCommandSetPSO;
++    setpso.pso = rays.indirect;
++    setpso.threadgroup_size = {1, 1, 1};
++    // a command that sets root arguments has a copy of its own
++    const bool roots = rootsig_compute_ && !sig->RayRootCopies.empty();
++    GPUHeapSlice copies{};
++    if (roots) {
++      copies = allocator_->AllocateGPUHeap(sizeof(MGT_RAY_ROOT_COPY) * sig->RayRootCopies.size(), 16);
++      memcpy(copies.ptr, sig->RayRootCopies.data(), sizeof(MGT_RAY_ROOT_COPY) * sig->RayRootCopies.size());
++    }
++    struct Made {
++      GPUHeapSlice dispatch, threadgroups, root;
++    };
++    std::vector<Made> made;
++    for (UINT i = 0; i < MaxCommandCount; i++) {
++      made.push_back({allocator_->AllocateGPUHeap(sizeof(MGT_RAY_DISPATCH), 16),
++                      allocator_->AllocateGPUHeap(3 * sizeof(uint32_t), 16),
++                      roots ? EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_) : GPUHeapSlice{}});
++      auto in = allocator_->AllocateGPUHeap(sizeof(MGT_RAY_INDIRECT), 16);
++      *static_cast<MGT_RAY_INDIRECT *>(in.ptr) = {
++          arguments->buffer->current()->gpuAddress() + ArgBufferOffset + (UINT64)i * sig->ByteStride,
++          count ? count->buffer->current()->gpuAddress() + CountBufferOffset : 0,
++          made.back().dispatch.gpu_address,
++          made.back().threadgroups.gpu_address,
++          copies.gpu_address,
++          made.back().root.gpu_address,
++          i,
++          rays.flags,
++          roots ? (uint32_t)sig->RayRootCopies.size() : 0,
++          sig->RaysOffset
++      };
++      BindComputeSlice(0, in);
++      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
++      cmd.type = WMTComputeCommandDispatch;
++      cmd.size = {1, 1, 1};
++    }
++    barrier();
++    // (buffer 0 has the root arguments)
++    dirty_state_.set(DirtyState::ComputeRootArguments);
++    SetRayPipeline(rays, {MGT_RAY_THREADGROUP_WIDTH, MGT_RAY_THREADGROUP_HEIGHT, 1});
++    for (auto &[dispatch, threadgroups, root] : made) {
++      BindRayDispatch(dispatch);
++      if (roots) {
++        BindComputeSlice(SM50_BINDING_INDEX_ROOT_ARGUMENTS, root);
++        dirty_state_.set(DirtyState::ComputeRootArguments); // the next dispatch has the list's again
++      }
++      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
++      cmd.type = WMTComputeCommandDispatchIndirect;
++      cmd.indirect_args_buffer = threadgroups.buffer;
++      cmd.indirect_args_offset = threadgroups.offset;
++    }
++    NoteComputeDispatch();
+   }
+ 
+   /* ID3D12GraphicsCommandList5: variable rate shading is reported as D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED,
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -20,6 +20,7 @@
+ #include "d3d12_command_allocator.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
++#include "d3d12_raytracing.hpp"
+ 
+ namespace dxmt {
+ 
+@@ -108,6 +109,39 @@
+ public:
+   MTLD3D12CommandSignatureImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12CommandSignature>(pDevice) {}
+ 
++  // MGT: whether ExecuteIndirect can run a signature that dispatches rays
++  bool
++  AddRayRootCopies(const D3D12_COMMAND_SIGNATURE_DESC &desc, ID3D12RootSignature *pRootSignature) {
++    auto root = static_cast<MTLD3D12RootSignature *>(pRootSignature);
++    for (UINT i = 0; i + 1 < desc.NumArgumentDescs; i++) {
++      auto &arg = desc.pArgumentDescs[i];
++      UINT parameter, first = 0, count = 2;
++      switch (arg.Type) {
++      case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
++        parameter = arg.Constant.RootParameterIndex;
++        first = arg.Constant.DestOffsetIn32BitValues;
++        count = arg.Constant.Num32BitValuesToSet;
++        break;
++      case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
++        parameter = arg.ConstantBufferView.RootParameterIndex;
++        break;
++      case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
++        parameter = arg.ShaderResourceView.RootParameterIndex;
++        break;
++      case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
++        parameter = arg.UnorderedAccessView.RootParameterIndex;
++        break;
++      default:
++        return false;
++      }
++      if (!root || parameter >= root->ParameterSlots)
++        return false;
++      RayRootCopies.push_back({RaysOffset, root->SlotQwordOffsets[parameter] * 2 + first, count, 0});
++      RaysOffset += count;
++    }
++    return desc.ByteStride >= RaysOffset * sizeof(UINT) + offsetof(D3D12_DISPATCH_RAYS_DESC, Depth) + sizeof(UINT);
++  }
++
+   HRESULT
+   Initialize(const D3D12_COMMAND_SIGNATURE_DESC *pDesc, ID3D12RootSignature *pRootSignature) {
+     std::stringstream source;
+@@ -186,6 +220,8 @@
+         CommandType = arg.Type;
+         PlainDispatch = arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH && pDesc->NumArgumentDescs == 1 &&
+                         pDesc->ByteStride >= 3 * sizeof(UINT) && device_->mesh_shaders_supported;
++        if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS && RaytracingReported()) // MGT
++          PlainDispatch = AddRayRootCopies(*pDesc, pRootSignature);
+         UpdateIndexBuffer = false;
+         ByteStride = pDesc->ByteStride;
+         if (!PlainDispatch)
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -31,6 +31,7 @@
+ #include "dxmt_format.hpp"
+ #include "util_adapter_luid.hpp"
+ #include "d3d12_raytracing.hpp"
++#include "d3d12_state_object.hpp"
+ #include "d3d12_shared.hpp"
+ #include "log/log.hpp"
+ #include <map>
+@@ -1859,7 +1860,11 @@
+       const D3D12_STATE_OBJECT_DESC *pAddition, ID3D12StateObject *pStateObjectToGrowFrom, REFIID riid, void **ppNewStateObject
+   ) {
+     InitReturnPtr(ppNewStateObject);
+-    return NotImplementedOnce("AddToStateObject");  // ray tracing state objects: not here (D3D12_OPTIONS5 says so)
++    if (!RaytracingReported())
++      return NotImplementedOnce("AddToStateObject");  // ray tracing state objects: not here (D3D12_OPTIONS5 says so)
++    if (!pStateObjectToGrowFrom)
++      return E_INVALIDARG;
++    return dxmt::CreateStateObject(this, pAddition, pStateObjectToGrowFrom, riid, ppNewStateObject);
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -2048,7 +2053,9 @@
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateStateObject(const D3D12_STATE_OBJECT_DESC *pDesc, REFIID riid, void **ppStateObject) {
+-    return NotImplementedOnce("CreateStateObject");
++    if (!RaytracingReported())
++      return NotImplementedOnce("CreateStateObject");
++    return dxmt::CreateStateObject(this, pDesc, nullptr, riid, ppStateObject);
+   }
+ 
+   void STDMETHODCALLTYPE
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #pragma once
++#include "airconv_ray.h"
+ #include "d3d12.h"
+ #include "d3d12_command_encoder.hpp"
+ #include "d3d12_buffer_versions.hpp"
+@@ -212,6 +213,9 @@
+   // Only a D3D12_DISPATCH_ARGUMENTS per command: run with Metal's own indirect dispatch.
+   UINT PlainDispatch       : 1;
+   UINT ByteStride;
++  // MGT: a rays signature: where a command's dispatch is, and the root arguments it sets, in dwords
++  UINT RaysOffset = 0;
++  std::vector<MGT_RAY_ROOT_COPY> RayRootCopies;
+ 
+   WMT::Reference<WMT::ComputePipelineState> resolver;
+ 
+--- /dev/null
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -0,0 +1,1343 @@
++/*
++ * MGT: state objects (DXR spec, "State objects") for Direct3D 12: ray tracing pipelines and collections. How subobjects
++ * are read, associated and checked is Mullion's (dttdrv/mullion, LGPL-2.1+); how shaders are compiled is not.
++ *
++ * A ray tracing shader is a Metal visible function at a table slot that is its own in the whole process, and a shader
++ * identifier holds its shaders' slots (airconv_ray.h). A pipeline is one kernel, mgt_ray_dispatch, linked with the
++ * functions of its shaders, and a table with each at its slot.
++ *
++ * So that a game doesn't wait for a big pipeline, each shader is compiled to machine code on its own, on Alloy's worker
++ * threads: CreateStateObject checks what can be checked and returns, and linking finished functions takes no time to
++ * speak of. The first dispatch waits for what is left. A shader in several pipelines, or in one that grows, is
++ * compiled once.
++ */
++#include "d3d12_state_object.hpp"
++#include "DXBCParser/BlobContainer.h"
++#include "DXBCParser/DXBCUtils.h"
++#include "airconv_ray.h"
++#include "com/com_pointer.hpp"
++#include "d3d12_device.hpp"
++#include "d3d12_device_child.hpp"
++#include "d3d12_pipeline.hpp"
++#include "d3d12_shader_cache.hpp"
++#include "log/log.hpp"
++#include "sha1/sha1_util.hpp"
++#include "thread.hpp"
++#include "util_md5.hpp"
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <map>
++#include <memory>
++#include <optional>
++#include <span>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++namespace dxmt {
++
++namespace {
++
++// Part of every stored shader's key: raised when dxil_converter_rayshader.cpp or MGTRayContext changes.
++constexpr uint32_t kRayShaderRevision = 1;
++
++// the name a library's function exports under: "name" of the C++ mangling "\x01?name@@..."
++std::wstring
++ExportName(std::string_view function) {
++  if (function.starts_with("\x01?"))
++    function = function.substr(2, function.find("@@") - 2);
++  return std::wstring(function.begin(), function.end());
++}
++
++// A DXIL library: its container, kept, and its functions.
++struct RayLibrary {
++  struct Function {
++    MGT_RAY_FUNCTION info;
++    std::string name;
++    std::vector<std::string> imports; // the functions of other libraries it calls
++  };
++  SharedBytecode container;
++  Sha1Digest digest{};
++  std::vector<Function> functions;
++
++  const Function *
++  Find(const std::string &name) const {
++    for (auto &function : functions)
++      if (function.name == name)
++        return &function;
++    return nullptr;
++  }
++
++  MGT_RAY_LIBRARY
++  Data() const {
++    auto bytes = SharedShaderBytecode(container);
++    return {bytes.pShaderBytecode, bytes.BytecodeLength};
++  }
++
++  bool
++  Read(const D3D12_SHADER_BYTECODE &bytecode) {
++    container = ShareShaderBytecode(bytecode);
++    Sha1HashState state;
++    HashShaderBytecode(state, bytecode);
++    digest = state.final();
++    SM50ShaderBitcode list;
++    SM50Error error;
++    auto data = Data();
++    if (MGTRayLibraryRead(&data, &list, &error)) {
++      ERR("CreateStateObject: a DXIL library is not usable: ", SM50GetErrorMessageString(error));
++      return false;
++    }
++    SM50_COMPILED_BITCODE bytes;
++    SM50GetCompiledBitcode(list, &bytes);
++    auto at = (const char *)bytes.Data, end = at + bytes.Size;
++    auto take = [&](void *to, size_t size) {
++      if (size_t(end - at) < size)
++        return false;
++      memcpy(to, at, size);
++      at += size;
++      return true;
++    };
++    auto name = [&](std::string &to) {
++      uint32_t size = 0;
++      if (!take(&size, sizeof(size)) || size_t(end - at) < size)
++        return false;
++      to.assign(at, size);
++      at += size;
++      return true;
++    };
++    while (at != end) {
++      Function function{};
++      if (!take(&function.info, sizeof(function.info)) || !name(function.name))
++        return false;
++      function.imports.resize(function.info.imports);
++      for (auto &import : function.imports)
++        if (!name(import))
++          return false;
++      functions.push_back(std::move(function));
++    }
++    return true;
++  }
++};
++
++// a function of a library that is a ray tracing shader
++struct RayShader {
++  std::shared_ptr<RayLibrary> library;
++  std::string function;
++  MGT_RAY_FUNCTION info;
++  // the collection it came from, which is a scope of its own
++  const void *collection = nullptr;
++};
++
++// a subobject that a library defines ("Subobjects in DXIL libraries")
++struct LibrarySubobject {
++  D3D12_STATE_SUBOBJECT_TYPE type;
++  std::wstring name;
++  // a root signature, serialized
++  std::span<const uint8_t> bytes;
++  // an association's subobject, then its exports; a hit group's any hit, closest hit and intersection shaders
++  std::vector<std::wstring> names;
++  // a shader config's payload and attribute sizes, a pipeline config's depth and flags, or state object flags
++  uint32_t values[2]{};
++};
++
++// the subobjects in a library's runtime data, the container's RDAT part: a version and a count of parts, the parts'
++// offsets, and each part its type, its size and its data (DXC's DxilRuntimeReflection.h). a record of the subobject
++// table is DWORDs: its kind, its name, and what RDAT_SubobjectTypes.inl gives the kind
++std::vector<LibrarySubobject>
++ReadSubobjects(const D3D12_SHADER_BYTECODE &library) {
++  std::vector<LibrarySubobject> out;
++  microsoft::CDXBCParser container;
++  if (FAILED(container.ReadDXBC(library.pShaderBytecode, library.BytecodeLength)))
++    return out;
++  auto blob = container.FindNextMatchingBlob((microsoft::DXBCFourCC)MAKEFOURCC('R', 'D', 'A', 'T'));
++  if (blob == DXBC_BLOB_NOT_FOUND)
++    return out;
++  std::span data((const uint8_t *)container.GetBlob(blob), container.GetBlobSize(blob));
++  auto word = [](std::span<const uint8_t> from, uint64_t at) {
++    uint32_t value = 0;
++    if (at + sizeof(value) <= from.size())
++      memcpy(&value, from.data() + at, sizeof(value));
++    return value;
++  };
++  enum { Strings = 1, Indices = 2, RawBytes = 5, Subobjects = 6, Parts };
++  std::span<const uint8_t> parts[Parts];
++  if (data.size() < 8 || word(data, 4) > (data.size() - 8) / sizeof(uint32_t))
++    return {};
++  for (uint32_t i = 0, count = word(data, 4); i < count; i++) {
++    uint64_t at = word(data, 8 + (uint64_t)sizeof(uint32_t) * i);
++    if (at < 8 + (uint64_t)sizeof(uint32_t) * count || at > data.size() - 8)
++      return {};
++    uint64_t type = word(data, at), size = word(data, at + 4);
++    if (type < Parts && at + 8 + size <= data.size())
++      parts[type] = data.subspan(at + 8, size);
++  }
++  // a string is its offset in the string part
++  auto string = [&](uint32_t offset) {
++    std::wstring name;
++    for (auto at = offset; at < parts[Strings].size() && parts[Strings][at]; at++)
++      name.push_back(parts[Strings][at]);
++    return name;
++  };
++  uint32_t stride = word(parts[Subobjects], 4);
++  if (parts[Subobjects].size() < 8 || stride < 2 * sizeof(uint32_t) ||
++      word(parts[Subobjects], 0) > (parts[Subobjects].size() - 8) / stride)
++    return {};
++  for (uint32_t i = 0, count = word(parts[Subobjects], 0); i < count; i++) {
++    auto record = parts[Subobjects].subspan(std::min<size_t>(8 + (uint64_t)i * stride, parts[Subobjects].size()));
++    auto field = [&](uint32_t index) { return index * 4 < stride ? word(record, index * 4) : 0; };
++    LibrarySubobject subobject{(D3D12_STATE_SUBOBJECT_TYPE)field(0), string(field(1))};
++    switch (subobject.type) {
++    case D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE:
++    case D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE:
++      // an offset in the raw bytes part and a size
++      if ((uint64_t)field(2) + field(3) <= parts[RawBytes].size())
++        subobject.bytes = parts[RawBytes].subspan(field(2), field(3));
++      break;
++    case D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION:
++      subobject.names.push_back(string(field(2)));
++      // the exports are a row of the index part: its length, then the strings
++      if ((uint64_t)field(3) * sizeof(uint32_t) + sizeof(uint32_t) > parts[Indices].size() ||
++          word(parts[Indices], (uint64_t)field(3) * sizeof(uint32_t)) >
++              (parts[Indices].size() / sizeof(uint32_t)) - field(3) - 1)
++        return {};
++      for (uint32_t n = 0, row = field(3), length = word(parts[Indices], (uint64_t)row * 4); n < length; n++)
++        subobject.names.push_back(string(word(parts[Indices], ((uint64_t)row + 1 + n) * 4)));
++      break;
++    case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG:
++      subobject.values[1] = field(3);
++      [[fallthrough]];
++    case D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG:
++      subobject.values[0] = field(2);
++      break;
++    case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG:
++    case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1:
++      subobject.values[0] = field(2);
++      subobject.values[1] = subobject.type == D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1 ? field(3) : 0;
++      break;
++    case D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP:
++      // after the group's type
++      for (uint32_t n = 0; n < 3; n++)
++        subobject.names.push_back(string(field(3 + n)));
++      break;
++    default:
++      break;
++    }
++    out.push_back(std::move(subobject));
++  }
++  return out;
++}
++
++// a hit group: its name, and the names of its closest hit, any hit and intersection shaders, empty for none
++struct HitGroup {
++  std::wstring name, imports[3];
++};
++
++// how an association of a subobject with exports was made, the weakest first ("Subobject association behavior"):
++// what the state object says overrides what its libraries say, and of each, an association that names exports comes
++// before one that names none, and that before a subobject no association of its scope gives exports
++enum Strength { LibraryDeclared, LibraryDefault, LibraryExplicit, Declared, Default, Explicit };
++
++enum SubobjectKind { Global, Local, ShaderConfig, PipelineConfig, SubobjectKinds };
++
++struct Association {
++  SubobjectKind kind;
++  ID3D12RootSignature *root;
++  Strength strength;
++  // the export, or none for every export of the scope
++  std::wstring name;
++  // the scopes of one without an export: the library whose subobjects made it, and the collection it was made in
++  const RayLibrary *library;
++  const void *collection;
++  // an unresolved library subobject (DXR "Explicit associations": the subobject need not "be visible yet")
++  std::wstring subobject;
++  std::pair<uint32_t, uint32_t> values{};
++};
++
++// A shader compiled for its root signatures, or on its way there: one of its key in the process, whose slot it has while
++// it lives.
++class RayFunction {
++public:
++  uint32_t slot = 0;
++
++  static std::shared_ptr<RayFunction>
++  Get(MTLD3D12Device *device, std::shared_ptr<RayLibrary> library, const std::string &name,
++      const std::vector<std::shared_ptr<RayLibrary>> &others, MTLD3D12RootSignature *global,
++      MTLD3D12RootSignature *local) {
++    Sha1HashState state;
++    state.update(uint32_t(0x5952474d)); // "MGRY"
++    state.update(kRayShaderRevision);
++    state.update(library->digest);
++    state.update(uint64_t(name.size()));
++    state.update(name.data(), name.size());
++    for (auto root : {global, local}) {
++      const void *blob = nullptr;
++      uint64_t size = root ? root->GetBlob(&blob) : 0;
++      state.update(size);
++      if (size)
++        state.update(blob, size);
++    }
++    for (auto &other : others)
++      state.update(other->digest);
++    auto key = state.final();
++    // in memory a function is also of its device
++    Sha1HashState process_state;
++    process_state.update(key);
++    process_state.update(device);
++    auto process_key = process_state.final();
++
++    auto &all = All::instance();
++    std::lock_guard<dxmt::mutex> lock(all.mutex);
++    auto &kept = all.functions[process_key];
++    if (auto function = kept.lock())
++      return function;
++    auto function = std::make_shared<RayFunction>();
++    function->device_ = device;
++    function->key_ = key;
++    function->process_key_ = process_key;
++    function->library_ = std::move(library);
++    function->name_ = name;
++    function->others_ = others;
++    function->global_ = global;
++    function->local_ = local;
++    if (all.free_slots.empty()) {
++      function->slot = all.next_slot++;
++    } else {
++      function->slot = all.free_slots.back();
++      all.free_slots.pop_back();
++    }
++    kept = function;
++    return function;
++  }
++
++  ~RayFunction() {
++    if (samplers_)
++      device_->UnregisterResidency(samplers_);
++    if (!slot)
++      return;
++    auto &all = All::instance();
++    std::lock_guard<dxmt::mutex> lock(all.mutex);
++    // another of the key may have been made since the last reference to this one went
++    if (auto found = all.functions.find(process_key_); found != all.functions.end() && found->second.expired())
++      all.functions.erase(found);
++    all.free_slots.push_back(slot);
++  }
++
++  bool
++  Made() const {
++    return made_.load(std::memory_order_acquire);
++  }
++
++  // Compiles it, unless another thread has or does: then `wait` says whether to wait for that.
++  bool
++  Make(bool wait) {
++    if (Made())
++      return true;
++    std::unique_lock<dxmt::mutex> lock(mutex_, std::defer_lock);
++    if (wait)
++      lock.lock();
++    else if (!lock.try_lock())
++      return false;
++    if (!Made()) {
++      function_ = Compile();
++      library_ = nullptr;
++      others_.clear();
++      made_.store(true, std::memory_order_release);
++    }
++    return true;
++  }
++
++  // The root signatures it was compiled for.
++  ID3D12RootSignature *
++  Global() const {
++    return global_.ptr();
++  }
++
++  ID3D12RootSignature *
++  Local() const {
++    return local_.ptr();
++  }
++
++  // Null when the shader could not be compiled.
++  WMT::Function
++  Function() const {
++    return function_;
++  }
++
++private:
++  struct All {
++    dxmt::mutex mutex;
++    std::unordered_map<Sha1Digest, std::weak_ptr<RayFunction>> functions;
++    std::vector<uint32_t> free_slots;
++    uint32_t next_slot = MGT_RAY_SLOT_FIRST_SHADER;
++
++    static All &
++    instance() {
++      static All *all = new All(); // never destroyed: worker threads may outlive static objects
++      return *all;
++    }
++  };
++
++  WMT::Reference<WMT::Function>
++  Load(const WMT::Reference<WMT::DispatchData> &data, const char *name, WMT::Reference<WMT::Error> &error) {
++    auto library = device_->GetMTLDevice().newLibrary(data, error);
++    return library ? library.newBinaryFunction(name, nullptr, 0, error) : WMT::Reference<WMT::Function>{};
++  }
++
++  WMT::Reference<WMT::Function>
++  Compile() {
++    auto &cache = D3D12ShaderCache::instance();
++    // a function's name is its key's, so that a pipeline can link them all
++    auto name = "mgt_ray_" + key_.string();
++    WMT::Reference<WMT::Error> error;
++    // an address in the code is this process's, so a shader with local static samplers isn't stored
++    uint64_t samplers = 0;
++    if (local_ && local_->NumStaticSamplers) {
++      WMTBufferInfo info{};
++      info.length = local_->NumStaticSamplers * 4 * sizeof(uint64_t);
++      info.options = WMTResourceOptions(WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked);
++      info.memory.set(nullptr);
++      samplers_ = device_->GetMTLDevice().newBuffer(info);
++      if (!samplers_) {
++        ERR("ray tracing: no memory for static samplers");
++        return {};
++      }
++      memcpy(info.memory.get(), local_->EncodedStaticSamplers, info.length);
++      device_->RegisterResidency(samplers_);
++      samplers = info.gpu_address;
++    }
++
++    SM50_SHADER_COMMON_DATA common{};
++    common.type = SM50_SHADER_COMMON;
++    common.metal_version = SM50_SHADER_METAL_310;
++    ShaderOptStats opt_stats;
++    PrepareShaderOptions(common, opt_stats);
++    Sha1HashState state;
++    state.update(key_);
++    state.update(uint32_t(common.flags));
++    auto stored_key = state.final();
++    if (!samplers)
++      if (auto stored = cache.findBitcode(stored_key)) {
++        if (auto function = Load(stored, name.c_str(), error))
++          return function;
++        WARN("ray tracing: a stored shader doesn't load, converting it again");
++      }
++
++    std::vector<MGT_RAY_LIBRARY> others;
++    for (auto &other : others_)
++      others.push_back(other->Data());
++    MGT_RAY_SHADER data{};
++    data.library = library_->Data();
++    data.others = others.data();
++    data.other_count = others.size();
++    data.name = name_.c_str();
++    if (global_)
++      data.global_root_size = global_->GetBlob(&data.global_root);
++    if (local_)
++      data.local_root_size = local_->GetBlob(&data.local_root);
++    data.local_static_samplers = samplers;
++    SM50ShaderBitcode bitcode;
++    SM50Error conversion_error;
++    if (MGTRayShaderCompile(
++            &data, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common, name.c_str(), &bitcode, &conversion_error
++        )) {
++      ERR("ray tracing: failed to convert ", name_, ": ", SM50GetErrorMessageString(conversion_error));
++      return {};
++    }
++    CountShaderOptions(opt_stats);
++    SM50_COMPILED_BITCODE compiled;
++    SM50GetCompiledBitcode(bitcode, &compiled);
++    auto made = WMT::MakeDispatchData(compiled.Data, compiled.Size);
++    auto function = Load(made, name.c_str(), error);
++    if (!function) {
++      ERR("ray tracing: no Metal function for ", name_, ": ",
++          error ? error.description().getUTF8String() : "the library has none of its name");
++      return {};
++    }
++    if (!samplers)
++      cache.storeBitcode(stored_key, made);
++    return function;
++  }
++
++  MTLD3D12Device *device_ = nullptr;
++  Sha1Digest key_{}, process_key_{};
++  std::shared_ptr<RayLibrary> library_;
++  std::string name_;
++  std::vector<std::shared_ptr<RayLibrary>> others_;
++  Com<MTLD3D12RootSignature, false> global_, local_;
++  WMT::Reference<WMT::Buffer> samplers_; // the local root signature's static ones, encoded
++  dxmt::mutex mutex_;
++  std::atomic<bool> made_{false};
++  WMT::Reference<WMT::Function> function_;
++};
++
++// The runtime's functions, for pipelines with and without any hit and intersection shaders.
++struct RayRuntime {
++  WMT::Reference<WMT::Function> kernel, nothing, trace, report_hit, call;
++  WMT::Reference<WMT::ComputePipelineState> indirect;
++};
++
++const RayRuntime *
++GetRayRuntime(MTLD3D12Device *device, bool any_hit, bool intersection) {
++  static dxmt::mutex mutex;
++  static auto &all = *new std::map<std::tuple<MTLD3D12Device *, bool, bool>, RayRuntime>();
++  std::lock_guard<dxmt::mutex> lock(mutex);
++  auto [entry, first] = all.try_emplace({device, any_hit, intersection});
++  auto &made = entry->second;
++  if (first) {
++    auto library = device->GetLib().getLibrary();
++    WMTFunctionConstant constants[2] = {};
++    constants[0].data.set(&any_hit);
++    constants[0].type = WMTDataTypeBool;
++    constants[0].index = MGT_RAY_CONSTANT_ANY_HIT;
++    constants[1].data.set(&intersection);
++    constants[1].type = WMTDataTypeBool;
++    constants[1].index = MGT_RAY_CONSTANT_INTERSECTION;
++    WMT::Reference<WMT::Error> error;
++    auto function = [&](const char *name, uint32_t count) {
++      WMT::Reference<WMT::Error> failed;
++      auto out = library.newBinaryFunction(name, constants, count, failed);
++      if (!out)
++        ERR("ray tracing: no function ", name, ": ", failed ? failed.description().getUTF8String() : "");
++      return out;
++    };
++    made.kernel = library.newFunction("mgt_ray_dispatch");
++    made.nothing = function("mgt_ray_shader_nothing", 0);
++    made.trace = function("mgt_ray_shader_trace", 2);
++    made.report_hit = function("mgt_ray_shader_report_hit", 0);
++    made.call = function("mgt_ray_shader_call", 0);
++    if (auto indirect = library.newFunction("mgt_ray_dispatch_arguments"))
++      made.indirect = device->GetMTLDevice().newComputePipelineState(indirect, error);
++  }
++  return made.kernel && made.nothing && made.trace && made.report_hit && made.call && made.indirect ? &made : nullptr;
++}
++
++// what a shader identifier names: a ray generation, miss or callable shader, or a hit group's closest hit, any hit
++// and intersection shaders, in the identifier's order
++struct RayExport {
++  std::shared_ptr<MGT_RAY_IDENTIFIER> identifier = std::make_shared<MGT_RAY_IDENTIFIER>();
++  std::shared_ptr<RayFunction> functions[3];
++  uint32_t kinds[3]{}; // MGT_RAY_KIND_KIND
++};
++
++// stack sizes are counted in calls: a shader runs under the runtime function that calls it, but the ray generation
++// shader, which the kernel calls. the pipeline stack size an application sums from them is then the call depth
++// the pipeline needs ("Pipeline stack")
++constexpr uint64_t
++StackSize(uint32_t kind) {
++  return kind == MGT_RAY_KIND_RAY_GENERATION ? 1 : 2;
++}
++
++} // namespace
++
++class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, ID3D12StateObjectProperties> {
++  D3D12_STATE_OBJECT_TYPE type_ = D3D12_STATE_OBJECT_TYPE_COLLECTION;
++  uint32_t flags_ = 0;
++  // every shader the state object has seen, by name, for the hit groups that import them
++  std::unordered_map<std::wstring, RayShader> shaders_;
++  std::unordered_map<std::wstring, RayExport> exports_;
++  std::vector<Com<MTLD3D12RootSignature, false>> root_signatures_;
++  D3D12_RAYTRACING_PIPELINE_CONFIG1 pipeline_config_{};
++  std::optional<std::pair<uint32_t, uint32_t>> configurations_[SubobjectKinds - ShaderConfig];
++  uint64_t stack_size_ = 0;
++  uint64_t max_call_depth_ = UINT32_MAX;
++  // the libraries of this state object's own description, whose functions its shaders may call
++  std::vector<std::shared_ptr<RayLibrary>> libraries_;
++  // collections retain associations and uncompiled hit groups for the objects that use their exports
++  bool deferred_ = false;
++  std::vector<HitGroup> deferred_hit_groups_;
++  std::vector<Association> deferred_associations_;
++  // the libraries' definitions by their subobjects' names, and the names of all their subobjects: an association
++  // may name one of another scope
++  std::unordered_map<std::wstring, Association> library_definitions_;
++  std::unordered_set<std::wstring> library_names_;
++
++  struct Pipeline {
++    WMT::Reference<WMT::ComputePipelineState> pipeline;
++    WMT::Reference<WMT::Object> table;
++  };
++  // every shader of the exports, the kinds there are, and how many are still to be compiled
++  std::vector<std::shared_ptr<RayFunction>> functions_;
++  bool any_hit_ = false, intersection_ = false;
++  std::atomic<uint32_t> to_make_{0};
++  // by call depth: commands in flight keep using the one they were recorded with. one Metal could not make has no
++  // pipeline
++  dxmt::mutex pipeline_lock_;
++  std::map<uint32_t, Pipeline> pipelines_;
++
++  // the call depth of the pipeline the stack size asks for
++  uint32_t
++  CallDepth() const {
++    return std::max<uint64_t>(std::min(stack_size_, max_call_depth_), 1);
++  }
++
++  // the shaders `pExports` takes from `all` under their new names, or all of them without a list
++  template <typename Value>
++  static void
++  Export(
++      const std::unordered_map<std::wstring, Value> &all, std::span<const D3D12_EXPORT_DESC> exports,
++      std::unordered_map<std::wstring, Value> &out
++  ) {
++    if (exports.empty())
++      out.insert(all.begin(), all.end());
++    for (auto &desc : exports) {
++      std::wstring name = desc.Name;
++      // a mangled name exports as the function it mangles
++      auto found = all.find(ExportName(std::string(name.begin(), name.end())));
++      if (desc.ExportToRename) {
++        std::wstring source = desc.ExportToRename;
++        found = all.find(ExportName(std::string(source.begin(), source.end())));
++      } else {
++        name = found == all.end() ? name : found->first;
++      }
++      if (found != all.end())
++        out.insert({name, found->second});
++    }
++  }
++
++  // takes the library's shaders, and gives its subobjects: all of them, or those the exports name, under their
++  // new names
++  HRESULT
++  AddLibrary(
++      const D3D12_DXIL_LIBRARY_DESC &desc, std::vector<std::pair<const RayLibrary *, LibrarySubobject>> &subobjects
++  ) {
++    if (!desc.DXILLibrary.pShaderBytecode || !desc.DXILLibrary.BytecodeLength)
++      return E_INVALIDARG;
++    auto library = std::make_shared<RayLibrary>();
++    if (!library->Read(desc.DXILLibrary))
++      return E_INVALIDARG;
++    std::unordered_map<std::wstring, RayShader> shaders;
++    for (auto &function : library->functions)
++      if (function.info.kind)
++        shaders.insert({ExportName(function.name), {library, function.name, function.info}});
++    Export(shaders, {desc.pExports, desc.NumExports}, shaders_);
++    libraries_.push_back(library);
++    for (auto &subobject : ReadSubobjects(desc.DXILLibrary)) {
++      if (!desc.NumExports)
++        subobjects.push_back({library.get(), subobject});
++      for (auto &e : std::span(desc.pExports, desc.NumExports))
++        if (subobject.name == (e.ExportToRename ? e.ExportToRename : e.Name)) {
++          subobjects.push_back({library.get(), subobject});
++          subobjects.back().second.name = e.Name;
++        }
++    }
++    return S_OK;
++  }
++
++  // a library has its root signatures serialized without the container that root signature creation takes
++  Com<ID3D12RootSignature>
++  RootSignature(std::span<const uint8_t> serialized) {
++    struct {
++      microsoft::DXBCHeader header;
++      uint32_t offset;
++      microsoft::DXBCBlobHeader blob;
++    } head{};
++    std::vector<uint8_t> container(sizeof(head) + serialized.size());
++    head.header = {microsoft::DXBC_FOURCC_NAME, {}, {1, 0}, (uint32_t)container.size(), 1};
++    head.offset = offsetof(decltype(head), blob);
++    head.blob = {microsoft::DXBC_RootSignature, (uint32_t)serialized.size()};
++    memcpy(container.data(), &head, sizeof(head));
++    memcpy(container.data() + sizeof(head), serialized.data(), serialized.size());
++    auto hash = md5::hashDxbcBinary(container.data(), container.size());
++    memcpy(container.data() + offsetof(microsoft::DXBCHeader, Hash), &hash, sizeof(hash));
++    Com<ID3D12RootSignature> root;
++    device_->CreateRootSignature(0, container.data(), container.size(), IID_PPV_ARGS(&root));
++    return root;
++  }
++
++  static bool
++  Bound(
++      const RayShader &shader, const std::vector<std::shared_ptr<RayLibrary>> &others, MTLD3D12RootSignature *global,
++      MTLD3D12RootSignature *local
++  ) {
++    std::vector<MGT_RAY_LIBRARY> data_of_others;
++    for (auto &other : others)
++      data_of_others.push_back(other->Data());
++    MGT_RAY_SHADER data{};
++    data.library = shader.library->Data();
++    data.others = data_of_others.data();
++    data.other_count = data_of_others.size();
++    data.name = shader.function.c_str();
++    if (global)
++      data.global_root_size = global->GetBlob(&data.global_root);
++    if (local)
++      data.local_root_size = local->GetBlob(&data.local_root);
++    data.only_check = true;
++    SM50ShaderBitcode none;
++    SM50Error error;
++    return !MGTRayShaderCompile(&data, nullptr, "check", &none, &error);
++  }
++
++  // the shader for its root signatures, to be compiled. `libraries` are those whose functions the shader may call, this
++  // state object's; `unresolved` when none of them has one that it calls
++  std::shared_ptr<RayFunction>
++  Compile(
++      const RayShader &shader, ID3D12RootSignature *pGlobal, ID3D12RootSignature *pLocal,
++      const std::vector<std::shared_ptr<RayLibrary>> &libraries, bool &unresolved
++  ) {
++    std::vector<std::shared_ptr<RayLibrary>> others;
++    if (auto function = shader.library->Find(shader.function); function && !function->imports.empty()) {
++      std::vector<std::string> needed = function->imports;
++      for (size_t i = 0; i < needed.size(); i++) {
++        const RayLibrary::Function *definition = nullptr;
++        for (auto &library : libraries)
++          if (!definition)
++            definition = library->Find(needed[i]);
++        if (!definition) {
++          unresolved = true;
++          if (!deferred_)
++            ERR("CreateStateObject: no library defines ", needed[i], ", which ", shader.function, " calls");
++          return nullptr;
++        }
++        for (auto &import : definition->imports)
++          if (std::find(needed.begin(), needed.end(), import) == needed.end())
++            needed.push_back(import);
++      }
++      others = libraries;
++    }
++    // a collection that may leave shaders to the pipeline that takes it: whether this one's resources are all bound
++    if (deferred_ && !Bound(shader, others, static_cast<MTLD3D12RootSignature *>(pGlobal),
++                            static_cast<MTLD3D12RootSignature *>(pLocal))) {
++      unresolved = true;
++      return nullptr;
++    }
++    return RayFunction::Get(
++        device_, shader.library, shader.function, others, static_cast<MTLD3D12RootSignature *>(pGlobal),
++        static_cast<MTLD3D12RootSignature *>(pLocal)
++    );
++  }
++
++public:
++  MTLD3D12StateObjectImpl(MTLD3D12Device *pDevice) :
++      MTLD3D12DeviceChild<MTLD3D12StateObject, ID3D12StateObjectProperties>(pDevice) {}
++
++  // `pParent` is the state object an addition grows from (AddToStateObject): it keeps its exports and their
++  // identifiers
++  HRESULT
++  Initialize(const D3D12_STATE_OBJECT_DESC *pDesc, MTLD3D12StateObjectImpl *pParent) {
++    type_ = pDesc->Type;
++    libraries_.clear();
++    if (pParent) {
++      if (type_ != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || pParent->type_ != type_)
++        return E_INVALIDARG;
++      shaders_ = pParent->shaders_;
++      exports_ = pParent->exports_;
++      root_signatures_ = pParent->root_signatures_;
++      pipeline_config_ = pParent->pipeline_config_;
++      std::copy(std::begin(pParent->configurations_), std::end(pParent->configurations_), configurations_);
++    }
++    std::span subobjects(pDesc->pSubobjects, pDesc->NumSubobjects);
++
++    using Subobject = const D3D12_STATE_SUBOBJECT *;
++    auto kind = [](D3D12_STATE_SUBOBJECT_TYPE type) {
++      return type == D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE      ? (int)Global
++             : type == D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE     ? (int)Local
++             : type == D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG ? (int)ShaderConfig
++             : type == D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG ||
++                     type == D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1
++                 ? (int)PipelineConfig
++                 : -1;
++    };
++    auto definition = [&](Subobject subobject) {
++      Association made{(SubobjectKind)kind(subobject->Type)};
++      if (made.kind == Global || made.kind == Local)
++        made.root = ((const D3D12_GLOBAL_ROOT_SIGNATURE *)subobject->pDesc)->pGlobalRootSignature;
++      else if (made.kind == ShaderConfig) {
++        auto &config = *(const D3D12_RAYTRACING_SHADER_CONFIG *)subobject->pDesc;
++        made.values = {config.MaxPayloadSizeInBytes, config.MaxAttributeSizeInBytes};
++      } else if (made.kind == PipelineConfig) {
++        made.values.first = ((const D3D12_RAYTRACING_PIPELINE_CONFIG *)subobject->pDesc)->MaxTraceRecursionDepth;
++        if (subobject->Type == D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1)
++          made.values.second = ((const D3D12_RAYTRACING_PIPELINE_CONFIG1 *)subobject->pDesc)->Flags;
++      }
++      return made;
++    };
++    auto same = [](const Association &a, const Association &b) {
++      if (a.kind >= ShaderConfig)
++        return a.values == b.values;
++      if (a.root == b.root)
++        return true;
++      if (!a.root || !b.root)
++        return false;
++      const void *first, *second;
++      static_cast<MTLD3D12RootSignature *>(a.root)->GetBlob(&first);
++      static_cast<MTLD3D12RootSignature *>(b.root)->GetBlob(&second);
++      UINT size, other_size;
++      return SUCCEEDED(microsoft::DXBCGetRootSignature(first, &first, &size)) &&
++             SUCCEEDED(microsoft::DXBCGetRootSignature(second, &second, &other_size)) && size == other_size &&
++             !memcmp(first, second, size);
++    };
++    bool failed = false;
++    auto configuration = [&](SubobjectKind of, const std::pair<uint32_t, uint32_t> &values) {
++      auto &seen = configurations_[of - ShaderConfig];
++      if (seen && *seen != values) {
++        ERR("CreateStateObject: ray tracing configurations do not match across exports");
++        failed = true;
++      }
++      seen = values;
++    };
++    std::vector<Association> associations;
++    std::unordered_set<const RayLibrary *> configured;
++    if (pParent)
++      for (auto &[name, shader] : pParent->shaders_)
++        configured.insert(shader.library.get());
++    // the state object's subobjects that an association of its own gives exports
++    std::unordered_set<Subobject> associated;
++    std::vector<HitGroup> hit_groups;
++    std::vector<std::pair<const RayLibrary *, LibrarySubobject>> library_subobjects;
++    for (auto &subobject : subobjects) {
++      switch (subobject.Type) {
++      case D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG:
++        flags_ |= ((const D3D12_STATE_OBJECT_CONFIG *)subobject.pDesc)->Flags;
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE:
++      case D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE:
++        root_signatures_.push_back(static_cast<MTLD3D12RootSignature *>(definition(&subobject).root));
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY:
++        if (HRESULT hr = AddLibrary(*(const D3D12_DXIL_LIBRARY_DESC *)subobject.pDesc, library_subobjects); FAILED(hr))
++          return hr;
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION: {
++        auto &desc = *(const D3D12_EXISTING_COLLECTION_DESC *)subobject.pDesc;
++        auto collection = static_cast<MTLD3D12StateObjectImpl *>(desc.pExistingCollection);
++        Export(collection->shaders_, {desc.pExports, desc.NumExports}, shaders_);
++        Export(collection->exports_, {desc.pExports, desc.NumExports}, exports_);
++        if (!collection->deferred_) {
++          for (auto &[name, shader] : collection->shaders_)
++            configured.insert(shader.library.get());
++          for (unsigned of = ShaderConfig; of < SubobjectKinds; of++)
++            if (auto &config = collection->configurations_[of - ShaderConfig]; config)
++              configuration((SubobjectKind)of, *config);
++        }
++        root_signatures_.insert(
++            root_signatures_.end(), collection->root_signatures_.begin(), collection->root_signatures_.end()
++        );
++        // what it left for this state object: its hit groups, as the exports take them, and its associations
++        std::unordered_map<std::wstring, HitGroup> groups, taken;
++        for (auto &group : collection->deferred_hit_groups_)
++          groups[group.name] = group;
++        Export(groups, {desc.pExports, desc.NumExports}, taken);
++        for (auto &[name, group] : taken)
++          hit_groups.push_back({name, {group.imports[0], group.imports[1], group.imports[2]}});
++        // an association follows its export to the name it is taken under
++        for (auto &association : collection->deferred_associations_) {
++          if (association.name.empty() || !desc.NumExports)
++            associations.push_back(association);
++          for (auto &taken_as : std::span(desc.pExports, desc.NumExports))
++            if (!association.name.empty() &&
++                association.name == (taken_as.ExportToRename ? taken_as.ExportToRename : taken_as.Name)) {
++              associations.push_back(association);
++              associations.back().name = taken_as.Name;
++            }
++        }
++        library_definitions_.insert(collection->library_definitions_.begin(), collection->library_definitions_.end());
++        library_names_.insert(collection->library_names_.begin(), collection->library_names_.end());
++        libraries_.insert(libraries_.end(), collection->libraries_.begin(), collection->libraries_.end());
++        break;
++      }
++      case D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP: {
++        auto &group = *(const D3D12_HIT_GROUP_DESC *)subobject.pDesc;
++        auto name = [](const WCHAR *import) { return std::wstring(import ? import : L""); };
++        hit_groups.push_back(
++            {group.HitGroupExport,
++             {name(group.ClosestHitShaderImport), name(group.AnyHitShaderImport), name(group.IntersectionShaderImport)}}
++        );
++        break;
++      }
++      case D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION: {
++        auto &association = *(const D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION *)subobject.pDesc;
++        auto of = kind(association.pSubobjectToAssociate->Type);
++        if (of < 0)
++          break;
++        auto made = definition(association.pSubobjectToAssociate);
++        // without exports it declares the default ("Declaring a default association")
++        made.strength = Default;
++        if (!association.NumExports)
++          associations.push_back(made);
++        else
++          associated.insert(association.pSubobjectToAssociate);
++        for (auto name : std::span(association.pExports, association.NumExports)) {
++          made.strength = Explicit;
++          made.name = name;
++          associations.push_back(made);
++        }
++        break;
++      }
++      default:
++        break;
++      }
++    }
++    // as does a subobject that no association gives exports
++    for (auto &subobject : subobjects)
++      if (auto of = kind(subobject.Type); of >= 0 && !associated.count(&subobject)) {
++        auto made = definition(&subobject);
++        made.strength = Declared;
++        associations.push_back(made);
++      }
++
++    // the libraries' subobjects ("Subobjects in DXIL libraries"): a library is a scope of its own
++    auto &library_definitions = library_definitions_;
++    for (auto &[library, subobject] : library_subobjects) {
++      library_names_.insert(subobject.name);
++      switch (subobject.type) {
++      case D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE:
++      case D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE: {
++        auto root = RootSignature(subobject.bytes);
++        if (!root) {
++          ERR("CreateStateObject: a DXIL library's root signature is not usable");
++          return E_INVALIDARG;
++        }
++        root_signatures_.push_back(static_cast<MTLD3D12RootSignature *>(root.ptr()));
++        library_definitions[subobject.name] = {
++            (SubobjectKind)kind(subobject.type), root.ptr(), LibraryDeclared, {}, library};
++        break;
++      }
++      case D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG:
++        flags_ |= subobject.values[0];
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG:
++      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG:
++      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1:
++        library_definitions[subobject.name] = {
++            (SubobjectKind)kind(subobject.type),       nullptr, LibraryDeclared, {}, library, nullptr, {},
++            {subobject.values[0], subobject.values[1]}};
++        break;
++      case D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP:
++        // a library names any hit before closest hit
++        hit_groups.push_back({subobject.name, {subobject.names[1], subobject.names[0], subobject.names[2]}});
++        break;
++      default:
++        break;
++      }
++    }
++    // an association of a library's subobject: one of a library's own (`library`), or the state object's. a
++    // subobject no library defines here waits under its name
++    auto associate = [&](const RayLibrary *library, const std::wstring &name, std::span<const std::wstring> exports) {
++      auto found = library_definitions.find(name);
++      if (found == library_definitions.end() && library_names_.count(name))
++        return;
++      auto made = found == library_definitions.end() ? Association{SubobjectKinds} : found->second;
++      made.library = library;
++      if (found == library_definitions.end())
++        made.subobject = name;
++      made.strength = library ? LibraryDefault : Default;
++      if (exports.empty())
++        associations.push_back(made);
++      for (auto &e : exports) {
++        made.strength = library ? LibraryExplicit : Explicit;
++        made.name = e;
++        associations.push_back(made);
++      }
++    };
++    std::unordered_set<std::wstring> library_associated;
++    for (auto &[library, subobject] : library_subobjects)
++      if (subobject.type == D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION) {
++        associate(library, subobject.names[0], std::span(subobject.names).subspan(1));
++        if (subobject.names.size() > 1)
++          library_associated.insert(subobject.names[0]);
++      }
++    for (auto &[library, subobject] : library_subobjects)
++      if (auto of = kind(subobject.type); of >= 0 && !library_associated.count(subobject.name))
++        associations.push_back(library_definitions[subobject.name]);
++    for (auto &subobject : subobjects)
++      if (subobject.Type == D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION) {
++        auto &association = *(const D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION *)subobject.pDesc;
++        std::vector<std::wstring> exports(association.pExports, association.pExports + association.NumExports);
++        associate(nullptr, association.SubobjectToAssociate, exports);
++      }
++    // DXR "Explicit associations": an executable state object needs both ends of an association resolved
++    for (auto &association : associations) {
++      if (association.subobject.empty())
++        continue;
++      if (auto found = library_definitions.find(association.subobject); found != library_definitions.end()) {
++        association.kind = found->second.kind;
++        association.root = found->second.root;
++        association.values = found->second.values;
++        association.subobject.clear();
++      } else if (library_names_.count(association.subobject)) {
++        association.subobject.clear();
++      } else if (type_ == D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE) {
++        ERR("CreateStateObject: an association names a subobject that no DXIL library defines");
++        return E_INVALIDARG;
++      }
++    }
++
++    if (pParent && (!(flags_ & D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS) ||
++                    !(pParent->flags_ & D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS)))
++      return E_INVALIDARG;
++    deferred_ = type_ == D3D12_STATE_OBJECT_TYPE_COLLECTION &&
++                (flags_ & D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS);
++    if (type_ == D3D12_STATE_OBJECT_TYPE_COLLECTION) {
++      for (auto &[name, shader] : shaders_)
++        shader.collection = this;
++      for (auto &association : associations)
++        association.collection = association.collection ? association.collection : this;
++    }
++
++    bool unresolved = false;
++    // the subobject of a shader: the strongest association with the shader, by the name it exports under or,
++    // from its own library, the name it has there, with its hit group ("Subobject associations for hit groups"), or
++    // with every export of a scope the shader is in. two of one strength that name exports must agree
++    // ("Conflicting subobject associations")
++    // a shader that a collection left for this state object keeps what the collection associated with it: this
++    // state object's associations "do not override any existing associations in contained collections". one of its
++    // own that names the shader is a conflict with one of the collection's that does, and stands where the
++    // collection gave the shader only a default
++    auto resolve = [&](SubobjectKind of, const std::wstring &name, const RayShader &shader, const std::wstring *group) {
++      auto source = ExportName(shader.function);
++      const Association *best[2] = {};
++      auto applies = [&](const Association &a) {
++        return a.name.empty() ? (!a.library || a.library == shader.library.get()) &&
++                                    (!a.collection || a.collection == shader.collection)
++                              : a.name == name || (group && a.name == *group) ||
++                                    (a.library == shader.library.get() && a.name == source);
++      };
++      bool ambiguous[std::size(best)] = {};
++      for (auto &a : associations) {
++        unsigned scope = shader.collection && a.collection == shader.collection;
++        auto &strongest = best[scope];
++        if (!applies(a))
++          continue;
++        unresolved |= !a.subobject.empty();
++        if (a.kind != of)
++          continue;
++        if (!strongest || a.strength > strongest->strength) {
++          strongest = &a;
++          ambiguous[scope] = false;
++        } else if (a.strength == strongest->strength)
++          ambiguous[scope] |= !same(a, *strongest);
++      }
++      for (unsigned i = 0; i < std::size(best); i++)
++        if (ambiguous[i]) {
++          if (!best[i]->name.empty()) {
++            ERR("CreateStateObject: conflicting explicit subobject associations");
++            failed = true;
++          }
++          best[i] = nullptr;
++        }
++      auto [outer, inner] = best;
++      if (!outer || !inner) {
++        if (!outer && !inner && of >= ShaderConfig && (ambiguous[0] || ambiguous[1]))
++          failed = true;
++        return outer ? outer : inner;
++      }
++      if (!outer->name.empty() && !inner->name.empty() && !same(*outer, *inner)) {
++        ERR("CreateStateObject: a subobject association conflicts with its collection's");
++        failed = true;
++      }
++      return outer->name.empty() ? inner : outer;
++    };
++    auto validate = [&](const std::wstring &name, const RayShader &shader, const std::wstring *group, bool inherited) {
++      // DXR "Subobject association requirements": shader and pipeline configs are required and matching for all exports
++      for (unsigned of = ShaderConfig; of < SubobjectKinds; of++) {
++        auto config = resolve((SubobjectKind)of, name, shader, group);
++        if (!config) {
++          if (inherited && configurations_[of - ShaderConfig])
++            continue;
++          unresolved = true;
++          if (!deferred_) {
++            ERR("CreateStateObject: a ray tracing shader has no unambiguous configuration");
++            failed = true;
++          }
++          continue;
++        }
++        configuration((SubobjectKind)of, config->values);
++      }
++    };
++    auto function = [&](RayExport &to, unsigned index, const std::wstring &name, const std::wstring *group) {
++      auto shader = shaders_.find(name);
++      if (shader == shaders_.end()) {
++        if (!deferred_) {
++          ERR("CreateStateObject: a hit group imports a shader that no library exports");
++          failed = true;
++        }
++        return false;
++      }
++      unresolved = false;
++      validate(name, shader->second, group, configured.count(shader->second.library.get()));
++      if (failed)
++        return false;
++      auto global_association = resolve(Global, name, shader->second, group),
++           local_association = resolve(Local, name, shader->second, group);
++      auto global = global_association ? global_association->root : nullptr,
++           local = local_association ? local_association->root : nullptr;
++      if (failed || unresolved) {
++        failed |= !deferred_;
++        return false;
++      }
++      auto previous = to.functions[index];
++      if (previous && same({Global, global}, {Global, previous->Global()}) &&
++          same({Local, local}, {Local, previous->Local()}))
++        return true;
++      auto made = Compile(shader->second, global, local, libraries_, unresolved);
++      if (!made) {
++        failed |= !deferred_ || !unresolved;
++        return false;
++      }
++      if (previous)
++        to.identifier = std::make_shared<MGT_RAY_IDENTIFIER>(*to.identifier);
++      to.functions[index] = made;
++      to.kinds[index] = shader->second.info.kind;
++      to.identifier->function[index] = made->slot;
++      return true;
++    };
++    for (auto &[name, shader] : shaders_) {
++      auto of = shader.info.kind;
++      bool named = of == MGT_RAY_KIND_RAY_GENERATION || of == MGT_RAY_KIND_MISS || of == MGT_RAY_KIND_CALLABLE;
++      if (named && (!pParent || !pParent->shaders_.count(name))) {
++        RayExport to = exports_.count(name) ? exports_.at(name) : RayExport{};
++        if (function(to, 0, name, nullptr))
++          exports_.insert_or_assign(name, std::move(to));
++      } else if ((!pParent || !pParent->shaders_.count(name)) &&
++               std::none_of(hit_groups.begin(), hit_groups.end(), [&](const HitGroup &group) {
++                 return std::find(std::begin(group.imports), std::end(group.imports), name) != std::end(group.imports);
++               })) {
++        if (configured.count(shader.library.get())) {
++          unresolved = false;
++          validate(name, shader, nullptr, configured.count(shader.library.get()));
++          failed |= unresolved && !deferred_;
++        } else {
++          RayExport checked;
++          function(checked, 0, name, nullptr);
++        }
++      }
++    }
++    for (auto &group : hit_groups) {
++      if (exports_.count(group.name)) {
++        ERR("CreateStateObject: two exports have a hit group's name");
++        return E_INVALIDARG;
++      }
++      RayExport to;
++      bool complete = true;
++      for (unsigned i = 0; i < std::size(group.imports); i++)
++        if (!group.imports[i].empty())
++          complete &= function(to, i, group.imports[i], &group.name);
++      if (complete)
++        exports_.insert({group.name, std::move(to)});
++      else if (deferred_)
++        deferred_hit_groups_.push_back(group);
++    }
++    if (type_ == D3D12_STATE_OBJECT_TYPE_COLLECTION)
++      deferred_associations_ = std::move(associations);
++    if (failed)
++      return E_INVALIDARG;
++    if (auto &config = configurations_[PipelineConfig - ShaderConfig]; config)
++      pipeline_config_ = {config->first, (D3D12_RAYTRACING_PIPELINE_FLAGS)config->second};
++
++    // "Default pipeline stack size": the deepest any chain of the shaders there are can get, with callable shaders
++    // two deep
++    if (type_ == D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE) {
++      std::unordered_map<uint32_t, uint64_t> most;
++      for (auto &[_, e] : exports_)
++        for (auto of : e.kinds)
++          if (of)
++            most[of] = StackSize(of);
++      uint64_t recursion = pipeline_config_.MaxTraceRecursionDepth;
++      uint64_t hit = std::max(most[MGT_RAY_KIND_CLOSEST_HIT], most[MGT_RAY_KIND_MISS]);
++      stack_size_ = most[MGT_RAY_KIND_RAY_GENERATION] +
++                    std::max(hit, most[MGT_RAY_KIND_INTERSECTION] + most[MGT_RAY_KIND_ANY_HIT]) *
++                        std::min<uint64_t>(1, recursion) +
++                    hit * (std::max<uint64_t>(recursion, 1) - 1) + 2 * most[MGT_RAY_KIND_CALLABLE];
++      // without callable recursion, DXR's ray recursion limit bounds every native call chain, regardless of spare
++      // bytes requested by SetPipelineStackSize (DXR spec, "Ray recursion limit"; Metal maxCallStackDepth). DXR
++      // bounds no chain of callable shaders, and leaves the stack they need to the application: a size it sums
++      // from GetShaderStackSize is a call depth, but one it took from elsewhere, a count of bytes, is not, and would
++      // ask Metal for a stack that deep. the pipeline's depth stops at callable shaders nested as deep as DXR lets
++      // traces be declared, the one recursion it does bound, where the default has them two deep
++      max_call_depth_ =
++          stack_size_ + most[MGT_RAY_KIND_CALLABLE] * (D3D12_RAYTRACING_MAX_DECLARABLE_TRACE_RECURSION_DEPTH - 2);
++      if (pParent)
++        stack_size_ = pParent->stack_size_;
++    }
++    std::unordered_set<uint32_t> slots;
++    for (auto &[_, e] : exports_)
++      for (unsigned i = 0; i < std::size(e.functions); i++)
++        if (auto &function = e.functions[i]) {
++          any_hit_ |= e.kinds[i] == MGT_RAY_KIND_ANY_HIT;
++          intersection_ |= e.kinds[i] == MGT_RAY_KIND_INTERSECTION;
++          if (slots.insert(function->slot).second)
++            functions_.push_back(function);
++        }
++    // the worker thread that ends the last shader links the pipeline
++    std::vector<std::shared_ptr<RayFunction>> open;
++    for (auto &function : functions_)
++      if (!function->Made())
++        open.push_back(function);
++    auto &cache = D3D12ShaderCache::instance();
++    if (type_ != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE) {
++      // a collection has no pipeline, but the pipelines that take its shaders find them compiled
++      for (auto &function : open)
++        cache.submit([kept = std::weak_ptr<RayFunction>(function)]() {
++          if (auto function = kept.lock())
++            function->Make(true);
++        });
++      return S_OK;
++    }
++    to_make_.store(open.size() + 1);
++    for (auto &function : open)
++      cache.submit([self = Com<MTLD3D12StateObjectImpl, false>(this), function]() {
++        function->Make(true);
++        self->FunctionMade();
++      });
++    if (open.empty())
++      cache.submit([self = Com<MTLD3D12StateObjectImpl, false>(this)]() { self->FunctionMade(); });
++    else
++      FunctionMade();
++    return S_OK;
++  }
++
++  void
++  FunctionMade() {
++    if (to_make_.fetch_sub(1) == 1)
++      MakePipeline();
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  QueryInterface(REFIID riid, void **ppvObject) {
++    if (ppvObject == nullptr)
++      return E_POINTER;
++    *ppvObject = nullptr;
++    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
++        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12StateObject)) {
++      *ppvObject = ref(static_cast<MTLD3D12StateObject *>(this));
++      return S_OK;
++    }
++    if (riid == __uuidof(ID3D12StateObjectProperties)) {
++      *ppvObject = ref(static_cast<ID3D12StateObjectProperties *>(this));
++      return S_OK;
++    }
++    if (logQueryInterfaceError(__uuidof(ID3D12StateObject), riid))
++      WARN("D3D12StateObject: Unknown interface query ", str::format(riid));
++    return E_NOINTERFACE;
++  }
++
++  void *STDMETHODCALLTYPE
++  GetShaderIdentifier(const WCHAR *pExportName) {
++    auto found = exports_.find(pExportName);
++    return found == exports_.end() ? nullptr : found->second.identifier.get();
++  }
++
++  // a hit group's shaders are named "group::closesthit", "group::anyhit" and "group::intersection"; the group
++  // itself has no size, nor has another shader a part
++  UINT64 STDMETHODCALLTYPE
++  GetShaderStackSize(const WCHAR *pExportName) {
++    std::wstring name = pExportName;
++    unsigned index = 0;
++    auto at = name.find(L"::");
++    bool part = at != std::wstring::npos;
++    if (part) {
++      const std::wstring_view parts[] = {L"closesthit", L"anyhit", L"intersection"};
++      index = std::find(std::begin(parts), std::end(parts), std::wstring_view(name).substr(at + 2)) - parts;
++      name.resize(at);
++    }
++    auto found = exports_.find(name);
++    if (found == exports_.end() || index >= std::size(found->second.kinds))
++      return 0xffffffff;
++    auto kind = found->second.kinds[index];
++    bool of_group = kind == MGT_RAY_KIND_CLOSEST_HIT || kind == MGT_RAY_KIND_ANY_HIT ||
++                    kind == MGT_RAY_KIND_INTERSECTION;
++    return !kind || part != of_group ? 0xffffffff : StackSize(kind);
++  }
++
++  UINT64 STDMETHODCALLTYPE
++  GetPipelineStackSize() {
++    return stack_size_;
++  }
++
++  // the pipeline of the new call depth is linked for the next DispatchRays (the call is "not thread-safe" against a
++  // list's ray dispatches: ID3D12StateObjectProperties::SetPipelineStackSize)
++  void STDMETHODCALLTYPE
++  SetPipelineStackSize(UINT64 PipelineStackSizeInBytes) {
++    if (PipelineStackSizeInBytes >= 0xffffffff)
++      return;
++    std::lock_guard<dxmt::mutex> lock(pipeline_lock_);
++    stack_size_ = PipelineStackSizeInBytes;
++  }
++
++  bool
++  Use(RayPipeline &pipeline) {
++    if (type_ != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE)
++      return false;
++    if (std::any_of(functions_.begin(), functions_.end(), [](auto &function) { return !function->Made(); })) {
++      // a game's thread waits: what no worker thread has begun goes ahead of everything queued, and is done here too
++      auto start = std::chrono::steady_clock::now();
++      uint32_t left = 0;
++      for (auto &function : functions_)
++        if (!function->Made()) {
++          left++;
++          D3D12ShaderCache::instance().submitFirst([function]() { function->Make(false); });
++        }
++      for (auto &function : functions_)
++        function->Make(false);
++      for (auto &function : functions_)
++        function->Make(true);
++      auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
++      if (ms >= 20)
++        Logger::info(str::format("ray tracing: a dispatch waited ", ms, " ms for ", left, " of ", functions_.size(), " shaders"));
++    }
++    auto &made = MakePipeline();
++    pipeline.pipeline = made.pipeline;
++    pipeline.table = made.table.handle;
++    pipeline.flags = pipeline_config_.Flags;
++    if (!made.pipeline)
++      return false;
++    pipeline.indirect = GetRayRuntime(device_, any_hit_, intersection_)->indirect;
++    return true;
++  }
++
++  // the pipeline of the current call depth, linked the first time it is asked for, when its shaders are all made. the
++  // state object keeps every one it made
++  const Pipeline &
++  MakePipeline() {
++    std::lock_guard<dxmt::mutex> lock(pipeline_lock_);
++    auto [entry, first] = pipelines_.try_emplace(CallDepth());
++    auto &made = entry->second;
++    if (!first)
++      return made;
++    auto runtime = GetRayRuntime(device_, any_hit_, intersection_);
++    if (!runtime)
++      return made;
++    // the table has each function at its slot, and one that does nothing where a shader could not be compiled
++    std::vector<obj_handle_t> slots(MGT_RAY_SLOT_FIRST_SHADER);
++    slots[MGT_RAY_SLOT_NONE] = runtime->nothing.handle;
++    slots[MGT_RAY_SLOT_TRACE] = runtime->trace.handle;
++    slots[MGT_RAY_SLOT_REPORT_HIT] = runtime->report_hit.handle;
++    slots[MGT_RAY_SLOT_CALL] = runtime->call.handle;
++    for (auto &function : functions_) {
++      slots.resize(std::max<size_t>(slots.size(), function->slot + 1));
++      auto metal = function->Function();
++      slots[function->slot] = metal ? metal.handle : runtime->nothing.handle;
++    }
++    WMTRayPipelineInfo info{};
++    info.kernel = runtime->kernel.handle;
++    info.functions.set(slots.data());
++    info.function_count = slots.size();
++    info.max_call_stack_depth = entry->first;
++    WMT::Reference<WMT::Error> error;
++    made.pipeline = device_->GetMTLDevice().newRayPipelineState(info, error);
++    made.table = WMT::Reference<WMT::Object>(info.table);
++    if (!made.pipeline)
++      ERR("Failed to create a ray tracing pipeline: ", error ? error.description().getUTF8String() : "");
++    return made;
++  }
++};
++
++HRESULT
++CreateStateObject(
++    MTLD3D12Device *pDevice, const D3D12_STATE_OBJECT_DESC *pDesc, ID3D12StateObject *pParent, REFIID riid,
++    void **ppStateObject
++) {
++  InitReturnPtr(ppStateObject);
++  if (!pDesc)
++    return E_INVALIDARG;
++  auto state = Com(new MTLD3D12StateObjectImpl(pDevice));
++  HRESULT hr = state->Initialize(pDesc, static_cast<MTLD3D12StateObjectImpl *>(pParent));
++  if (FAILED(hr))
++    return hr;
++  return state->QueryInterface(riid, ppStateObject);
++}
++
++} // namespace dxmt
+--- /dev/null
++++ b/src/d3d12/d3d12_state_object.hpp
+@@ -0,0 +1,37 @@
++/*
++ * MGT: state objects (ray tracing pipelines and collections) for Direct3D 12, see d3d12_state_object.cpp.
++ */
++#pragma once
++
++#include "Metal.hpp"
++#include "d3d12.h"
++
++namespace dxmt {
++
++class MTLD3D12Device;
++
++// What a ray dispatch binds: the pipeline, its table of functions, and the ray flags the pipeline adds to every trace.
++struct RayPipeline {
++  WMT::ComputePipelineState pipeline;
++  obj_handle_t table = NULL_OBJECT_HANDLE;
++  uint32_t flags = 0;
++  WMT::ComputePipelineState indirect; // reads the arguments of an indirect dispatch (mgt_ray_dispatch_arguments)
++};
++
++class MTLD3D12StateObject : public ID3D12StateObject {
++public:
++  virtual void AddRefPrivate() = 0;
++  virtual void ReleasePrivate() = 0;
++
++  /**
++   * The pipeline, for a dispatch: compiled here as far as the worker threads haven't yet. False when there is none.
++   */
++  virtual bool Use(RayPipeline &pipeline) = 0;
++};
++
++HRESULT CreateStateObject(
++    MTLD3D12Device *pDevice, const D3D12_STATE_OBJECT_DESC *pDesc, ID3D12StateObject *pParent, REFIID riid,
++    void **ppStateObject
++);
++
++} // namespace dxmt
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -22,6 +22,7 @@
+   'd3d12_sampler.cpp',
+   'd3d12_shader_cache.cpp',
+   'd3d12_shared.cpp',
++  'd3d12_state_object.cpp',
+   'd3d12_swapchain.cpp',
+   'd3d12_texture.cpp',
+   '../d3d10/d3d10_blob.cpp',
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -20,7 +20,10 @@
+ #include <metal_common>
+ #include <metal_texture>
+ #include <metal_math>
++#include <metal_raytracing>
++#include <metal_visible_function_table>
+ #include "dxmt_command_constants.hpp"
++#include "../airconv/airconv_ray.h"
+ 
+ using namespace metal;
+ using namespace dxmt;
+@@ -743,4 +746,332 @@
+   out.intersection_function_table_offset = in->hit_group_and_flags & 0xffffff;
+   out.user_id = in->id_and_mask & 0xffffff;
+   out.structure = structure;
++}
++
++// MGT: ray tracing pipelines (d3d12_state_object.cpp), after Mullion's runtime for them (dttdrv/mullion, LGPL-2.1+). Every
++// shader is a visible function of one signature, called by its slot in the pipeline's function table: the kernel calls
++// the ray generation shader, and shaders call what follows (TraceRay, ReportHit and CallShader are the table's first
++// functions). A trace is an intersection query that runs the hit groups' any hit and intersection shaders as it meets
++// their geometry, then a closest hit or a miss shader. A shader reads its system values and finds its resources through
++// its context.
++using namespace metal::raytracing;
++
++struct MGTRayContext;
++// the context, then by shader kind: payload and attributes, a callable's parameter, a trace's arguments and payload
++typedef void MGTRayShader(thread MGTRayContext &, thread void *, thread void *);
++
++// the 16 bytes a structure's memory starts with (d3d12_raytracing.hpp)
++struct MGTRayScene {
++  instance_acceleration_structure structure;
++  ulong instances;
++};
++
++// mirrored by RayContextType in dxil_converter_rayshader.cpp
++struct MGTRayContext {
++  visible_function_table<MGTRayShader> shaders;
++  constant MGT_RAY_DISPATCH *dispatch;
++  constant ulong *root_arguments;
++  constant ulong *static_samplers;
++  ulong local_arguments; // the address of the shader record's local root arguments
++  thread void *payload;  // of the ray, for the any hit shaders an intersection shader's reports run
++  uint index[3];
++  uint ray_flags;
++  float world_origin[3];
++  float tmin;
++  float world_direction[3];
++  float tcurrent;
++  float object_origin[3];
++  uint instance_index;
++  float object_direction[3];
++  uint instance_id;
++  float object_to_world[12]; // row-major 3x4
++  float world_to_object[12];
++  uint geometry_index;
++  uint primitive_index;
++  uint hit_kind;
++  uint verdict; // MGT_RAY_VERDICT, of an any hit shader
++  // ReportHit: the hit an intersection shader reports, and whether it was accepted
++  float reported_t;
++  uint reported_kind;
++  uint reported_size; // of its attributes
++  uint accepted;
++  // for the intersection shader's reports: the hit group's any hit shader if the geometry is not opaque, whether the
++  // search has ended, and whether a report was accepted; and CallShader's index
++  uint any_hit;
++  uint ended;
++  uint committed;
++  uint callable;
++  // of the accepted report. Direct3D 12 allows 32 bytes, which vectors can take twice as many of here
++  uint attributes[16];
++};
++
++static_assert(sizeof(MGTRayContext) == 336, "RayContextType mirrors this layout");
++
++static device const MGT_RAY_IDENTIFIER *ray_record(ulong table, ulong stride, uint index) {
++  return (device const MGT_RAY_IDENTIFIER *)(table + stride * index);
++}
++
++static void ray_shader(thread MGTRayContext &c, device const MGT_RAY_IDENTIFIER *record, uint function,
++                       thread void *first, thread void *second) {
++  c.local_arguments = (ulong)record + sizeof(MGT_RAY_IDENTIFIER);
++  c.shaders[function](c, first, second);
++}
++
++// the kinds of shaders the pipeline has. without any hit shaders, a triangle that is not opaque is a hit, as an opaque
++// one is, unless the ray culls by opacity; without intersection shaders, a procedural primitive is never a hit, as a
++// culled one is not, unless the ray skips triangles (Metal has no mode that culls both). a query that can then return
++// no candidates runs about a third faster
++constant bool any_hit_shaders_value [[function_constant(MGT_RAY_CONSTANT_ANY_HIT)]];
++constant bool any_hit_shaders = !is_function_constant_defined(any_hit_shaders_value) || any_hit_shaders_value;
++constant bool intersection_shaders_value [[function_constant(MGT_RAY_CONSTANT_INTERSECTION)]];
++constant bool intersection_shaders =
++    !is_function_constant_defined(intersection_shaders_value) || intersection_shaders_value;
++
++static void ray_matrix(thread float *out, float4x3 m) {
++  for (uint row = 0; row < 3; row++)
++    for (uint column = 0; column < 4; column++)
++      out[row * 4 + column] = m[column][row];
++}
++
++enum {
++  kRayFlagAcceptFirstHit = 0x4,
++  kRayFlagSkipClosestHit = 0x8,
++  kRayFlagCullOpaque = 0x40,
++  kRayFlagCullNonOpaque = 0x80,
++  kRayFlagSkipTriangles = 0x100,
++  // D3D12_HIT_KIND_TRIANGLE_FRONT_FACE and _BACK_FACE
++  kHitKindFront = 0xfe,
++  kHitKindBack = 0xff,
++};
++
++// a trace; `kSimple` where the pipeline has no any hit and no intersection shaders and the ray culls neither by
++// opacity nor triangles: every triangle is then opaque and every procedural primitive culled, which
++// Metal compiles into a query that returns no candidates only where the modes are constant
++template <bool kSimple>
++static void ray_trace(thread MGTRayContext &parent, thread MGT_RAY_TRACE &trace, thread void *payload) {
++  // the shaders of this ray have their own context: the caller's system values are its own ray's
++  MGTRayContext c = parent;
++  constant MGT_RAY_DISPATCH &dispatch = *c.dispatch;
++  c.payload = payload;
++  c.ray_flags = trace.flags;
++  for (uint i = 0; i < 3; i++) {
++    c.world_origin[i] = trace.origin[i];
++    c.world_direction[i] = trace.direction[i];
++  }
++  c.tmin = trace.tmin;
++  c.tcurrent = trace.tmax;
++
++  intersection_type committed = intersection_type::none;
++  uint attributes[16];
++  thread float2 &barycentrics = *(thread float2 *)attributes;
++  uint procedural_kind = 0;
++  if (trace.scene) {
++    device MGTRayScene *scene = (device MGTRayScene *)trace.scene;
++    // RAY_FLAG's pairs are Metal's modes, 1 for the first flag and 2 for the second, but for facing, where
++    // RAY_FLAG_CULL_BACK_FACING_TRIANGLES comes first and Metal's front mode does
++    intersection_params params;
++    uint flags = trace.flags | dispatch.pipeline_flags;
++    uint cull = flags >> 4 & 3;
++    params.force_opacity(kSimple ? forced_opacity::opaque : (forced_opacity)(flags & 3));
++    params.set_triangle_cull_mode((triangle_cull_mode)(cull >> 1 | (cull << 1 & 2)));
++    params.set_opacity_cull_mode((opacity_cull_mode)(flags >> 6 & 3));
++    params.set_geometry_cull_mode(kSimple ? geometry_cull_mode::bounding_box : (geometry_cull_mode)(flags >> 8 & 3));
++    params.accept_any_intersection(flags & kRayFlagAcceptFirstHit);
++    intersection_query<instancing, triangle_data> query;
++    query.reset(
++        ray(float3(trace.origin[0], trace.origin[1], trace.origin[2]),
++            float3(trace.direction[0], trace.direction[1], trace.direction[2]), trace.tmin, trace.tmax),
++        scene->structure, trace.mask & 0xff, params
++    );
++    // the hit group of a geometry of an instance ("Hit group table indexing"); the instance's contribution is its
++    // intersection function table offset in MTLIndirectAccelerationStructureInstanceDescriptor
++    auto hit_group = [&](uint instance, uint geometry) {
++      uint contribution = *(device const uint *)(scene->instances + instance * 72 + 56);
++      return ray_record(
++          dispatch.hit_group_table, dispatch.hit_group_stride,
++          trace.ray_contribution + trace.geometry_multiplier * geometry + contribution
++      );
++    };
++    bool ended = false;
++    while (!ended && query.next()) {
++      auto record = hit_group(query.get_candidate_instance_id(), query.get_candidate_geometry_id());
++      c.instance_index = query.get_candidate_instance_id();
++      c.instance_id = query.get_candidate_user_instance_id();
++      c.geometry_index = query.get_candidate_geometry_id();
++      c.primitive_index = query.get_candidate_primitive_id();
++      float3 origin = query.get_candidate_ray_origin(), direction = query.get_candidate_ray_direction();
++      for (uint i = 0; i < 3; i++) {
++        c.object_origin[i] = origin[i];
++        c.object_direction[i] = direction[i];
++      }
++      ray_matrix(c.object_to_world, query.get_candidate_object_to_world_transform());
++      ray_matrix(c.world_to_object, query.get_candidate_world_to_object_transform());
++      // the ray's extent ends at the closest hit so far
++      float closest = query.get_committed_intersection_type() == intersection_type::none
++                          ? trace.tmax
++                          : query.get_committed_distance();
++      c.tcurrent = closest;
++      if (query.get_candidate_intersection_type() == intersection_type::triangle) {
++        // a triangle that is not opaque: its any hit shader decides, and without one it is a hit
++        if (record->function[1]) {
++          float2 candidate = query.get_candidate_triangle_barycentric_coord();
++          c.tcurrent = query.get_candidate_triangle_distance();
++          c.hit_kind = query.is_candidate_triangle_front_facing() ? kHitKindFront : kHitKindBack;
++          c.verdict = MGT_RAY_VERDICT_ACCEPT;
++          ray_shader(c, record, record->function[1], payload, &candidate);
++          if (c.verdict == MGT_RAY_VERDICT_IGNORE)
++            continue;
++          ended = c.verdict == MGT_RAY_VERDICT_END_SEARCH;
++        }
++        query.commit_triangle_intersection();
++        ended |= bool(trace.flags & kRayFlagAcceptFirstHit);
++      } else if (record->function[2]) {
++        // a procedural primitive: its intersection shader reports hits (mgt_ray_shader_report_hit)
++        c.any_hit = query.is_candidate_non_opaque_bounding_box() ? record->function[1] : 0;
++        c.ended = c.committed = 0;
++        ray_shader(c, record, record->function[2], payload, nullptr);
++        if (c.committed) {
++          query.commit_bounding_box_intersection(c.tcurrent);
++          procedural_kind = c.hit_kind;
++          for (uint i = 0; i < 16; i++)
++            attributes[i] = c.attributes[i];
++        }
++        ended = c.ended;
++      }
++    }
++    committed = query.get_committed_intersection_type();
++    if (committed != intersection_type::none) {
++      auto record = hit_group(query.get_committed_instance_id(), query.get_committed_geometry_id());
++      c.instance_index = query.get_committed_instance_id();
++      c.instance_id = query.get_committed_user_instance_id();
++      c.geometry_index = query.get_committed_geometry_id();
++      c.primitive_index = query.get_committed_primitive_id();
++      float3 origin = query.get_committed_ray_origin(), direction = query.get_committed_ray_direction();
++      for (uint i = 0; i < 3; i++) {
++        c.object_origin[i] = origin[i];
++        c.object_direction[i] = direction[i];
++      }
++      ray_matrix(c.object_to_world, query.get_committed_object_to_world_transform());
++      ray_matrix(c.world_to_object, query.get_committed_world_to_object_transform());
++      c.tcurrent = query.get_committed_distance();
++      c.hit_kind = procedural_kind;
++      if (committed == intersection_type::triangle) {
++        barycentrics = query.get_committed_triangle_barycentric_coord();
++        c.hit_kind = query.is_committed_triangle_front_facing() ? kHitKindFront : kHitKindBack;
++      }
++      if (!(trace.flags & kRayFlagSkipClosestHit) && record->function[0])
++        ray_shader(c, record, record->function[0], payload, attributes);
++      return;
++    }
++  }
++  // a ray that hit nothing still ends where it was to
++  c.tcurrent = trace.tmax;
++  auto record = ray_record(dispatch.miss_table, dispatch.miss_stride, trace.miss_index);
++  if (dispatch.miss_table && record->function[0])
++    ray_shader(c, record, record->function[0], payload, nullptr);
++}
++
++[[visible]] void mgt_ray_shader_trace(thread MGTRayContext &parent, thread void *arguments, thread void *payload) {
++  thread MGT_RAY_TRACE &trace = *(thread MGT_RAY_TRACE *)arguments;
++  uint flags = trace.flags | parent.dispatch->pipeline_flags;
++  if (!any_hit_shaders && !intersection_shaders &&
++      !(flags & (kRayFlagCullOpaque | kRayFlagCullNonOpaque | kRayFlagSkipTriangles)))
++    ray_trace<true>(parent, trace, payload);
++  else
++    ray_trace<false>(parent, trace, payload);
++}
++
++// an intersection shader's ReportHit: the hit is accepted if it is within the ray's extent, which for a procedural
++// primitive includes its ends ("Ray extents"), and the any hit shader of geometry that is not opaque does not ignore
++// it. it then ends the extent. a hit that ends the search also stops the intersection shader, which returns when
++// it sees `ended` (dxil_converter_rayshader.cpp)
++[[visible]] void mgt_ray_shader_report_hit(thread MGTRayContext &c, thread void *attributes, thread void *) {
++  c.accepted = 0;
++  float t = c.reported_t;
++  if (c.ended || !(t >= c.tmin && t <= c.tcurrent))
++    return;
++  float closest = c.tcurrent;
++  uint kind = c.hit_kind;
++  c.tcurrent = t;
++  c.hit_kind = c.reported_kind;
++  if (c.any_hit) {
++    c.verdict = MGT_RAY_VERDICT_ACCEPT;
++    c.shaders[c.any_hit](c, c.payload, attributes);
++    if (c.verdict == MGT_RAY_VERDICT_IGNORE) {
++      c.tcurrent = closest;
++      c.hit_kind = kind;
++      return;
++    }
++    c.ended = c.verdict == MGT_RAY_VERDICT_END_SEARCH;
++  }
++  for (uint i = 0; i < (c.reported_size + 3) / 4 && i < 16; i++)
++    c.attributes[i] = ((thread uint *)attributes)[i];
++  c.accepted = c.committed = 1;
++  c.ended |= uint(bool(c.ray_flags & kRayFlagAcceptFirstHit));
++}
++
++[[visible]] void mgt_ray_shader_call(thread MGTRayContext &parent, thread void *parameter, thread void *) {
++  constant MGT_RAY_DISPATCH &dispatch = *parent.dispatch;
++  auto record = ray_record(dispatch.callable_table, dispatch.callable_stride, parent.callable);
++  if (!dispatch.callable_table || !record->function[0])
++    return;
++  MGTRayContext c = parent;
++  ray_shader(c, record, record->function[0], parameter, nullptr);
++}
++
++// stands in for a shader that could not be compiled
++[[visible]] void mgt_ray_shader_nothing(thread MGTRayContext &, thread void *, thread void *) {}
++
++[[kernel]] void mgt_ray_dispatch(
++    constant ulong *root_arguments [[buffer(0)]],
++    constant ulong *static_samplers [[buffer(1)]],
++    constant MGT_RAY_DISPATCH &dispatch [[buffer(MGT_RAY_BINDING_DISPATCH)]],
++    visible_function_table<MGTRayShader> shaders [[buffer(MGT_RAY_BINDING_FUNCTIONS)]],
++    uint3 index [[thread_position_in_grid]]
++) {
++  auto record = (device const MGT_RAY_IDENTIFIER *)dispatch.ray_generation_record;
++  // an indirect dispatch runs whole threadgroups
++  if (!dispatch.ray_generation_record || !record->function[0] || index.x >= dispatch.dimensions[0] ||
++      index.y >= dispatch.dimensions[1] || index.z >= dispatch.dimensions[2])
++    return;
++  MGTRayContext c = {};
++  c.shaders = shaders;
++  c.dispatch = &dispatch;
++  c.root_arguments = root_arguments;
++  c.static_samplers = static_samplers;
++  for (uint i = 0; i < 3; i++)
++    c.index[i] = index[i];
++  ray_shader(c, record, record->function[0], nullptr, nullptr);
++}
++
++// the arguments of one command of an ExecuteIndirect that dispatches rays
++[[kernel]] void mgt_ray_dispatch_arguments(constant MGT_RAY_INDIRECT &in [[buffer(0)]]) {
++  auto arguments = reinterpret_cast<device const uint *>(in.command);
++  auto command = arguments + in.rays; // D3D12_DISPATCH_RAYS_DESC, at a multiple of 4
++  auto count = reinterpret_cast<device const uint *>(in.count);
++  device auto &dispatch = *reinterpret_cast<device MGT_RAY_DISPATCH *>(in.dispatch);
++  auto threadgroups = reinterpret_cast<device uint *>(in.threadgroups);
++  auto qword = [&](uint i) { return as_type<ulong>(uint2(command[2 * i], command[2 * i + 1])); };
++  dispatch.ray_generation_record = qword(0);
++  dispatch.miss_table = qword(2);
++  dispatch.miss_stride = qword(4);
++  dispatch.hit_group_table = qword(5);
++  dispatch.hit_group_stride = qword(7);
++  dispatch.callable_table = qword(8);
++  dispatch.callable_stride = qword(10);
++  uint3 size = uint3(command[22], command[23], command[24]);
++  bool runs = !count || in.index < *count;
++  if (!runs || any(size == 0))
++    size = 0;
++  auto copies = reinterpret_cast<device const MGT_RAY_ROOT_COPY *>(in.root_copies);
++  auto root = reinterpret_cast<device uint *>(in.root_arguments);
++  for (uint i = 0; runs && i < in.root_copy_count; i++)
++    for (uint k = 0; k < copies[i].count; k++)
++      root[copies[i].to + k] = arguments[copies[i].from + k];
++  for (uint i = 0; i < 3; i++)
++    dispatch.dimensions[i] = size[i];
++  dispatch.pipeline_flags = in.pipeline_flags;
++  threadgroups[0] = (size.x + MGT_RAY_THREADGROUP_WIDTH - 1) / MGT_RAY_THREADGROUP_WIDTH;
++  threadgroups[1] = (size.y + MGT_RAY_THREADGROUP_HEIGHT - 1) / MGT_RAY_THREADGROUP_HEIGHT;
++  threadgroups[2] = size.z;
+ }
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -759,6 +759,12 @@
+         MTLLibrary_newFunctionWithConstants(handle, name, constants, num_constants, &error.handle)
+     );
+   }
++
++  // MGT: machine code when this returns, for newRayPipelineState
++  Reference<Function>
++  newBinaryFunction(const char *name, const WMTFunctionConstant *constants, uint32_t num_constants, Error &error) {
++    return Reference<Function>(MTLLibrary_newBinaryFunction(handle, name, constants, num_constants, &error.handle));
++  }
+ };
+ 
+ class BinaryArchive : public Object {
+@@ -892,6 +898,12 @@
+   Reference<ComputePipelineState>
+   newComputePipelineState(const WMTComputePipelineInfo &info, Error &error) {
+     return Reference<ComputePipelineState>(MTLDevice_newComputePipelineState(handle, &info, &error.handle));
++  }
++
++  // MGT: the caller owns info.table
++  Reference<ComputePipelineState>
++  newRayPipelineState(WMTRayPipelineInfo &info, Error &error) {
++    return Reference<ComputePipelineState>(MTLDevice_newRayPipelineState(handle, &info, &error.handle));
+   }
+ 
+   Reference<RenderPipelineState>
+--- a/src/winemetal/airconv_thunks.c
++++ b/src/winemetal/airconv_thunks.c
+@@ -167,4 +167,24 @@
+   params.constant_buffers = pConstantBuffers;
+   params.arguments = pArguments;
+   UNIX_CALL(sm50_get_arguments_info, &params);
+-};
+\ No newline at end of file
++};
++
++/* MGT: ray tracing pipelines, 64-bit only (Direct3D 12) */
++AIRCONV_API int
++MGTRayLibraryRead(const struct MGT_RAY_LIBRARY *library, sm50_bitcode_t *list, sm50_error_t *error) {
++  struct mgt_ray_library_read_params params = {library, list, error, -1};
++  if (UNIX_CALL(mgt_ray_library_read, &params))
++    return -1;
++  return params.ret;
++}
++
++AIRCONV_API int
++MGTRayShaderCompile(
++    const struct MGT_RAY_SHADER *shader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args, const char *name,
++    sm50_bitcode_t *bitcode, sm50_error_t *error
++) {
++  struct mgt_ray_shader_compile_params params = {shader, args, name, bitcode, error, -1};
++  if (UNIX_CALL(mgt_ray_shader_compile, &params))
++    return -1;
++  return params.ret;
++}
+--- a/src/winemetal/airconv_thunks.h
++++ b/src/winemetal/airconv_thunks.h
+@@ -18,6 +18,8 @@
+   unix_sm50_compile_tessellation_hull,
+   unix_sm50_compile_tessellation_domain,
+   unix_sm50_get_arguments_info = 88,
++  unix_mgt_ray_library_read = 154,
++  unix_mgt_ray_shader_compile = 155,
+ };
+ 
+ struct sm50_initialize_params {
+@@ -116,6 +118,22 @@
+   sm50_shader_t shader;
+   struct MTL_SM50_SHADER_ARGUMENT *constant_buffers;
+   struct MTL_SM50_SHADER_ARGUMENT *arguments;
++};
++
++struct mgt_ray_library_read_params {
++  const struct MGT_RAY_LIBRARY *library;
++  sm50_bitcode_t *list;
++  sm50_error_t *error;
++  int ret;
++};
++
++struct mgt_ray_shader_compile_params {
++  const struct MGT_RAY_SHADER *shader;
++  void *args;
++  const char *name;
++  sm50_bitcode_t *bitcode;
++  sm50_error_t *error;
++  int ret;
+ };
+ 
+ #if defined(__LP64__) || defined(_WIN64)
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -873,6 +873,11 @@
+       [encoder memoryBarrierWithScope:(MTLBarrierScope)body->scope];
+       break;
+     }    
++    case WMTComputeCommandSetFunctionTable: {
++      struct wmtcmd_compute_setfunctiontable *body = (struct wmtcmd_compute_setfunctiontable *)next;
++      [encoder setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)body->table atBufferIndex:body->index];
++      break;
++    }
+     case WMTComputeCommandExecuteCommandsInBuffer: {
+       struct wmtcmd_compute_executecommands *body = (struct wmtcmd_compute_executecommands *)next;
+       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
+@@ -3396,6 +3401,83 @@
+ }
+ 
+ /*
++ * MGT: ray tracing pipelines. Functions made here are machine code already, so linking them takes no time.
++ */
++static NTSTATUS
++_MTLLibrary_newBinaryFunction(void *obj) {
++  struct unixcall_mtllibrary_newfunction_with_constants *params = obj;
++  const struct WMTFunctionConstant *constants = params->constants.ptr;
++  @autoreleasepool {
++    MTLFunctionDescriptor *descriptor = [MTLFunctionDescriptor functionDescriptor];
++    descriptor.name = [NSString stringWithUTF8String:(const char *)params->name.ptr];
++    descriptor.options = MTLFunctionOptionCompileToBinary;
++    if (params->num_constants) {
++      MTLFunctionConstantValues *values = [[[MTLFunctionConstantValues alloc] init] autorelease];
++      for (uint64_t i = 0; i < params->num_constants; i++)
++        [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
++      descriptor.constantValues = values;
++    }
++    NSError *err = nil;
++    params->ret = (obj_handle_t)[(id<MTLLibrary>)params->library newFunctionWithDescriptor:descriptor error:&err];
++    params->ret_error = params->ret ? 0 : (obj_handle_t)[err retain];
++  }
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLDevice_newRayPipelineState(void *obj) {
++  struct unixcall_mtldevice_newraypipeline *params = obj;
++  struct WMTRayPipelineInfo *info = params->info.ptr;
++  const obj_handle_t *functions = info->functions.ptr;
++  info->table = 0;
++  @autoreleasepool {
++    NSMutableArray *linked = [NSMutableArray array];
++    for (uint32_t i = 0; i < info->function_count; i++)
++      if (functions[i] && [linked indexOfObjectIdenticalTo:(id)functions[i]] == NSNotFound)
++        [linked addObject:(id<MTLFunction>)functions[i]];
++    MTLComputePipelineDescriptor *descriptor = [[[MTLComputePipelineDescriptor alloc] init] autorelease];
++    descriptor.computeFunction = (id<MTLFunction>)info->kernel;
++    descriptor.maxCallStackDepth = info->max_call_stack_depth;
++    MTLLinkedFunctions *functions_to_link = [MTLLinkedFunctions linkedFunctions];
++    functions_to_link.binaryFunctions = linked;
++    descriptor.linkedFunctions = functions_to_link;
++    NSError *err = nil;
++    id<MTLComputePipelineState> pso =
++        [(id<MTLDevice>)params->device newComputePipelineStateWithDescriptor:descriptor
++                                                                     options:MTLPipelineOptionNone
++                                                                  reflection:nil
++                                                                       error:&err];
++    params->ret = (obj_handle_t)pso;
++    params->ret_error = pso ? 0 : (obj_handle_t)[err retain];
++    if (pso) {
++      MTLVisibleFunctionTableDescriptor *table_descriptor =
++          [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
++      table_descriptor.functionCount = info->function_count;
++      id<MTLVisibleFunctionTable> table = [pso newVisibleFunctionTableWithDescriptor:table_descriptor];
++      for (uint32_t i = 0; i < info->function_count; i++)
++        if (functions[i])
++          [table setFunction:[pso functionHandleWithFunction:(id<MTLFunction>)functions[i]] atIndex:i];
++      info->table = (obj_handle_t)table;
++    }
++  }
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++thunk_MGTRayLibraryRead(void *args) {
++  struct mgt_ray_library_read_params *params = args;
++  params->ret = MGTRayLibraryRead(params->library, params->list, params->error);
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++thunk_MGTRayShaderCompile(void *args) {
++  struct mgt_ray_shader_compile_params *params = args;
++  params->ret = MGTRayShaderCompile(params->shader, params->args, params->name, params->bitcode, params->error);
++  return STATUS_SUCCESS;
++}
++
++/*
+  * Definition from cache.c
+  */
+ 
+@@ -3688,9 +3770,18 @@
+     &_MTLDevice_accelerationStructureSizes,
+     &_MTLDevice_newAccelerationStructure,
+     &_MTLCommandBuffer_encodeAccelerationStructures,
++    &thunk_MGTRayLibraryRead,
++    &thunk_MGTRayShaderCompile,
++    &_MTLDevice_newRayPipelineState,
++    &_MTLLibrary_newBinaryFunction,
+ };
+ 
+ #ifndef DXMT_NATIVE
++static NTSTATUS
++thunk32_MGTUnsupported(void *args) {
++  return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
++}
++
+ const void *__wine_unix_call_wow64_funcs[] = {
+     &_NSObject_retain,
+     &_NSObject_release,
+@@ -3846,5 +3937,9 @@
+     &_MTLDevice_accelerationStructureSizes,
+     &_MTLDevice_newAccelerationStructure,
+     &_MTLCommandBuffer_encodeAccelerationStructures,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
++    &_MTLDevice_newRayPipelineState,
++    &_MTLLibrary_newBinaryFunction,
+ };
+ #endif
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1070,6 +1070,7 @@
+   WMTComputeCommandUpdateFence,
+   WMTComputeCommandMemoryBarrier,
+   WMTComputeCommandExecuteCommandsInBuffer,
++  WMTComputeCommandSetFunctionTable, // MGT
+ };
+ 
+ struct wmtcmd_compute_nop {
+@@ -1178,6 +1179,14 @@
+   uint32_t length;
+ };
+ 
++struct wmtcmd_compute_setfunctiontable {
++  enum WMTComputeCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t table;
++  uint8_t index;
++};
++
+ WINEMETAL_API void MTLComputeCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
+ 
+ enum WMTRenderCommandType : uint16_t {
+@@ -2286,6 +2295,27 @@
+ /* One acceleration structure pass, which waits for `fence` first and updates it at its end. */
+ WINEMETAL_API void MTLCommandBuffer_encodeAccelerationStructures(
+     obj_handle_t cmdbuf, obj_handle_t fence, const struct WMTAccelerationStructureCommand *commands, uint64_t count
++);
++
++/* A pipeline of ray tracing shaders: a kernel, and the functions it calls by their places in a table (0 for none), made
++   with MTLLibrary_newBinaryFunction. */
++struct WMTRayPipelineInfo {
++  obj_handle_t kernel;
++  struct WMTConstMemoryPointer functions; // obj_handle_t
++  uint32_t function_count;
++  uint32_t max_call_stack_depth;
++  obj_handle_t table; // out: the table
++};
++
++STATIC_ASSERT(sizeof(struct WMTRayPipelineInfo) == 32);
++
++WINEMETAL_API obj_handle_t
++MTLDevice_newRayPipelineState(obj_handle_t device, struct WMTRayPipelineInfo *info, obj_handle_t *err_out);
++
++/* A function compiled to machine code when this returns, for a pipeline to link. */
++WINEMETAL_API obj_handle_t MTLLibrary_newBinaryFunction(
++    obj_handle_t library, const char *name, const struct WMTFunctionConstant *constants, uint32_t num_constants,
++    obj_handle_t *err_out
+ );
+ 
+-#endif
+\ No newline at end of file
++#endif
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1421,3 +1421,34 @@
+   params.count = count;
+   UNIX_CALL(153, &params);
+ }
++
++WINEMETAL_API obj_handle_t
++MTLDevice_newRayPipelineState(obj_handle_t device, struct WMTRayPipelineInfo *info, obj_handle_t *err_out) {
++  struct unixcall_mtldevice_newraypipeline params;
++  params.device = device;
++  WMT_MEMPTR_SET(params.info, info);
++  params.ret = 0;
++  params.ret_error = 0;
++  UNIX_CALL(156, &params);
++  if (err_out)
++    *err_out = params.ret_error;
++  return params.ret;
++}
++
++WINEMETAL_API obj_handle_t
++MTLLibrary_newBinaryFunction(
++    obj_handle_t library, const char *name, const struct WMTFunctionConstant *constants, uint32_t num_constants,
++    obj_handle_t *err_out
++) {
++  struct unixcall_mtllibrary_newfunction_with_constants params;
++  params.library = library;
++  WMT_MEMPTR_SET(params.name, name);
++  WMT_MEMPTR_SET(params.constants, constants);
++  params.num_constants = num_constants;
++  params.ret = 0;
++  params.ret_error = 0;
++  UNIX_CALL(157, &params);
++  if (err_out)
++    *err_out = params.ret_error;
++  return params.ret;
++}
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -467,6 +467,13 @@
+   uint64_t ret_gpu_resource_id;
+ };
+ 
++struct unixcall_mtldevice_newraypipeline {
++  obj_handle_t device;
++  struct WMTMemoryPointer info;
++  obj_handle_t ret;
++  obj_handle_t ret_error;
++};
++
+ struct unixcall_mtlcommandbuffer_accelerationstructures {
+   obj_handle_t cmdbuf;
+   obj_handle_t fence;

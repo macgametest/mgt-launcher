@@ -1,0 +1,26 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: winemetal: the saved shaders of another version stay
+
+A store of saved shaders and the pipeline archives are one file per shader converter version (AIRCONV_VERSION), and the
+version that runs removed the files of every other one. A trial of a newer Mullion then removed what the one in use had
+saved, at each game's first start, and going back meant to prepare the shaders again. They stay now.
+MULLION_REMOVE_OTHER_VERSIONS=1 removes them as before. The MetalSharp fork's 6283fb2a keeps only newer versions' files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index accc7dfcd21059c2d3edf5f4fe90d41bb7e022d0..29fde548cbc1ff546b60cee5d6306072c6a2e864 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -96,6 +96,11 @@ versioned(NSString *path, uint64_t version) {
+ // open keeps it until it ends
+ static void
+ remove_other_versions(NSString *stem, NSString *kept) {
++  // MGT: they stay, so going back to the version before finds what it saved (MULLION_REMOVE_OTHER_VERSIONS=1: as
++  // without this change)
++  const char *remove_them = getenv("MULLION_REMOVE_OTHER_VERSIONS");
++  if (!remove_them || strcmp(remove_them, "1"))
++    return;
+   NSString *directory = [stem stringByDeletingLastPathComponent];
+   for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil])
+     if ([name hasPrefix:[stem lastPathComponent]] && ![name hasPrefix:[kept lastPathComponent]])

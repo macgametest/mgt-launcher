@@ -1,0 +1,65 @@
+ID3D12Device::OpenSharedHandle takes the global handle of a Direct3D 11 texture too (IDXGIResource::GetSharedHandle). Flight Simulator 2024 hands its films over this way; refused, it drew its white stand-in. For every game.
+
+--- a/src/d3d12/d3d12_shared.cpp
++++ b/src/d3d12/d3d12_shared.cpp
+@@ -106,6 +106,35 @@ ReadRuntimeData(D3DKMT_HANDLE device, HANDLE handle, Data &data) {
+   return std::memchr(data.mach_port_name, 0, kPortNameSize);
+ }
+ 
++// The same for a global handle (IDXGIResource::GetSharedHandle), as in d3d11's ImportSharedTexture.
++bool
++ReadGlobalRuntimeData(D3DKMT_HANDLE device, HANDLE handle, SharedResourceData &data) {
++  D3DKMT_QUERYRESOURCEINFO query = {};
++  query.hDevice = device;
++  query.hGlobalShare = static_cast<D3DKMT_HANDLE>(reinterpret_cast<uintptr_t>(handle));
++  query.pPrivateRuntimeData = &data;
++  query.PrivateRuntimeDataSize = sizeof(data);
++  if (D3DKMTQueryResourceInfo(&query) || query.PrivateRuntimeDataSize != sizeof(data))
++    return false;
++  D3DDDI_OPENALLOCATIONINFO2 allocation = {};
++  char no_driver_data;
++  D3DKMT_OPENRESOURCE open = {};
++  open.hDevice = device;
++  open.hGlobalShare = query.hGlobalShare;
++  open.NumAllocations = 1;
++  open.pOpenAllocationInfo2 = &allocation;
++  open.pPrivateRuntimeData = &data;
++  open.PrivateRuntimeDataSize = sizeof(data);
++  open.pTotalPrivateDriverDataBuffer = &no_driver_data;
++  if (D3DKMTOpenResource2(&open))
++    return false;
++  D3DKMT_DESTROYALLOCATION destroy = {};
++  destroy.hDevice = device;
++  destroy.hResource = open.hResource;
++  D3DKMTDestroyAllocation(&destroy);
++  return std::memchr(data.mach_port_name, 0, kPortNameSize);
++}
++
+ HRESULT
+ OpenTexture(MTLD3D12Device *pDevice, const SharedResourceData &data, REFIID riid, void **ppObject) {
+   if (data.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+@@ -155,14 +184,22 @@ OpenSharedObject(MTLD3D12Device *pDevice, D3DKMT_HANDLE hAdapter, HANDLE hObject
+   if (!ppObject)
+     return E_INVALIDARG;
+   *ppObject = nullptr;
+-  // (a global handle is Direct3D 11's own, GetSharedHandle; Direct3D 12 takes NT handles only)
+-  if (!hObject || (reinterpret_cast<uintptr_t>(hObject) & 0xc0000000))
++  if (!hObject)
+     return E_INVALIDARG;
+ 
+   KernelDevice device(hAdapter);
+   if (!device.handle)
+     return E_FAIL;
+   SharedResourceData data = {};
++  // A global handle (0x40000000 set: IDXGIResource::GetSharedHandle). Direct3D 12's documents name NT handles only, but
++  // Flight Simulator 2024 opens its films' textures by global handle, and shows a white picture when that is refused.
++  if (reinterpret_cast<uintptr_t>(hObject) & 0xc0000000) {
++    if (!ReadGlobalRuntimeData(device.handle, hObject, data)) {
++      WARN("OpenSharedHandle: not a texture Direct3D 11 shares by global handle");
++      return E_INVALIDARG;
++    }
++    return OpenTexture(pDevice, data, riid, ppObject);
++  }
+   if (ReadRuntimeData(device.handle, hObject, data))
+     return OpenTexture(pDevice, data, riid, ppObject);
+   SharedFenceData fence = {};

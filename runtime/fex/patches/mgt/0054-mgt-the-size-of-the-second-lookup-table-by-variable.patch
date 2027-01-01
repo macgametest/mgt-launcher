@@ -1,0 +1,116 @@
+Subject: mgt: the size of the second lookup table by variable
+
+L2 has 128 MB a thread, which hold 2,048 guest pages; when it is full all of it is cleared. Microsoft Flight Simulator
+2024's threads need more at a change of view, more so with short translations (0051: more entries on more pages): the table
+was filled and cleared again each time, 50 million lookups under the shared lock in two minutes.
+MGT_FEX_L2_MB=<16 to 2048> sets it; memory is taken as the pages are used. With MGT_FEX_DIAG the counters line says how
+often a table was full.
+---
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -36,7 +36,7 @@ GuestToHostMap::GuestToHostMap()
+ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   : ctx {CTX} {
+ 
+-  TotalCacheSize = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE + MAX_L1_SIZE;
++  TotalCacheSize = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + L2Size() + MAX_L1_SIZE;
+ 
+   // Block cache ends up looking like this
+   // PageMemoryMap[VirtualMemoryRegion >> 12]
+@@ -57,7 +57,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(PagePointer), TotalCacheSize, FEXCore::Allocator::THPControl::Disable);
+ 
+   FEXCore::Allocator::VirtualName("FEXMem_Lookup", reinterpret_cast<void*>(PagePointer),
+-                                  ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE);
++                                  ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + L2Size());
+   CTX->SyscallHandler->MarkOvercommitRange(PagePointer, TotalCacheSize);
+ 
+   // Allocate our memory backing our pages
+@@ -68,7 +68,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   PageMemory = PagePointer + ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8;
+ 
+   // L1 Cache
+-  L1Pointer = PageMemory + CODE_SIZE;
++  L1Pointer = PageMemory + L2Size();
+   FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
+ 
+   VirtualMemSize = ctx->Config.VirtualMemSize;
+@@ -91,10 +91,11 @@ LookupCache::~LookupCache() {
+ }
+ 
+ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
++  MGTDiag::Count(MGTDiag::Counter::SecondTableFull);
+   // Clear out the page memory
+   // PagePointer and PageMemory are sequential with each other. Clear both at once.
+   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
+-                                      ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
++                                      ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + L2Size(), false);
+   AllocateOffset = 0;
+ }
+ 
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include <algorithm>
++#include <FEXCore/Utils/MGTDiag.h>
+ #include <FEXCore/Utils/MGTEnv.h>
+ #include "Interface/Context/Context.h"
+ #include <FEXCore/Utils/LogManager.h>
+@@ -711,7 +712,7 @@ private:
+     uintptr_t NewBase = AllocateOffset;
+     uintptr_t NewEnd = AllocateOffset + SIZE_PER_PAGE;
+ 
+-    if (NewEnd >= CODE_SIZE) {
++    if (NewEnd > L2Size()) {
+       // We ran out of block backing space. Need to clear the block cache and tell the JIT cores to clear their caches as well
+       // Tell whatever is calling this that it needs to do it.
+       return 0;
+@@ -756,7 +757,17 @@ private:
+   constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;        // Must be a power of 2
+   constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
+ 
+-  constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
++  // MGT: the room of the second table (L2), 64 KB for each guest page with translations. When it is full all of it is
++  // cleared, and a thread whose code needs more pages than fit fills and clears it again and again.
++  // MGT_FEX_L2_MB=<16 to 2048> sets it for one program. Memory is taken as the pages are used.
++  static size_t L2Size() {
++    static const size_t Size = [] {
++      const char* Env = std::getenv("MGT_FEX_L2_MB");
++      const uint64_t MB = Env && Env[0] ? strtoull(Env, nullptr, 10) : 128;
++      return static_cast<size_t>(std::clamp<uint64_t>(MB, 16, 2048)) << 20;
++    }();
++    return Size;
++  }
+   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
+ 
+--- a/FEXCore/include/FEXCore/Utils/MGTDiag.h
++++ b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+@@ -129,6 +129,7 @@ enum class Counter : uint32_t {
+   UnitWritableHost,    // translated bytes of those
+   UnitBig,             // translations of 32 KB and more
+   UnitBigHost,         // translated bytes of those
++  SecondTableFull,     // a thread's second lookup table was full and cleared
+   Number
+ };
+ inline constexpr uint32_t CounterNumber = static_cast<uint32_t>(Counter::Number);
+@@ -243,7 +244,7 @@ inline void WriteCounterLine(int64_t NowMs) {
+     "exceptions {}, lock given back {}, raised at the instruction {}, block ended before the address {}, left behind {}; long waits of a writer {}; "
+     "translated again after a drop {}, without one {}, by threads with their own store {}, code written {} MB, own store full {}, "
+     "shared store full {}, breakpoint changes {}, restored {}, kept over a change {}, own store grown {}; own units: "
+-    "instructions {}, code {} KB, of that new {} KB, pieces {}, entries {}, checked {} ({} KB), writable {} ({} KB), 32 KB and more {} ({} KB)\n",
++    "instructions {}, code {} KB, of that new {} KB, pieces {}, entries {}, checked {} ({} KB), writable {} ({} KB), 32 KB and more {} ({} KB); second table full {}\n",
+     Seconds, At(Counter::Translations), At(Counter::CheckFailed), At(Counter::WriteFaults), At(Counter::SharedWriteFaults),
+     At(Counter::ProtectKeptExec), At(Counter::ProtectExecChanged), At(Counter::Flushes), At(Counter::Dirty), At(Counter::Frees),
+     At(Counter::Unmaps), At(Counter::FileReads), At(Counter::CacheClears), SharedViewCount.load(std::memory_order_relaxed),
+@@ -254,7 +255,7 @@ inline void WriteCounterLine(int64_t NowMs) {
+     At(Counter::SharedFull), At(Counter::BreakpointClears), At(Counter::Restored), At(Counter::KeptOverChange), At(Counter::PrivateGrown),
+     At(Counter::UnitInstructions), At(Counter::UnitGuestBytes) >> 10, At(Counter::UnitNewGuestBytes) >> 10, At(Counter::UnitBlocks),
+     At(Counter::UnitEntries), At(Counter::UnitChecked), At(Counter::UnitCheckedHost) >> 10, At(Counter::UnitWritable),
+-    At(Counter::UnitWritableHost) >> 10, At(Counter::UnitBig), At(Counter::UnitBigHost) >> 10);
++    At(Counter::UnitWritableHost) >> 10, At(Counter::UnitBig), At(Counter::UnitBigHost) >> 10, At(Counter::SecondTableFull));
+   [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
+   WriteFailedEntries();
+ }

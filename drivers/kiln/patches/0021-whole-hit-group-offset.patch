@@ -1,0 +1,77 @@
+Kiln: an instance's whole hit group offset reaches the hit shaders
+
+Patch 0018 put the custom index into the instance's one Metal user id and left 8 bits for the hit group offset, which
+Vulkan gives 24. Wolfenstein: Youngblood has one hit record for each instance (3,515 in a captured scene, offsets up to
+4111): every offset over 255 wrapped, and the rays that hit those instances read another instance's record. Now the
+conversion keeps the whole offset in the instance's intersection function table offset (no function table is used), and
+each trace gets the addresses of the bound top-level structures' converted instances, where the ray tracing kernel reads
+it by the instance's number (rtconv.cpp's rt_hit_offset). The user id stays as it is, for ray queries. The log's trace
+count line names the largest offset seen.
+
+--- a/src/render/rn_rt.m	2026-12-13 14:46:03
++++ b/src/render/rn_rt.m	2026-12-13 14:46:03
+@@ -974,7 +974,9 @@
+ "    VkInst s = src[i];\n"
+ "    for (int c = 0; c < 4; c++) dst[i].col[c] = packed_float3(s.m[c], s.m[4 + c], s.m[8 + c]);\n"
+ "    dst[i].options = (s.sbt_flags >> 24) & 15u;\n"   // cull disable, front counter-clockwise, force opaque, force non-opaque: the same bits
+-"    dst[i].ifto = 0u;\n"
++"    dst[i].ifto = s.sbt_flags & 0xffffffu;\n"   // (MGT) the whole hit group offset: no function table is used, so Metal does not read it;
++                                                 // ray tracing pipelines read it here (RtCtx.inst, rtconv.cpp's rt_hit_offset)
++"    atomic_fetch_max_explicit(&stat[2], s.sbt_flags & 0xffffffu, memory_order_relaxed);\n"
+ "    dst[i].user = (s.ci_mask & 0xffffffu) | (s.sbt_flags << 24);\n"   // (MGT) the custom index in bits 0-23 (InstanceCustomIndex), the hit
+                                                                         // group offset's low 8 bits in 24-31 (rtconv.cpp's rt_hit_record)
+ "    ulong rid = empty;\n"
+@@ -1804,7 +1806,8 @@
+ //   buffer 1   RtCtx: the table regions, the launch size
+ //   buffer 2   the pipeline's groups: {closest hit, any hit, general} module indices
+ uint64_t rn_rt_set(void *enc, const RnShaderInfo *si, uint32_t s, RnSet *set);   // rn_draw.m
+-typedef struct RtCtx { uint64_t raygen, miss, miss_stride, hit, hit_stride; uint32_t size_x, size_y, size_z, ngroup; uint64_t stats, cap; } RtCtx;   // rt.metal's
++typedef struct RtCtx { uint64_t raygen, miss, miss_stride, hit, hit_stride; uint32_t size_x, size_y, size_z, ngroup; uint64_t stats, cap;
++                       uint64_t inst[2]; uint32_t ninst[2]; } RtCtx;   // (MGT) the bound top-level structures' converted instances   // rt.metal's
+ // ---------------- the capture's trace (RT_RN_RT_CAPTURE=1) ----------------
+ #define RT_CAP_RAYS (4u << 20)
+ typedef struct { void *tlas; uint32_t inst_n; uint32_t usage; } CapT;
+@@ -1928,6 +1931,7 @@
+     pthread_mutex_lock(&rt_mu);
+     bool ready = true;
+     RtSlot *tlas = NULL;   // (the capture's: the first bound top-level structure)
++    RtSlot *tops[2] = {NULL, NULL}; uint64_t top_at[2] = {0, 0}; uint32_t top_n[2] = {0, 0}; bool more = false;   // (MGT: RtCtx.inst)
+     for (uint32_t s = 0; s < 8 && ready; s++) {
+         RnSet *set = cmd->rt_sets[s];
+         for (uint32_t k = 0; set && k < set->nslot && ready; k++) {
+@@ -1935,9 +1939,18 @@
+             RnAccel *a = set->slot[k].obj;
+             ready = a && a->slot && a->slot->mtl && a->slot->built;
+             if (ready && !tlas && a->slot->inst) tlas = a->slot;
++            if (ready && a->slot->inst && a->slot != tops[0] && a->slot != tops[1]) {
++                int t = !tops[0] ? 0 : !tops[1] ? 1 : -1;
++                if (t < 0) more = true;
++                else { tops[t] = a->slot; top_at[t] = RN_OBJ(id<MTLBuffer>, a->slot->inst).gpuAddress; top_n[t] = a->slot->inst_n; }
++            }
+         }
+     }
+     pthread_mutex_unlock(&rt_mu);
++    if (ready && (more || !tops[0])) {
++        static int said; if (said++ < 2) RN_LOG("rt: a trace with %s: hit group offsets over 255 may wrap there\n",
++                                                more ? "more than two top-level structures bound" : "no top-level structure's instances known");
++    }
+     id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)idm_rt_pso(rp->prog);
+     int nmod = (int)idm_rt_nmod(rp->prog);
+     if (!ready || !pso || !nmod) {
+@@ -1975,7 +1988,7 @@
+         }
+         id<MTLBuffer> ring = (__bridge id<MTLBuffer>)rn_ring_buffer();
+         RtCtx ctx = {rg->deviceAddress, ms ? ms->deviceAddress : 0, ms ? ms->stride : 0, ht ? ht->deviceAddress : 0, ht ? ht->stride : 0, w, h, d, rp->ngroup,
+-                     timed ? rt_stats_slot(cmd->mtl) : 0, capr};
++                     timed ? rt_stats_slot(cmd->mtl) : 0, capr, {top_at[0], top_at[1]}, {top_n[0], top_n[1]}};
+         [e setComputePipelineState:pso];
+         rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, ring, table - ring.gpuAddress, 0);
+         rn_bind_bytes((__bridge void *)e, cmd->at, RN_COMP, &ctx, sizeof ctx, 1);
+@@ -1986,5 +1999,6 @@
+         if (timed) rn_enc_end(cmd);
+     }
+     static uint64_t traces;
+-    if (traces++ % 6000 == 0) RN_LOG("rt: %llu traces, this one %ux%ux%u\n", (unsigned long long)traces, w, h, d);
++    if (traces++ % 6000 == 0) RN_LOG("rt: %llu traces, this one %ux%ux%u; largest hit group offset %u\n", (unsigned long long)traces, w, h, d,
++                                     ((uint32_t *)inst_stat().contents)[2]);
+ }

@@ -1,0 +1,69 @@
+From f2e165e38c0e10aa15f248d801eb4ad089ad8d79 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 20:04:38 +0300
+Subject: [PATCH 76/80] main Wine 1034: tell the emulator about every data
+ section view, with its section and offset (fitted)
+
+From our earlier Wine series, patch 1034 (MetalSharp 0132). Fitted into the base's notify_map_view_of_section (Highball 0046/0049 rewrote it): after the base's own report of the view's regions, data section views (not images) are also sent to pNotifyMapViewOfSection with the section handle and offset. Needs the debug Wine's FEX with main FEX 0025 (patches/fex-one): Highball's FEX as it is would take such a view for an image. Shown missing by a test program.
+---
+ dlls/ntdll/signal_arm64ec.c | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 78572d95..b425dea7 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -850,14 +850,15 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
+ }
+ 
+ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, ULONG alloc,
+-                                        ULONG protect, NTSTATUS *ret_status )
++                                        ULONG protect, const LARGE_INTEGER *view_offset, NTSTATUS *ret_status )
+ {
+     SECTION_IMAGE_INFORMATION info;
+     NTSTATUS status;
++    BOOL data_section;
+ 
+     if (!pNotifyMapViewOfSection && !pNotifyMemoryProtect) return;
+-    if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL ) ||
+-        !NtCurrentTeb()->Tib.ArbitraryUserPointer)
++    data_section = NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL ) != STATUS_SUCCESS;
++    if (data_section || !NtCurrentTeb()->Tib.ArbitraryUserPointer)
+     {
+         /* Direct image mappings do not pass through the loader's image callback.
+          * Image protections come from the PE sections, not the map argument. */
+@@ -882,6 +883,13 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size,
+                 offset += length;
+             }
+         }
++        /* main Wine 1034 (MetalSharp), fitted: every view of a data section, with its section and offset, so the
++         * emulator sees when code it translated from one view is rewritten through another view of the same section.
++         * Only for an emulator that knows a non-NULL first argument (the debug Wine's FEX with main FEX 0025): another
++         * emulator would take the view for an image. Images mapped outside the loader are not reported this way. */
++        if (data_section && pNotifyMapViewOfSection)
++            pNotifyMapViewOfSection( handle, addr, (void *)(ULONG_PTR)(view_offset ? view_offset->QuadPart : 0),
++                                     size, alloc, protect );
+         return;
+     }
+     if (!pNotifyMapViewOfSection) return;
+@@ -901,7 +909,7 @@ NTSTATUS SYSCALL_API NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *a
+ 
+     if (NT_SUCCESS(status) && RtlIsCurrentProcess( process ) && enter_syscall_callback())
+     {
+-        notify_map_view_of_section( handle, *addr_ptr, *size_ptr, alloc_type, protect, &status );
++        notify_map_view_of_section( handle, *addr_ptr, *size_ptr, alloc_type, protect, offset, &status );
+         leave_syscall_callback();
+     }
+     return status;
+@@ -916,7 +924,7 @@ NTSTATUS SYSCALL_API NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID
+ 
+     if (NT_SUCCESS(status) && RtlIsCurrentProcess( process ) && enter_syscall_callback())
+     {
+-        notify_map_view_of_section( handle, *addr_ptr, *size_ptr, alloc_type, protect, &status );
++        notify_map_view_of_section( handle, *addr_ptr, *size_ptr, alloc_type, protect, offset, &status );
+         leave_syscall_callback();
+     }
+     return status;
+-- 
+2.54.0 (Apple Git-157)
+

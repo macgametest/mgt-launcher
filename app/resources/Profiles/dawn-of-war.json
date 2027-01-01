@@ -1,0 +1,26 @@
+{
+  "id": "dawn-of-war",
+  "name": "Warhammer 40,000: Dawn of War",
+  "order": 58,
+  "stores": [
+    {
+      "store": "amazon",
+      "id": "amzn1.adg.product.86ca16ee-c209-4dab-8ded-9971d3ac6fad"
+    }
+  ],
+  "exeNames": [
+    "W40k.exe"
+  ],
+  "folderNames": [
+    "Warhammer 40,000 Dawn of War"
+  ],
+  "defaultDriver": "mtld3d",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "32-bit Direct3D 9, on MTLd3D.",
+  "shortNote": "Direct3D 9.",
+  "checkedByDefault": false
+}

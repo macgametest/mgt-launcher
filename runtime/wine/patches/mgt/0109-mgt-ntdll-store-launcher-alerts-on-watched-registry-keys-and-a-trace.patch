@@ -1,0 +1,494 @@
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -222,6 +222,10 @@
+ extern const char *data_dir;
+ extern const char *build_dir;
+ extern const char *config_dir;
++/* MGT: a store launcher's trace (file.c; runtime/wines/rockstar/patches/0005) */
++extern BOOL mgt_trace_on(void);
++extern void mgt_trace( const char *format, ... ) __WINE_PRINTF_ATTR(1,2);
++extern void mgt_trace_start( const UNICODE_STRING *image, const UNICODE_STRING *cmdline );
+ extern const char *wineloader;
+ extern const char *user_name;
+ extern const char **dll_paths;
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1827,8 +1827,181 @@
+         if (ret != STATUS_BUFFER_OVERFLOW) break;
+     }
+     return ret;
++}
++
++
++/***********************************************************************
++ *           MGT: a store launcher's trace
++ *
++ * MGT: what a store launcher does while it installs and scans, for MGT Launcher's debug trace
++ * (runtime/wines/rockstar/patches/0005). With MGT_STORE_TRACE=<host file> every program of the session appends
++ * lines to that file: files created, overwritten, renamed and deleted under the folders of MGT_STORE_TRACE_FOLDERS,
++ * files opened under those of MGT_STORE_TRACE_OPENS (host folders as Wine names files,
++ * "<setup>/dosdevices/<letter>:/...", with '|' between them), the folders a program lists (the setup's windows and
++ * users folders and the Mac's users folders left out), the values written under watched registry keys
++ * (registry.c), and each program's start (env.c) and exit (process.c). Names only, never a file's contents;
++ * arguments that look like secrets are blanked. Without the variable nothing is written.
++ */
++static int mgt_trace_fd = -1;
++static char *mgt_trace_folders, *mgt_trace_opens;
++static pthread_once_t mgt_trace_once = PTHREAD_ONCE_INIT;
++
++static void mgt_trace_init(void)
++{
++    const char *file = getenv( "MGT_STORE_TRACE" ), *list;
++
++    if (!file || !file[0]) return;
++    if ((list = getenv( "MGT_STORE_TRACE_FOLDERS" ))) mgt_trace_folders = strdup( list );
++    if ((list = getenv( "MGT_STORE_TRACE_OPENS" ))) mgt_trace_opens = strdup( list );
++    mgt_trace_fd = open( file, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644 );
++}
++
++BOOL mgt_trace_on(void)
++{
++    pthread_once( &mgt_trace_once, mgt_trace_init );
++    return mgt_trace_fd != -1;
++}
++
++void mgt_trace( const char *format, ... )
++{
++    char line[4096];
++    struct timespec now;
++    struct tm tm;
++    va_list args;
++    int len, more;
++
++    if (!mgt_trace_on()) return;
++    clock_gettime( CLOCK_REALTIME, &now );
++    localtime_r( &now.tv_sec, &tm );
++    len = snprintf( line, sizeof(line), "%02d:%02d:%02d.%03d %d %04x ", tm.tm_hour, tm.tm_min, tm.tm_sec,
++                    (int)(now.tv_nsec / 1000000), (int)getpid(),
++                    (unsigned int)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) );
++    va_start( args, format );
++    more = vsnprintf( line + len, sizeof(line) - len - 1, format, args );
++    va_end( args );
++    if (more < 0) return;
++    len += min( more, (int)sizeof(line) - len - 2 );
++    line[len++] = '\n';
++    if (write( mgt_trace_fd, line, len ) != len) return;
++}
++
++/* the path is in one of the folders of the list ('|' between them; case is ignored) */
++static BOOL mgt_trace_in( const char *list, const char *unix_name )
++{
++    const char *start, *end;
++    size_t len;
++
++    for (start = list; start && *start; start = *end ? end + 1 : end)
++    {
++        if (!(end = strchr( start, '|' ))) end = start + strlen( start );
++        for (len = end - start; len > 1 && start[len - 1] == '/'; len--) ;
++        if (len && !strncasecmp( unix_name, start, len ) && (unix_name[len] == '/' || !unix_name[len])) return TRUE;
++    }
++    return FALSE;
++}
++
++/* folders a listing is not traced in: Windows' own, and the users' (account data lives there) */
++static BOOL mgt_trace_private( const char *unix_name )
++{
++    static const char * const skip[] = { "/drive_c/windows", "/drive_c/users", "/dosdevices/c:/windows",
++                                         "/dosdevices/c:/users", "/dosdevices/z:/users" };
++    size_t len = config_dir ? strlen( config_dir ) : 0, i, n;
++
++    if (!len || strncmp( unix_name, config_dir, len )) return FALSE;
++    for (i = 0; i < ARRAY_SIZE(skip); i++)
++    {
++        n = strlen( skip[i] );
++        if (!strncasecmp( unix_name + len, skip[i], n ) && (unix_name[len + n] == '/' || !unix_name[len + n]))
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static void mgt_trace_file( const char *unix_name, ULONG_PTR result, ULONG options )
++{
++    const char *what = result == FILE_CREATED ? "create" :
++                       (result == FILE_OVERWRITTEN || result == FILE_SUPERSEDED) ? "overwrite" : "open";
++    const char *list = result == FILE_OPENED ? mgt_trace_opens : mgt_trace_folders;
++
++    if (!unix_name) return;
++    if (mgt_trace_in( list, unix_name ))
++        mgt_trace( "file %s%s %s", what, (options & FILE_DIRECTORY_FILE) ? " folder" : "", unix_name );
++    if ((options & FILE_DELETE_ON_CLOSE) && mgt_trace_in( mgt_trace_folders, unix_name ))
++        mgt_trace( "file delete-on-close %s", unix_name );
++}
++
++static void mgt_trace_handle( HANDLE handle, const char *what )
++{
++    char *unix_name;
++
++    if (server_get_unix_name( handle, &unix_name )) return;
++    if (mgt_trace_in( mgt_trace_folders, unix_name )) mgt_trace( "file %s %s", what, unix_name );
++    free( unix_name );
++}
++
++static void mgt_trace_listing( HANDLE handle, const UNICODE_STRING *mask )
++{
++    char *unix_name, pattern[256];
++    int len = 0;
++
++    if (server_get_unix_name( handle, &unix_name )) return;
++    if (mask && mask->Length &&
++        (len = ntdll_wcstoumbs( mask->Buffer, min( mask->Length / sizeof(WCHAR), 80 ), pattern,
++                                sizeof(pattern) - 1, FALSE )) < 0) len = 0;
++    pattern[len] = 0;
++    if (!mgt_trace_private( unix_name )) mgt_trace( "list %s%s%s", unix_name, len ? " " : "", pattern );
++    free( unix_name );
++}
++
++/* "-name=value" and "-name value" whose name looks like a secret (a sign-in ticket, a token, a password) */
++static void mgt_trace_blank( char *text )
++{
++    static const char * const words[] = { "token", "ticket", "auth", "pass", "secret", "session", "code", "key",
++                                          "cred", "sign" };
++    char *p = text, *word, *end, *eq;
++    BOOL hide_next = FALSE, secret;
++    size_t i, n, name_len;
++
++    while (*p)
++    {
++        while (*p == ' ') p++;
++        if (!*p) break;
++        word = p;
++        if (*p == '"') for (p++; *p && *p != '"'; p++) ;
++        while (*p && *p != ' ') p++;
++        end = p;
++        if (hide_next)
++        {
++            memset( word, '*', end - word );
++            hide_next = FALSE;
++            continue;
++        }
++        if (word[0] != '-' && word[0] != '/') continue;
++        eq = memchr( word, '=', end - word );
++        name_len = (eq ? eq : end) - word;
++        for (secret = FALSE, i = 0; !secret && i < ARRAY_SIZE(words); i++)
++            for (n = 0; !secret && n + strlen( words[i] ) <= name_len; n++)
++                secret = !strncasecmp( word + n, words[i], strlen( words[i] ) );
++        if (!secret) continue;
++        if (eq) memset( eq + 1, '*', end - eq - 1 );
++        else hide_next = TRUE;
++    }
+ }
+ 
++void mgt_trace_start( const UNICODE_STRING *image, const UNICODE_STRING *cmdline )
++{
++    const UNICODE_STRING *str = cmdline && cmdline->Length ? cmdline : image;
++    char text[3072];
++    int len;
++
++    if (!mgt_trace_on() || !str) return;
++    if ((len = ntdll_wcstoumbs( str->Buffer, min( str->Length / sizeof(WCHAR), 1000 ), text,
++                                sizeof(text) - 1, FALSE )) < 0) len = 0;
++    text[len] = 0;
++    mgt_trace_blank( text );
++    mgt_trace( "start %s", text );
++}
++
+ static NTSTATUS server_get_name_info( HANDLE handle, FILE_NAME_INFORMATION *info, LONG *name_len )
+ {
+     data_size_t size = 1024;
+@@ -2638,6 +2811,7 @@
+         if (needs_close) close( fd );
+         return STATUS_INVALID_PARAMETER;
+     }
++    if (restart_scan && mgt_trace_on()) mgt_trace_listing( handle, mask );
+ 
+     io->Information = 0;
+     if (mask && mask->Length == 0) mask = NULL;
+@@ -4466,6 +4640,7 @@
+         static int once;
+         if (!once++) ERR_(winediag)( "Too many open files, ulimit -n probably needs to be increased\n" );
+     }
++    if (status == STATUS_SUCCESS && mgt_trace_on()) mgt_trace_file( unix_name, io->Information, options );
+ 
+  done:
+     free( unix_name );
+@@ -5078,6 +5253,7 @@
+                 status = wine_server_call( req );
+             }
+             SERVER_END_REQ;
++            if (!status && info->DoDeleteFile && mgt_trace_on()) mgt_trace_handle( handle, "delete" );
+         }
+         else status = STATUS_INVALID_PARAMETER_3;
+         break;
+@@ -5097,6 +5273,8 @@
+                 status = wine_server_call( req );
+             }
+             SERVER_END_REQ;
++            if (!status && (info->Flags & FILE_DISPOSITION_DELETE) && mgt_trace_on())
++                mgt_trace_handle( handle, "delete" );
+         }
+         else status = STATUS_INVALID_PARAMETER_3;
+         break;
+@@ -5126,6 +5304,9 @@
+             status = get_nt_and_unix_names( &attr, &nt_name, &unix_name, FILE_OPEN_IF, TRUE );
+             if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
+             {
++                char *old_name = NULL;
++
++                if (mgt_trace_on() && server_get_unix_name( handle, &old_name )) old_name = NULL;
+                 SERVER_START_REQ( set_fd_name_info )
+                 {
+                     req->handle   = wine_server_obj_handle( handle );
+@@ -5138,7 +5319,10 @@
+                     status = wine_server_call( req );
+                 }
+                 SERVER_END_REQ;
+-
++                if (!status && old_name && (mgt_trace_in( mgt_trace_folders, old_name ) ||
++                                            mgt_trace_in( mgt_trace_folders, unix_name )))
++                    mgt_trace( "file rename %s -> %s", old_name, unix_name );
++                free( old_name );
+             }
+             free( unix_name );
+             free( nt_name.Buffer );
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -26,7 +26,13 @@
+ #endif
+ 
+ #include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
++#include <fcntl.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/stat.h>
+ 
+ #include "ntstatus.h"
+ #include "winternl.h"
+@@ -35,6 +41,173 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(reg);
+ 
++
++/***********************************************************************
++ *           MGT: watched keys
++ *
++ * MGT: a store launcher's records tell MGT Launcher when they change (runtime/wines/rockstar/patches/0005).
++ * <the setup's folder>/mgt-watch.conf names registry keys, one per line, as Wine's kernel names them
++ * ("\Registry\Machine\Software\Wow6432Node\Rockstar Games"; case is ignored; '#' starts a comment). A program that
++ * creates a key at or under one of them, sets or deletes a value there or deletes such a key appends one line to
++ * <the setup's folder>/mgt-alerts ("<what> <key>[ <value>]"), which the app watches; the file is emptied first when
++ * it has grown past 64 KiB. Reads cost nothing; a write looks at the rule file at most once a second and, while
++ * keys are named, asks for the key's name once. Without the file nothing changes. With the store trace on
++ * (MGT_STORE_TRACE, file.c) the values written there are traced too.
++ */
++#define MGT_WATCH_MAX 64
++static pthread_mutex_t mgt_watch_mutex = PTHREAD_MUTEX_INITIALIZER;
++static WCHAR *mgt_watch[MGT_WATCH_MAX];
++static unsigned int mgt_watch_len[MGT_WATCH_MAX], mgt_watch_count;
++static struct timespec mgt_watch_checked;
++static BOOL mgt_watch_seen;
++static time_t mgt_watch_time;
++static off_t mgt_watch_size;
++static ino_t mgt_watch_inode;
++
++/* with mgt_watch_mutex held */
++static void mgt_watch_load(void)
++{
++    char *path, line[1024];
++    struct timespec now;
++    struct stat st;
++    unsigned int i;
++    size_t len;
++    FILE *f;
++
++    clock_gettime( CLOCK_MONOTONIC, &now );
++    if (mgt_watch_seen && (now.tv_sec - mgt_watch_checked.tv_sec) * 1000000000LL +
++                          (now.tv_nsec - mgt_watch_checked.tv_nsec) < 1000000000LL) return;
++    mgt_watch_checked = now;
++    mgt_watch_seen = TRUE;
++    if (!config_dir || asprintf( &path, "%s/mgt-watch.conf", config_dir ) == -1) return;
++    if (stat( path, &st ))
++    {
++        memset( &st, 0, sizeof(st) );
++        f = NULL;
++    }
++    else if (mgt_watch_time == st.st_mtime && mgt_watch_size == st.st_size && mgt_watch_inode == st.st_ino)
++    {
++        free( path );
++        return;
++    }
++    else f = fopen( path, "r" );
++    free( path );
++
++    for (i = 0; i < mgt_watch_count; i++) free( mgt_watch[i] );
++    mgt_watch_count = 0;
++    mgt_watch_time = st.st_mtime;
++    mgt_watch_size = st.st_size;
++    mgt_watch_inode = st.st_ino;
++    if (!f) return;
++    while (mgt_watch_count < MGT_WATCH_MAX && fgets( line, sizeof(line), f ))
++    {
++        WCHAR *key;
++
++        len = strlen( line );
++        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ' ||
++                       line[len - 1] == '\\')) len--;
++        if (!len || line[0] == '#') continue;
++        if (!(key = malloc( (len + 1) * sizeof(WCHAR) ))) break;
++        len = ntdll_umbstowcs( line, len, key, len );
++        key[len] = 0;
++        for (i = 0; i < len; i++) key[i] = ntdll_towupper( key[i] );
++        mgt_watch[mgt_watch_count] = key;
++        mgt_watch_len[mgt_watch_count++] = len;
++    }
++    fclose( f );
++    TRACE( "%u watched keys\n", mgt_watch_count );
++}
++
++/* with mgt_watch_mutex held */
++static BOOL mgt_watched( const WCHAR *name, unsigned int len )
++{
++    unsigned int i, j;
++
++    for (i = 0; i < mgt_watch_count; i++)
++    {
++        if (len < mgt_watch_len[i]) continue;
++        for (j = 0; j < mgt_watch_len[i]; j++) if (ntdll_towupper( name[j] ) != mgt_watch[i][j]) break;
++        if (j == mgt_watch_len[i] && (len == j || name[j] == '\\')) return TRUE;
++    }
++    return FALSE;
++}
++
++static void mgt_alert( const char *line, size_t len )
++{
++    struct stat st;
++    char *path;
++    int fd;
++
++    if (asprintf( &path, "%s/mgt-alerts", config_dir ) == -1) return;
++    fd = open( path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644 );
++    free( path );
++    if (fd == -1) return;
++    if (!fstat( fd, &st ) && st.st_size > 65536 && ftruncate( fd, 0 )) WARN( "mgt-alerts not emptied\n" );
++    if (write( fd, line, len ) != (ssize_t)len) WARN( "mgt-alerts not written\n" );
++    close( fd );
++}
++
++/* a value's data for the trace: text, a number, or its type and size */
++static void mgt_value_text( ULONG type, const void *data, ULONG size, char *text, int text_size )
++{
++    int len;
++
++    if (!data) snprintf( text, text_size, "-" );
++    else if ((type == REG_SZ || type == REG_EXPAND_SZ) && size >= sizeof(WCHAR))
++    {
++        if ((len = ntdll_wcstoumbs( data, min( size / sizeof(WCHAR), 400 ), text, text_size - 1, FALSE )) < 0)
++            len = 0;
++        while (len && !text[len - 1]) len--;
++        text[len] = 0;
++    }
++    else if (type == REG_DWORD && size >= sizeof(DWORD)) snprintf( text, text_size, "%u", *(const DWORD *)data );
++    else if (type == REG_QWORD && size >= sizeof(ULONGLONG))
++        snprintf( text, text_size, "%llu", (unsigned long long)*(const ULONGLONG *)data );
++    else snprintf( text, text_size, "(type %u, %u bytes)", (unsigned int)type, (unsigned int)size );
++}
++
++static void mgt_registry_changed( HANDLE key, const char *what, const UNICODE_STRING *value, ULONG type,
++                                  const void *data, ULONG size )
++{
++    char buffer[sizeof(KEY_NAME_INFORMATION) + 2048], line[4096], text[1024];
++    KEY_NAME_INFORMATION *info = (KEY_NAME_INFORMATION *)buffer;
++    unsigned int count;
++    ULONG got;
++    BOOL watched;
++    int len, more;
++
++    if (!config_dir) return;
++    pthread_mutex_lock( &mgt_watch_mutex );
++    mgt_watch_load();
++    count = mgt_watch_count;
++    pthread_mutex_unlock( &mgt_watch_mutex );
++    if (!count) return;
++    if (NtQueryKey( key, KeyNameInformation, info, sizeof(buffer) - sizeof(WCHAR), &got )) return;
++    pthread_mutex_lock( &mgt_watch_mutex );
++    watched = mgt_watched( info->Name, info->NameLength / sizeof(WCHAR) );
++    pthread_mutex_unlock( &mgt_watch_mutex );
++    if (!watched) return;
++
++    len = snprintf( line, sizeof(line), "%s ", what );
++    if ((more = ntdll_wcstoumbs( info->Name, info->NameLength / sizeof(WCHAR), line + len,
++                                 sizeof(line) - len - 600, FALSE )) > 0) len += more;
++    if (value)
++    {
++        line[len++] = ' ';
++        if ((more = ntdll_wcstoumbs( value->Buffer, min( value->Length / sizeof(WCHAR), 255 ), line + len,
++                                     sizeof(line) - len - 2, FALSE )) > 0) len += more;
++    }
++    line[len++] = '\n';
++    line[len] = 0;
++    mgt_alert( line, len );
++    if (mgt_trace_on())
++    {
++        line[--len] = 0;
++        if (data) mgt_value_text( type, data, size, text, sizeof(text) );
++        mgt_trace( "registry %s%s%s", line, data ? " = " : "", data ? text : "" );
++    }
++}
++
+ /* maximum length of a value name in bytes (without terminating null) */
+ #define MAX_VALUE_LENGTH (16383 * sizeof(WCHAR))
+ 
+@@ -106,6 +279,7 @@
+     else if (ret == STATUS_SUCCESS)
+     {
+         if (dispos) *dispos = REG_CREATED_NEW_KEY;
++        mgt_registry_changed( *key, "create-key", NULL, 0, NULL, 0 );
+     }
+ 
+     TRACE( "<- %p\n", *key );
+@@ -199,6 +373,7 @@
+ 
+     TRACE( "(%p)\n", key );
+ 
++    mgt_registry_changed( key, "delete-key", NULL, 0, NULL, 0 );
+     SERVER_START_REQ( delete_key )
+     {
+         req->hkey = wine_server_obj_handle( key );
+@@ -590,6 +765,7 @@
+         ret = wine_server_call( req );
+     }
+     SERVER_END_REQ;
++    if (!ret) mgt_registry_changed( key, "set", name, type, data, count );
+     return ret;
+ }
+ 
+@@ -612,6 +788,7 @@
+         ret = wine_server_call( req );
+     }
+     SERVER_END_REQ;
++    if (!ret) mgt_registry_changed( key, "delete-value", name, 0, NULL, 0 );
+     return ret;
+ }
+ 
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -1150,6 +1150,7 @@
+         exit_code = reply->exit_code;
+     }
+     SERVER_END_REQ;
++    if (self && !process_exiting && mgt_trace_on()) mgt_trace( "exit %#x", (unsigned int)exit_code );
+     if (self)
+     {
+         if (process_exiting) exit_process( exit_code );
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -2268,6 +2268,7 @@
+     memcpy( dst, env, env_pos * sizeof(WCHAR) );
+     free( env );
+     free( info );
++    if (mgt_trace_on()) mgt_trace_start( &params->ImagePathName, &params->CommandLine );
+ 
+     rebuild_argv();
+     main_wargv = build_wargv( params->ImagePathName.Buffer );

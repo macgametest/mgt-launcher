@@ -1,0 +1,31 @@
+{
+  "id": "lego-star-wars-saga",
+  "name": "LEGO Star Wars - The Complete Saga",
+  "titles": [
+    "LEGO Star Wars: The Complete Saga"
+  ],
+  "order": 66,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1731318270",
+      "catalogId": "1731318270"
+    }
+  ],
+  "exeNames": [
+    "LEGOStarWarsSaga.exe"
+  ],
+  "folderNames": [
+    "LEGO Star Wars"
+  ],
+  "defaultDriver": "mtld3d",
+  "largeAddressAware": true,
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "32-bit Direct3D 9, on MTLd3D. Allow 4 GB of memory is on.",
+  "shortNote": "Direct3D 9.",
+  "checkedByDefault": false
+}

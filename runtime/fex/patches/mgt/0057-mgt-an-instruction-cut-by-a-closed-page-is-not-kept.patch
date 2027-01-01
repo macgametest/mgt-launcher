@@ -1,0 +1,31 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: an instruction cut by a closed page is not kept
+
+The translation of an instruction that runs into a page that cannot be read only raises the access violation. It was
+kept for reuse as if it was whole, and came back after the program had opened the page (ARC Raiders on FEX).
+---
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1663,6 +1663,7 @@ RecompileForSMC:
+         for (uint64_t i = 0; i < Block.NumInstructions; ++i) {
+           RecheckFailedDecode |= Block.DecodedInstructions[i].InstSize == 0;
+         }
++        RecheckFailedDecode |= Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::PARTIAL_DECODE_INST;
+       }
+     }
+     // Failed decodes have no byte snapshot. Decode again after protection before
+@@ -1709,7 +1710,12 @@ RecompileForSMC:
+       bool HasDecodedInstruction = false;
+       for (uint64_t i = 0; i < B.NumInstructions; i++) {
+         const auto& I = B.DecodedInstructions[i];
+-        if (!I.InstSize) {
++        // MGT: an instruction whose end could not be read (the next page was closed) is a failed decode as well, although
++        // InstSize holds the bytes that could. Taken for a whole one, its translation, which only raises the access
++        // violation, came back each time the page had been opened, as the bytes before it are the same: a program that
++        // opens its code page by page went round for good.
++        const bool Partial = i + 1 == B.NumInstructions && B.BlockStatus == Frontend::Decoder::DecodedBlockStatus::PARTIAL_DECODE_INST;
++        if (!I.InstSize || Partial) {
+           if (CompiledRangesEnabled() && HasDecodedInstruction) {
+             // GenerateIR exits before a failed decode following valid instructions.
+             // The next dispatcher lookup handles that PC, so those bytes are not a

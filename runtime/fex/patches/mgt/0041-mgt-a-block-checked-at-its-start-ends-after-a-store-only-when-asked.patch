@@ -1,0 +1,46 @@
+Subject: mgt: a block checked at its start ends after a store only when asked
+
+Ending a block after every instruction that stores (0003) made the mode that checks a block once slower than the
+mode that checks before every instruction: in a loop with 4 stores in 10 instructions 2.3 times the time of the
+same code without checks, against 1.9 times, while the block mode without the rule cost nothing. The rule was made
+for a start that failed for another reason (0006).
+
+The rule is now off unless MGT_FEX_BLOCK_STORES=1. Without it a store into the running block's own next
+instructions through another view is seen when the block next starts.
+
+---
+diff -ruN a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 22:49:04
++++ b/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 22:49:04
+@@ -997,7 +997,7 @@
+           const uint64_t HbWritesBefore = Thread->OpDispatcher->GuestMemoryWrites;
+           std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
+           HbCheckAfterWrite = HbInlineUnit && Thread->OpDispatcher->GuestMemoryWrites != HbWritesBefore;
+-          MGTCheckAfterStore = !HbInlineUnit && Block.CheckAtBlockStart && !Block.ForceFullSMCDetection && !MGTCheckEach &&
++          MGTCheckAfterStore = BlockEndsAfterStore() && !HbInlineUnit && Block.CheckAtBlockStart && !Block.ForceFullSMCDetection && !MGTCheckEach &&
+                                Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL && Thread->OpDispatcher->GuestMemoryWrites != HbWritesBefore;
+           HbSingleWrite = Thread->OpDispatcher->GuestMemoryWrites == HbWritesBefore + 1;
+           if (Thread->OpDispatcher->HadDecodeFailure()) {
+diff -ruN a/FEXCore/include/FEXCore/Utils/MGTEnv.h b/FEXCore/include/FEXCore/Utils/MGTEnv.h
+--- a/FEXCore/include/FEXCore/Utils/MGTEnv.h	2026-12-06 22:49:04
++++ b/FEXCore/include/FEXCore/Utils/MGTEnv.h	2026-12-06 22:49:04
+@@ -24,6 +24,19 @@
+ //          there throws those translations away. Pages that cannot be tracked, or are written again and again, are
+ //          checked as in "block"
+ //   trust  nothing: fastest, and wrong as soon as such code is changed while it is translated (for comparisons only)
++// In "block", MGT_FEX_BLOCK_STORES=1 also ends a block after every instruction that stores to memory, so that code
++// which stores into its own next instructions through another view runs the changed ones at once (without it the
++// change is seen when the block next starts). Off by default: x86 code stores all the time, and with the rule on a
++// loop with 4 stores in 10 instructions ran 2.3 times slower than the same code without checks, slower than "check"
++// (1.9 times); without it "block" cost nothing there.
++inline bool BlockEndsAfterStore() {
++  static const bool Value = [] {
++    const char* Text = std::getenv("MGT_FEX_BLOCK_STORES");
++    return Text && Text[0] == '1' && Text[1] == 0;
++  }();
++  return Value;
++}
++
+ enum class SharedViews { Check, Block, Track, Trust };
+ inline SharedViews SharedViewsMode() {
+   static const SharedViews Mode = [] {

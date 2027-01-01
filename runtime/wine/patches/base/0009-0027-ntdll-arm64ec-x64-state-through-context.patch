@@ -1,0 +1,346 @@
+Subject: 0009-0027-ntdll-arm64ec-x64-state-through-context.patch
+
+0009-0027-ntdll-arm64ec-x64-state-through-context.patch
+
+Decision: reworked for FEX main. The X13/X14/X28 extension (x87 words, full MXCSR, EFlags, the FltSave tag) stays: FEX
+main has no other way to carry it and our FEX base/0003 packs it. The YMM upper halves go Wine 11.23's way: x64
+FLOATING_POINT maps to FLOATING_POINT_LOW, XSTATE to FLOATING_POINT_HIGH, and V16-V31 are copied whenever XSTATE with AVX
+is asked for. Highball's CONTEXT_ARM64_FEX_YMMSTATE (0x40) is gone: FEX main dropped it, and on 11.23 0x40 is
+FLOATING_POINT_LOW, so a 0x40 for YMM applied V0-V15 the caller did not give and dropped or wiped YMM halves.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index bde0a4486a7ad1009f656b503395e84975ef0223..71e7cfe376b500dbd8152d1ee8689feadc49c9f7 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -47,6 +47,8 @@ struct xcontext
+ 
+ C_ASSERT( sizeof(struct xcontext) == 0x670 );
+ 
++static void init_xcontext_flags( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx, ULONG flags );
++
+ /* xtajit64.dll functions */
+ static void     (WINAPI *pBTCpu64FlushInstructionCache)(const void*,SIZE_T);
+ static BOOLEAN  (WINAPI *pBTCpu64IsProcessorFeaturePresent)(UINT);
+@@ -65,6 +67,8 @@ static void     (WINAPI *pResetToConsistentState)(EXCEPTION_RECORD*,CONTEXT*,ARM
+ static NTSTATUS (WINAPI *pThreadInit)(void);
+ static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
+ static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
++/* emulator extension: the calling thread's x87 state, which native code cannot read */
++static void     (WINAPI *pGetX87State)(XMM_SAVE_AREA32*);
+ 
+ /* store full xstate before the config is fully initialized */
+ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX] = { [PF_AVX_INSTRUCTIONS_AVAILABLE] = TRUE };
+@@ -72,6 +76,9 @@ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX] = { [PF_AVX_IN
+ static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
+ extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
+ 
++/* (Highball 0027's union ARM64EC_NT_XCONTEXT, init_x64_xcontext and context_arm_to_x64_ex: replaced by 11.22's
++ * struct xcontext and init_xcontext_flags, see docs/XBOX-WINE-BASE.md 0027) */
++
+ static inline CHPE_V2_CPU_AREA_INFO *get_arm64ec_cpu_area(void)
+ {
+     return NtCurrentTeb()->ChpeV2CpuAreaInfo;
+@@ -225,6 +232,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+     GET_PTR( ThreadInit );
+     GET_PTR( ThreadTerm );
+     GET_PTR( UpdateProcessorInformation );
++    GET_PTR( GetX87State );
+ #undef GET_PTR
+ 
+     RtlGetCurrentPeb()->ChpeV2ProcessInfo = info;
+@@ -731,9 +739,17 @@ NTSTATUS SYSCALL_API NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_
+     return status;
+ }
+ 
++/* The x64 state does not follow the x64 context classes once mapped onto ARM64 registers (the x87 registers
++ * and the EFlags extension live in integer registers, Lr is a control register), so both directions work on
++ * the full native context and copy or merge the classes the caller asked for. */
+ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
+ {
+-    ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( context->ContextFlags ) };
++    /* MGT (docs/XBOX-WINE-BASE.md, 0027): Highball's behaviour (the thread's full state, the current thread's x87
++     * state from the emulator, RtlCopyContext of the classes asked for) on 11.22's extended context and checks */
++    ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = CONTEXT_ARM64_FULL | (context->ContextFlags & exception_flags_mask) };
++    struct xcontext full;
++    ARM64EC_NT_CONTEXT *x64 = &full.c;
++    DWORD flags = context->ContextFlags;
+     NTSTATUS status;
+ 
+     if ((context->ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
+@@ -750,10 +766,15 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
+             return STATUS_BUFFER_OVERFLOW;
+     }
+ 
+-    status = syscall_NtGetContextThread( handle, &arm_ctx );
+-    if (!status) context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx,
+-                                     ctx_flags_arm_to_x64( arm_ctx.ContextFlags ) | (context->ContextFlags & CONTEXT_AMD64_XSTATE));
+-    return status;
++    if ((status = syscall_NtGetContextThread( handle, &arm_ctx ))) return status;
++    init_xcontext_flags( &full, &arm_ctx, ctx_flags_arm_to_x64( arm_ctx.ContextFlags ) | CONTEXT_AMD64_XSTATE );
++    /* the current thread is in native code here: its x87 state is the emulator's */
++    if (handle == GetCurrentThread() && pGetX87State) pGetX87State( &x64->AMD64_Context.FltSave );
++    if ((status = RtlCopyContext( context, flags, &x64->AMD64_Context ))) return status;
++    if (flags & (CONTEXT_AMD64_CONTROL | CONTEXT_AMD64_FLOATING_POINT) & ~CONTEXT_AMD64)
++        context->MxCsr = x64->AMD64_MxCsr_copy;
++    context->ContextFlags = (context->ContextFlags & ~exception_flags_mask) | (x64->ContextFlags & exception_flags_mask);
++    return STATUS_SUCCESS;
+ }
+ 
+ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, ULONG alloc,
+@@ -864,10 +885,27 @@ NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
+ 
+ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
+ {
++    /* MGT (docs/XBOX-WINE-BASE.md, 0027): Highball's behaviour on 11.22's extended context. The current thread's state
++     * is the frame of this very call, which the classes given update as they are; another thread's classes given are
++     * merged into its full current state, as on Windows */
++    static const DWORD full_classes = (CONTEXT_AMD64_CONTROL | CONTEXT_AMD64_INTEGER | CONTEXT_AMD64_FLOATING_POINT) & ~CONTEXT_AMD64;
+     ARM64_NT_CONTEXT arm_ctx;
++    DWORD flags = context->ContextFlags;
+     NTSTATUS status;
+ 
+-    if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
++    if ((flags & full_classes) != full_classes && handle != GetCurrentThread())
++    {
++        ARM64_NT_CONTEXT cur_arm = { .ContextFlags = CONTEXT_ARM64_FULL };
++        struct xcontext cur;
++
++        if ((status = syscall_NtGetContextThread( handle, &cur_arm ))) return status;
++        init_xcontext_flags( &cur, &cur_arm, ctx_flags_arm_to_x64( cur_arm.ContextFlags ) | CONTEXT_AMD64_XSTATE );
++        if ((status = RtlCopyContext( &cur.c.AMD64_Context, flags, (CONTEXT *)context ))) return status;
++        if (flags & (CONTEXT_AMD64_CONTROL | CONTEXT_AMD64_FLOATING_POINT) & ~CONTEXT_AMD64)
++            cur.c.AMD64_MxCsr_copy = context->MxCsr;
++        if ((status = context_x64_to_arm( &arm_ctx, &cur.c ))) return status;
++    }
++    else if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
+     return syscall_NtSetContextThread( handle, &arm_ctx );
+ }
+ 
+@@ -1291,7 +1329,9 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
+ }
+ 
+ 
+-static void init_xcontext( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx )
++/* MGT (0027): 11.22's init_xcontext with the x64 flags given, so callers keep the exception flags (Highball's
++ * context_arm_to_x64_ex did); init_xcontext gives FULL | XSTATE as before */
++static void init_xcontext_flags( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx, ULONG flags )
+ {
+     XSTATE *xs = (XSTATE *)(((ULONG_PTR)ctx->xs + 63) & ~63ull);
+ 
+@@ -1306,7 +1346,12 @@ static void init_xcontext( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx )
+     xs->CompactionMask = 0;
+     memset( xs->Reserved, 0, sizeof(xs->Reserved) );
+ 
+-    context_arm_to_x64( &ctx->c, arm_ctx, CONTEXT_AMD64_FULL | CONTEXT_AMD64_XSTATE );
++    context_arm_to_x64( &ctx->c, arm_ctx, flags );
++}
++
++static void init_xcontext( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx )
++{
++    init_xcontext_flags( ctx, arm_ctx, CONTEXT_AMD64_FULL | CONTEXT_AMD64_XSTATE );
+ }
+ 
+ 
+@@ -1473,12 +1518,21 @@ static void __attribute__((used)) unwind_entry_thunk( CONTEXT *context )
+ /* capture context information; helper for RtlCaptureContext */
+ static void __attribute__((used)) capture_context( CONTEXT *context, UINT cpsr, UINT fpcr, UINT fpsr )
+ {
+-    context->ContextFlags = CONTEXT_AMD64_FULL;
++    /* what x64 Windows reports; the x87 state belongs to the emulator */
++    context->ContextFlags = CONTEXT_AMD64_FULL | CONTEXT_AMD64_SEGMENTS;
++    context->SegCs = 0x33;
++    context->SegDs = 0x2b;
++    context->SegEs = 0x2b;
++    context->SegFs = 0x53;
++    context->SegGs = 0x2b;
++    context->SegSs = 0x2b;
+     context->EFlags = cpsr_to_eflags( cpsr );
+     context->MxCsr = fpcsr_to_mxcsr( fpcr, fpsr );
+     context->FltSave.ControlWord = 0x27f;
+     context->FltSave.StatusWord = 0;
++    context->FltSave.TagWord = 0;
+     context->FltSave.MxCsr = context->MxCsr;
++    if (pGetX87State) pGetX87State( &context->FltSave );
+     unwind_entry_thunk( context );
+ }
+ 
+@@ -1537,6 +1591,12 @@ static int __attribute__((used)) do_setjmpex( _JUMP_BUFFER *buf, UINT fpcr, UINT
+ 
+     buf->MxCsr = fpcsr_to_mxcsr( fpcr, fpsr );
+     buf->FpCsr = 0x27f;
++    if (pGetX87State)
++    {
++        XMM_SAVE_AREA32 fx = { .ControlWord = 0x27f };
++        pGetX87State( &fx );
++        buf->FpCsr = fx.ControlWord;
++    }
+ 
+     context.Rbx = buf->Rbx;
+     context.Rsp = buf->Rsp;
+diff --git a/dlls/ntdll/unwind.h b/dlls/ntdll/unwind.h
+index 1341f4b6fc826972b754a8560ee237c36a775479..3bc4e751c7171947bd03486f74078b1bd7efe7c3 100644
+--- a/dlls/ntdll/unwind.h
++++ b/dlls/ntdll/unwind.h
+@@ -31,6 +31,24 @@
+ static const ULONG exception_flags_mask = CONTEXT_EXCEPTION_ACTIVE |
+     CONTEXT_SERVICE_ACTIVE | CONTEXT_EXCEPTION_REQUEST | CONTEXT_EXCEPTION_REPORTING;
+ 
++/* x86-64 state that has no place in the ARM64EC register mapping (EFlags beyond NZCV and TF, the x87 control,
++ * status and tag words, the full MXCSR, the upper halves of the YMM registers) travels in registers ARM64EC code
++ * never uses, so it survives every native context path (signal frames, NtContinue, the wineserver):
++ *   X13     = FCW | FSW << 16 | abridged FTW << 32 | FOP << 40
++ *   X14     = MXCSR | EFlags << 32
++ *   X28     = ARM64EC_X64_STATE_MARKER | ARM64EC_X64_STATE_* flags
++ *   V16-V31 = YMM0-15 bits 128-255, as in Wine 11.23 itself (CONTEXT_ARM64_FLOATING_POINT_HIGH for x64 XSTATE)
++ * The emulator packs and unpacks the same layout. An x64 context built from a native context that carries it
++ * gets ARM64EC_X64_STATE_TAG in FltSave's software-available bytes, which tells the emulator that the EFlags,
++ * x87 and MXCSR fields are the thread's real state. */
++#define ARM64EC_X64_STATE_MARKER   0x4842583600000000ull
++#define ARM64EC_X64_STATE_MASK     0xffffffff00000000ull
++#define ARM64EC_X64_STATE_X87      0x1
++#define ARM64EC_X64_STATE_YMM      0x2
++#define ARM64EC_X64_STATE_TAG      0x6574617473343678ull  /* "x64state" */
++#define ARM64EC_X64_STATE_TAG_POS  88                      /* in AMD64_XSAVE_FORMAT_Reserved4: FltSave bytes 504-511 */
++#define EFLAGS_FROM_CPSR           0x09c1                  /* CF ZF SF TF OF */
++
+ static inline ULONG ctx_flags_x64_to_arm( ULONG flags )
+ {
+     ULONG ret = CONTEXT_ARM64 | (flags & exception_flags_mask);
+@@ -38,6 +56,8 @@ static inline ULONG ctx_flags_x64_to_arm( ULONG flags )
+     flags &= ~CONTEXT_AMD64;
+     if (flags & CONTEXT_AMD64_CONTROL) ret |= CONTEXT_ARM64_CONTROL;
+     if (flags & CONTEXT_AMD64_INTEGER) ret |= CONTEXT_ARM64_INTEGER;
++    /* FEX main carries the YMM upper halves in V16-V31 without a flag of its own (its 0x40 flag is gone; 0x40 is
++     * FLOATING_POINT_LOW): Wine 11.23's own mapping */
+     if (flags & CONTEXT_AMD64_FLOATING_POINT) ret |= CONTEXT_ARM64_FLOATING_POINT_LOW;
+     if (flags & CONTEXT_AMD64_XSTATE) ret |= CONTEXT_ARM64_FLOATING_POINT_HIGH;
+     return ret;
+@@ -54,6 +74,24 @@ static inline ULONG ctx_flags_arm_to_x64( ULONG flags )
+     return ret;
+ }
+ 
++static inline BOOL arm64ec_x64_state( const ARM64_NT_CONTEXT *arm_ctx, ULONG64 flag )
++{
++    return (arm_ctx->X28 & ARM64EC_X64_STATE_MASK) == ARM64EC_X64_STATE_MARKER && (arm_ctx->X28 & flag);
++}
++
++/* the YMM upper halves of an x64 context with CONTEXT_AMD64_XSTATE, NULL if absent or in their initial state */
++static inline const M128A *arm64ec_ymm_high( const ARM64EC_NT_CONTEXT *ec_ctx )
++{
++    const CONTEXT_EX *xctx = (const CONTEXT_EX *)(ec_ctx + 1);
++    const XSTATE *xs;
++
++    if (xctx->XState.Length < sizeof(XSTATE)) return NULL;
++    xs = (const XSTATE *)((const char *)xctx + xctx->XState.Offset);
++    if (xs->CompactionMask) return NULL;  /* only the standard form is created for these contexts */
++    if (!(xs->Mask & (1 << XSTATE_AVX))) return NULL;
++    return (const M128A *)&xs->YmmContext;
++}
++
+ static inline UINT eflags_to_cpsr( UINT eflags )
+ {
+     UINT ret = 0;
+@@ -129,7 +167,6 @@ static inline UINT fpcsr_to_mxcsr( UINT fpcr, UINT fpsr )
+ static inline NTSTATUS context_x64_to_arm( ARM64_NT_CONTEXT *arm_ctx, const ARM64EC_NT_CONTEXT *ec_ctx )
+ {
+     NTSTATUS status = STATUS_SUCCESS;
+-    YMMCONTEXT *ymm = NULL;
+     UINT64 fpcsr;
+ 
+     arm_ctx->ContextFlags = ctx_flags_x64_to_arm( ec_ctx->ContextFlags );
+@@ -173,23 +210,36 @@ static inline NTSTATUS context_x64_to_arm( ARM64_NT_CONTEXT *arm_ctx, const ARM6
+     arm_ctx->Fpcr = fpcsr;
+     arm_ctx->Fpsr = fpcsr >> 32;
+ 
++    /* Highball 0027: the x64 state the ARM64 context has no room for, for FEX */
++    arm_ctx->X13 = ec_ctx->AMD64_ControlWord | (DWORD64)ec_ctx->AMD64_StatusWord << 16 |
++                   (DWORD64)ec_ctx->AMD64_TagWord << 32 | (DWORD64)(ec_ctx->AMD64_ErrorOpcode & 0x7ff) << 40;
++    arm_ctx->X14 = ec_ctx->AMD64_MxCsr | (DWORD64)ec_ctx->AMD64_EFlags << 32;
++    arm_ctx->X28 = ARM64EC_X64_STATE_MARKER | ARM64EC_X64_STATE_X87;
++    /* the YMM upper halves: 11.23's validation of the CONTEXT_EX; absent from the mask means the initial state, zeros.
++     * The marker's YMM bit is informational only */
++    memset( arm_ctx->V + 16, 0, 16 * sizeof(arm_ctx->V[0]) );
+     if ((ec_ctx->ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
+     {
+-        CONTEXT_EX *context_ex = (CONTEXT_EX *)(ec_ctx + 1);
+-        XSTATE *xstate = (XSTATE *)((char *)context_ex + context_ex->XState.Offset);
++        const CONTEXT_EX *context_ex = (const CONTEXT_EX *)(ec_ctx + 1);
++        const XSTATE *xstate = (const XSTATE *)((const char *)context_ex + context_ex->XState.Offset);
+         if (context_ex->XState.Length < sizeof(XSAVE_AREA_HEADER) || context_ex->XState.Length > sizeof(*xstate))
+-            status = STATUS_INVALID_PARAMETER;
+-        else if (xstate->Mask & XSTATE_MASK_AVX & RtlGetEnabledExtendedFeatures( XSTATE_MASK_AVX ))
++            return STATUS_INVALID_PARAMETER;
++        if (xstate->Mask & XSTATE_MASK_AVX & RtlGetEnabledExtendedFeatures( XSTATE_MASK_AVX ))
+         {
+-            if (context_ex->XState.Length == sizeof(*xstate)) ymm = &xstate->YmmContext;
+-            else status = STATUS_BUFFER_OVERFLOW;
++            if (context_ex->XState.Length != sizeof(*xstate)) return STATUS_BUFFER_OVERFLOW;
++            memcpy( arm_ctx->V + 16, &xstate->YmmContext, sizeof(xstate->YmmContext) );
+         }
++        arm_ctx->X28 |= ARM64EC_X64_STATE_YMM;
+     }
+-    if (ymm) memcpy( &arm_ctx->V[16], ymm, sizeof(*ymm) );
+-    else memset( arm_ctx->V + 16, 0, sizeof(*ymm) );
+     return status;
+ }
+ 
++/* Highball's helper, for its callers: the same conversion (the YMM part is in context_x64_to_arm since 11.22) */
++static inline void context_x64_to_arm_xstate( ARM64_NT_CONTEXT *arm_ctx, const ARM64EC_NT_CONTEXT *ec_ctx )
++{
++    context_x64_to_arm( arm_ctx, ec_ctx );
++}
++
+ static inline void context_arm_to_x64( ARM64EC_NT_CONTEXT *ec_ctx, const ARM64_NT_CONTEXT *arm_ctx, ULONG flags )
+ {
+     memset( ec_ctx, 0, sizeof(*ec_ctx) );
+@@ -239,15 +289,46 @@ static inline void context_arm_to_x64( ARM64EC_NT_CONTEXT *ec_ctx, const ARM64_N
+ 
+     memcpy( ec_ctx->V, arm_ctx->V, sizeof(ec_ctx->V) );
+ 
+-    if ((ec_ctx->ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
++    /* the YMM upper halves: as requested by the caller, from V16-V31 (as 11.23 does) */
++    if ((flags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
+     {
+         CONTEXT_EX *context_ex = (CONTEXT_EX *)(ec_ctx + 1);
+         XSTATE *xstate = (XSTATE *)((char *)context_ex + context_ex->XState.Offset);
+         xstate->Mask &= XSTATE_MASK_AVX;
+         xstate->CompactionMask = 0;
+         if (xstate->Mask & XSTATE_MASK_AVX)
+-            memcpy( &xstate->YmmContext, &arm_ctx->V[16], sizeof(xstate->YmmContext) );
++            memcpy( &xstate->YmmContext, arm_ctx->V + 16, sizeof(xstate->YmmContext) );
+     }
++
++    /* Highball 0027: the x64 state FEX carried in X13, X14 and X28 */
++    if (arm64ec_x64_state( arm_ctx, ARM64EC_X64_STATE_X87 ))
++    {
++        DWORD eflags = arm_ctx->X14 >> 32;
++
++        ec_ctx->AMD64_ControlWord = arm_ctx->X13;
++        ec_ctx->AMD64_StatusWord  = arm_ctx->X13 >> 16;
++        ec_ctx->AMD64_TagWord     = arm_ctx->X13 >> 32;
++        ec_ctx->AMD64_ErrorOpcode = (arm_ctx->X13 >> 40) & 0x7ff;
++        /* the MXCSR control bits from the extension (DAZ has no FPCR bit on every host), the status flags from FPSR,
++         * where they live: the flag of a trapping SSE exception is added there after the state was packed */
++        ec_ctx->AMD64_MxCsr = ec_ctx->AMD64_MxCsr_copy = ((DWORD)arm_ctx->X14 & ~0x3f) |
++                                                         (fpcsr_to_mxcsr( arm_ctx->Fpcr, arm_ctx->Fpsr ) & 0x3f);
++        /* NZCV and SS are authoritative for the flags they map, the rest comes from the extension */
++        ec_ctx->AMD64_EFlags = (eflags & ~EFLAGS_FROM_CPSR) | (ec_ctx->AMD64_EFlags & EFLAGS_FROM_CPSR) | 2;
++        *(ULONG64 *)&ec_ctx->AMD64_XSAVE_FORMAT_Reserved4[ARM64EC_X64_STATE_TAG_POS] = ARM64EC_X64_STATE_TAG;
++    }
++    else ec_ctx->AMD64_ControlWord = 0x27f;  /* the x64 default; the state of native code */
++}
++
++/* Highball's helper, for an x64 context initialized with a CONTEXT_EX (RtlInitializeExtendedContext with
++ * CONTEXT_AMD64_XSTATE): the AVX state is reported whenever FEX carried it */
++static inline void context_arm_to_x64_xstate( ARM64EC_NT_CONTEXT *ec_ctx, const ARM64_NT_CONTEXT *arm_ctx )
++{
++    CONTEXT_EX *xctx = (CONTEXT_EX *)(ec_ctx + 1);
++    XSTATE *xs = (XSTATE *)((char *)xctx + xctx->XState.Offset);
++
++    xs->Mask |= XSTATE_MASK_AVX;
++    context_arm_to_x64( ec_ctx, arm_ctx, ctx_flags_arm_to_x64( arm_ctx->ContextFlags ) | CONTEXT_AMD64_XSTATE );
+ }
+ 
+ #endif /* __aarch64__ || __arm64ec__ */

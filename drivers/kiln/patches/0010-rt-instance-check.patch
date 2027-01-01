@@ -1,0 +1,348 @@
+idtech-metal: check the top-level instances; split the input check's bad values (RT_RN_RT_TIME=1) (MGT)
+
+With the timing on, one top-level build in 30 has the instances it read copied out by the conversion kernel and looked
+at once it has run: transforms that are not numbers, instances hidden or of no structure, structures of no known
+bounds or built before the current run of traces began (a second without traces counts as a loading screen), and each
+instance's box in the world (its structure's bounds from the input check, kept with the slot and carried by copies)
+against the scene's: the largest, those over a quarter of the scene, and the overlap (the boxes' area over the
+scene's). Logged per build sampled with the GPU time; the first 20 instances over a quarter of the scene on their own.
+The input check now counts values that are not numbers (hidden triangles: not wrong), huge values and indices past
+the vertices apart, and flags a mean edge over a quarter of the size only from 512 triangles on.
+
+diff -ru a/src/render/rn_rt.m b/src/render/rn_rt.m
+--- a/src/render/rn_rt.m	2026-12-08 21:32:20
++++ b/src/render/rn_rt.m	2026-12-08 21:33:34
+@@ -175,6 +175,8 @@
+     uint32_t gen;                           // counts the builds and copies into the slot (compaction: is it still that one?)
+     bool upd;                               // built to be updated: never compacted
+     uint8_t cstate;                         // compaction: 0 not looked at, 1 its size is being measured, 2 compacted, 3 left as is
++    bool has_box; float box[6];             // (RT_RN_RT_TIME=1) a BLAS's bounds as the input check measured them (min, max)
++    double built_t;                         // when a build or copy into it was last encoded (seconds)
+ } RtSlot;
+ typedef struct RnAccel { uint32_t type; uint64_t size, va; RtSlot *slot; } RnAccel;   // a VkAccelerationStructureKHR
+ typedef struct { uint64_t va, rid; } AsRef;                      // a table entry (the conversion kernel's)
+@@ -211,7 +213,12 @@
+ static _Atomic uint32_t rt_s_next;
+ static _Atomic uint64_t rt_s_sum[RT_S_N];
+ // the input check of bottom-level builds (rt_check_builds): counts and the worst geometry since the last report
+-static _Atomic uint64_t rt_c_checked, rt_c_flagged, rt_c_past;
++static _Atomic uint64_t rt_c_checked, rt_c_flagged, rt_c_past, rt_c_nan, rt_c_huge, rt_c_index;
++// the instance check (rt_inst_sample): sums over the sampled top-level builds since the last report
++static pthread_mutex_t rt_i_mu = PTHREAD_MUTEX_INITIALIZER;
++static struct { uint64_t samples, inst, hidden, nos, badm, unknown, old, quarter; double overlap, scene, largest; } rt_i;
++static double rt_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
++static double rt_last_trace_t, rt_level_prev_end;   // the last trace; when the traces stopped before this run of them
+ static pthread_mutex_t rt_c_mu = PTHREAD_MUTEX_INITIALIZER;
+ static struct { double ratio, ext; uint64_t va; uint32_t tris, fmt, bad; } rt_c_worst;
+ static bool rt_time_on(void) {
+@@ -304,15 +311,34 @@
+     pthread_mutex_lock(&rt_c_mu);
+     __typeof__(rt_c_worst) ws = rt_c_worst; memset(&rt_c_worst, 0, sizeof rt_c_worst);
+     pthread_mutex_unlock(&rt_c_mu);
++    uint64_t cn = atomic_exchange(&rt_c_nan, 0), ch = atomic_exchange(&rt_c_huge, 0), ci = atomic_exchange(&rt_c_index, 0);
+     if (ck || pa)
+-        RN_LOG("rt: input check %s: %llu bottom-level geometries checked, %llu look wrong, %llu read past their buffer; the worst: "
+-               "mean edge %.2f of its size %.3g (%u triangles, format %u, %u bad values, at 0x%llx)\n", "since the last report",
+-               (unsigned long long)ck, (unsigned long long)fl, (unsigned long long)pa, ws.ratio, ws.ext, ws.tris, ws.fmt, ws.bad, (unsigned long long)ws.va);
++        RN_LOG("rt: input check %s: %llu bottom-level geometries checked, %llu look wrong, %llu read past their buffer; with "
++               "values not numbers %llu, huge %llu, indices past their vertices %llu; the worst: mean edge %.2f of its size %.3g "
++               "(%u triangles, format %u, %u huge values or indices past its vertices, at 0x%llx)\n", "since the last report",
++               (unsigned long long)ck, (unsigned long long)fl, (unsigned long long)pa, (unsigned long long)cn, (unsigned long long)ch,
++               (unsigned long long)ci, ws.ratio, ws.ext, ws.tris, ws.fmt, ws.bad, (unsigned long long)ws.va);
++    pthread_mutex_lock(&rt_i_mu);
++    __typeof__(rt_i) is = rt_i; memset(&rt_i, 0, sizeof rt_i);
++    pthread_mutex_unlock(&rt_i_mu);
++    if (is.samples) {
++        double k = (double)is.samples;
++        RN_LOG("rt: instances %s (%llu top-level builds sampled, per build): %.0f instances, %.0f hidden, %.0f of no structure, "
++               "%.0f with bad transforms, %.0f of unknown size, %.0f naming structures built before these traces began; scene size "
++               "%.4g, largest instance %.4g, %.1f over a quarter of the scene; overlap %.1f (the instance boxes' area over the scene's)\n",
++               "since the last report", (unsigned long long)is.samples, is.inst / k, is.hidden / k, is.nos / k, is.badm / k,
++               is.unknown / k, is.old / k, is.scene / k, is.largest / k, is.quarter / k, is.overlap / k);
++    }
+ }
+ static uint64_t rt_empty_rid;   // the empty structure instances of no structure get
+ static uint64_t rid_of(void *mtl) { return mtl ? RN_OBJ(id<MTLAccelerationStructure>, mtl).gpuResourceID._impl : 0; }
+ static uint32_t slot_hash(uint64_t va) { return (uint32_t)((va * 0x9E3779B97F4A7C15ull) >> 52) & (NSLOT - 1); }
+ 
++// (rt_mu held) the slot at va, or none
++static RtSlot *slot_find(uint64_t va) {
++    if (va) for (RtSlot *s = slot_map[slot_hash(va)]; s; s = s->next) if (s->va == va) return s;
++    return NULL;
++}
+ // (rt_mu held) the slot at va, made if there is none
+ static RtSlot *slot_at(uint64_t va) {
+     if (va) for (RtSlot *s = slot_map[slot_hash(va)]; s; s = s->next) if (s->va == va) return s;
+@@ -358,7 +384,7 @@
+ }
+ // (rt_mu held) a build, refit or copy into the slot's structure was encoded in cb
+ static void slot_built(RtSlot *s, void *cb) {
+-    s->built = true;
++    s->built = true; s->built_t = rt_now();
+     uint64_t rid = rid_of(s->mtl);
+     if (!s->va || s->listed == rid) return;
+     for (uint32_t i = 0; i < npend; i++) if (pend[i].slot == s && pend[i].cb == cb) { pend[i].rid = rid; return; }
+@@ -638,28 +664,31 @@
+ }
+ static uint ord(float f) { uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+ kernel void rt_check(constant P& p [[buffer(0)]], uint t [[thread_position_in_grid]]) {
+-    uint bad = 0; float3 lo = float3(INFINITY), hi = float3(-INFINITY); float e = 0.0f;
++    uint bad = 0, bhuge = 0, bidx = 0; float3 lo = float3(INFINITY), hi = float3(-INFINITY); float e = 0.0f;
+     if (t < p.tris) {
+         float3 v[3];
+         for (uint k = 0; k < 3; k++) {
+             uint j = 3u * t + k, ix = j;
+             if (p.isz == 2u) ix = uint(reinterpret_cast<device const ushort*>(p.ib)[j]);
+             else if (p.isz == 4u) ix = reinterpret_cast<device const uint*>(p.ib)[j];
+-            if (ix > p.maxv) { bad++; ix = 0u; }
++            if (ix > p.maxv) { bidx++; ix = 0u; }
+             v[k] = vtx(p, ix);
+-            if (any(isnan(v[k])) || any(isinf(v[k])) || any(abs(v[k]) > 1e6f)) { bad++; v[k] = float3(0.0f); }
++            if (any(isnan(v[k])) || any(isinf(v[k]))) { bad++; v[k] = float3(0.0f); }
++            else if (any(abs(v[k]) > 1e6f)) { bhuge++; v[k] = float3(0.0f); }
+             lo = min(lo, v[k]); hi = max(hi, v[k]);
+         }
+         e = distance(v[0], v[1]) + distance(v[1], v[2]) + distance(v[2], v[0]);
+     }
+     lo = float3(simd_min(lo.x), simd_min(lo.y), simd_min(lo.z)); hi = float3(simd_max(hi.x), simd_max(hi.y), simd_max(hi.z));
+-    bad = simd_sum(bad); e = simd_sum(e);
++    bad = simd_sum(bad); bhuge = simd_sum(bhuge); bidx = simd_sum(bidx); e = simd_sum(e);
+     if (!simd_is_first()) return;
+     device atomic_uint* o = reinterpret_cast<device atomic_uint*>(p.out);
+     atomic_fetch_min_explicit(&o[0], ord(lo.x), memory_order_relaxed); atomic_fetch_min_explicit(&o[1], ord(lo.y), memory_order_relaxed);
+     atomic_fetch_min_explicit(&o[2], ord(lo.z), memory_order_relaxed); atomic_fetch_max_explicit(&o[3], ord(hi.x), memory_order_relaxed);
+     atomic_fetch_max_explicit(&o[4], ord(hi.y), memory_order_relaxed); atomic_fetch_max_explicit(&o[5], ord(hi.z), memory_order_relaxed);
+     if (bad) atomic_fetch_add_explicit(&o[6], bad, memory_order_relaxed);
++    if (bhuge) atomic_fetch_add_explicit(&o[8], bhuge, memory_order_relaxed);
++    if (bidx) atomic_fetch_add_explicit(&o[9], bidx, memory_order_relaxed);
+     atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(p.out + 28), e, memory_order_relaxed);
+ }
+ )";
+@@ -675,7 +704,7 @@
+         id<MTLFunction> f = [lib newFunctionWithName:@"rt_check"];
+         p = f ? [dev() newComputePipelineStateWithFunction:f error:&err] : nil;
+         if (!p) RN_LOG("rt: input check: kernel not made: %s\n", err.localizedDescription.UTF8String);
+-        rt_c_buf = [dev() newBufferWithLength:RT_C_SLOTS * 32 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
++        rt_c_buf = [dev() newBufferWithLength:RT_C_SLOTS * 64 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+         rn_resident((__bridge void *)rt_c_buf, true); rn_resident_commit();
+     });
+     return p;
+@@ -685,21 +714,32 @@
+     switch ((int)f) { case 97: case 90: return 1; case 92: case 85: return 2; case 91: case 84: return 3; case 103: return 4; case 83: return 5; default: return 0; }
+ }
+ static float unord(uint32_t u) { uint32_t b = (u & 0x80000000u) ? (u & 0x7fffffffu) : ~u; float f; memcpy(&f, &b, 4); return f; }
+-static void check_done(const uint32_t *o, uint32_t tris, uint32_t fmt, uint64_t va) {
++static void check_done(const uint32_t *o, uint32_t tris, uint32_t fmt, uint64_t va, float *box) {
+     rt_c_checked++;
+     double ext2 = 0;
+     for (int j = 0; j < 3; j++) { double d = (double)unord(o[3 + j]) - (double)unord(o[j]); ext2 += d > 0 ? d * d : 0; }
+-    double ext = sqrt(ext2); float esum; memcpy(&esum, &o[7], 4); uint32_t bad = o[6];
++    for (int j = 0; j < 3; j++) {
++        float lo = unord(o[j]), hi = unord(o[3 + j]);
++        if (lo <= hi) { if (lo < box[j]) box[j] = lo; if (hi > box[3 + j]) box[3 + j] = hi; }
++    }
++    double ext = sqrt(ext2); float esum; memcpy(&esum, &o[7], 4);
++    uint32_t bad = o[6] + o[8] + o[9];
++    if (o[6]) rt_c_nan++;
++    if (o[8]) rt_c_huge++;
++    if (o[9]) rt_c_index++;
+     double ratio = ext > 0 ? esum / (3.0 * tris) / ext : 0;
+-    bool wrong = bad || (tris >= 64 && ratio > 0.25);
++    // (values that are not numbers alone are not wrong: they hide triangles, and games do that on purpose. A small
++    // mesh's mean edge is a large part of its size; from 512 triangles on, a quarter is a soup.)
++    bool wrong = o[8] || o[9] || (tris >= 512 && ratio > 0.25);
+     if (wrong) {
+         rt_c_flagged++;
+         static _Atomic int said; if (said++ < 30)
+-            RN_LOG("rt: input check: the geometry built at 0x%llx looks wrong: %u triangles, format %u, mean edge %.2f of its size %.3g, %u bad values\n",
+-                   (unsigned long long)va, tris, fmt, ratio, ext, bad);
++            RN_LOG("rt: input check: the geometry built at 0x%llx looks wrong: %u triangles, format %u, mean edge %.2f of its size %.3g, "
++                   "bad values: %u not numbers, %u huge, %u indices past its vertices\n", (unsigned long long)va, tris, fmt, ratio, ext, o[6], o[8], o[9]);
+     }
+     pthread_mutex_lock(&rt_c_mu);
+-    if ((tris >= 64 || bad) && (bad > rt_c_worst.bad || (bad == rt_c_worst.bad && ratio > rt_c_worst.ratio)))
++    bad = o[8] + o[9];   // (the worst: by huge values and indices past the vertices, then by the mean edge)
++    if ((tris >= 512 || bad) && (bad > rt_c_worst.bad || (bad == rt_c_worst.bad && ratio > rt_c_worst.ratio)))
+         { rt_c_worst.ratio = ratio; rt_c_worst.ext = ext; rt_c_worst.va = va; rt_c_worst.tris = tris; rt_c_worst.fmt = fmt; rt_c_worst.bad = bad; }
+     pthread_mutex_unlock(&rt_c_mu);
+ }
+@@ -710,7 +750,7 @@
+     if (!pso || !rt_c_buf) return;
+     static const uint32_t fsz[6] = {12, 6, 6, 6, 8, 4};
+     id<MTLComputeCommandEncoder> ce = nil;
+-    typedef struct { uint32_t *o; uint64_t va; uint32_t tris, fmt; } Ck;
++    typedef struct { uint32_t *o; uint64_t va; uint32_t tris, fmt, build; } Ck;
+     Ck *ck = NULL; uint32_t nck = 0, cap = 0;
+     for (uint32_t i = 0; i < n; i++) {
+         RnAccel *dh = (RnAccel *)(uintptr_t)bi[i].dstAccelerationStructure;
+@@ -737,22 +777,30 @@
+                 [ce setComputePipelineState:pso];
+             }
+             uint32_t k = rt_c_next++ % RT_C_SLOTS;
+-            uint32_t *o = (uint32_t *)rt_c_buf.contents + k * 8;
++            uint32_t *o = (uint32_t *)rt_c_buf.contents + k * 16;
+             for (int j = 0; j < 3; j++) { o[j] = 0xffffffffu; o[3 + j] = 0; }
+-            o[6] = 0; o[7] = 0;
++            for (int j = 6; j < 16; j++) o[j] = 0;
+             RtCheckP p = {G.vb.gpuAddress + G.vo, G.indexed ? G.ib.gpuAddress + G.io : 0, G.stride, fmt, isz, G.tris, (uint32_t)(nv - 1), 0,
+-                          rt_c_buf.gpuAddress + (uint64_t)k * 32};
++                          rt_c_buf.gpuAddress + (uint64_t)k * 64};
+             [ce setBytes:&p length:sizeof p atIndex:0];
+             [ce dispatchThreads:MTLSizeMake(G.tris, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+             if (nck == cap) { cap = cap ? cap * 2 : 16; ck = realloc(ck, cap * sizeof *ck); }
+-            ck[nck++] = (Ck){o, dh->va, G.tris, fmt};
++            ck[nck++] = (Ck){o, dh->va, G.tris, fmt, i};
+         }
+     }
+     if (!ce) return;
+     rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding];
+     [RN_OBJ(id<MTLCommandBuffer>, cb) addCompletedHandler:^(id<MTLCommandBuffer> done) {
+         (void)done;
+-        for (uint32_t j = 0; j < nck; j++) check_done(ck[j].o, ck[j].tris, ck[j].fmt, ck[j].va);
++        for (uint32_t j = 0; j < nck;) {
++            float box[6] = {INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
++            uint32_t b = ck[j].build; uint64_t va = ck[j].va;
++            for (; j < nck && ck[j].build == b; j++) check_done(ck[j].o, ck[j].tris, ck[j].fmt, ck[j].va, box);
++            pthread_mutex_lock(&rt_mu);
++            RtSlot *sl = slot_find(va);
++            if (sl && box[0] <= box[3]) { memcpy(sl->box, box, sizeof box); sl->has_box = true; }
++            pthread_mutex_unlock(&rt_mu);
++        }
+         free(ck);
+     }];
+ }
+@@ -822,7 +870,7 @@
+ "kernel void cvt(device const VkInst *src [[buffer(0)]], device MtInst *dst [[buffer(1)]], constant uint &n [[buffer(2)]],\n"
+ "                device const AsRef *refs [[buffer(3)]], constant uint &nref [[buffer(4)]], device atomic_uint *stat [[buffer(5)]],\n"
+ "                constant ulong &empty [[buffer(6)]], device const AsRef *own [[buffer(7)]], constant uint &nown [[buffer(8)]],\n"
+-"                uint i [[thread_position_in_grid]]) {\n"
++"                constant ulong2 &dbg [[buffer(9)]], uint i [[thread_position_in_grid]]) {\n"
+ "    if (i >= n) return;\n"
+ "    VkInst s = src[i];\n"
+ "    for (int c = 0; c < 4; c++) dst[i].col[c] = packed_float3(s.m[c], s.m[4 + c], s.m[8 + c]);\n"
+@@ -834,6 +882,10 @@
+ "    dst[i].as = rid;\n"
+ "    dst[i].mask = found ? s.ci_mask >> 24 : 0u;\n"
+ "    atomic_fetch_add_explicit(&stat[found ? 0 : 1], 1u, memory_order_relaxed);\n"
++"    if (dbg.x != 0ul && i < uint(dbg.y)) {\n"   // (RT_RN_RT_TIME=1, a sampled build: what it read, for rt_inst_sample)
++"        device VkInst *d = reinterpret_cast<device VkInst *>(dbg.x) + i;\n"
++"        *d = s; d->sbt_flags = found ? 1u : 0u;\n"
++"    }\n"
+ "}\n";
+ static id<MTLComputePipelineState> inst_pso(void) {
+     static id<MTLComputePipelineState> p; static dispatch_once_t once;
+@@ -851,6 +903,77 @@
+     return b;
+ }
+ 
++// (RT_RN_RT_TIME=1) one top-level build in 30 has its instances copied out by the conversion kernel (one at a time) and
++// looked at once it has run: transforms that are not numbers, instances hidden or of no structure, structures of no
++// known bounds or built before the current run of traces began, and each instance's box in the world (its structure's
++// bounds, from the input check, through its transform) against the scene's. The overlap (the boxes' area over the
++// scene's) is what a ray pays for in the top level.
++#define RT_I_CAP 65536u
++typedef struct { float m[12]; uint32_t mask, found; uint64_t ref; } RtDbgInst;
++static uint64_t rt_inst_sample(void *cb, uint32_t cnt) {
++    static id<MTLBuffer> b; static dispatch_once_t once; static _Atomic uint32_t calls; static _Atomic bool busy;
++    if (rn_m4 || !rt_time_on() || !cnt || calls++ % 30 || busy) return 0;
++    dispatch_once(&once, ^{
++        b = [dev() newBufferWithLength:RT_I_CAP * sizeof(RtDbgInst) options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
++        rn_resident((__bridge void *)b, true); rn_resident_commit();
++    });
++    if (!b) return 0;
++    busy = true;
++    uint32_t n = cnt < RT_I_CAP ? cnt : RT_I_CAP;
++    double level = rt_level_prev_end;
++    [RN_OBJ(id<MTLCommandBuffer>, cb) addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        (void)done;
++        const RtDbgInst *in = b.contents;
++        uint64_t hidden = 0, nos = 0, badm = 0, unknown = 0, old = 0, quarter = 0;
++        float sc[6] = {INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
++        float *wb = malloc(n * 6 * sizeof(float)); uint32_t nw = 0;
++        static _Atomic int said;
++        pthread_mutex_lock(&rt_mu);
++        for (uint32_t i = 0; i < n; i++) {
++            const RtDbgInst *d = &in[i];
++            bool fin = true; for (int k = 0; k < 12; k++) if (!isfinite(d->m[k])) fin = false;
++            if (!fin) { badm++; continue; }
++            if (!d->found) { nos++; continue; }
++            if (!(d->mask >> 24)) { hidden++; continue; }
++            RtSlot *sl = slot_find(d->ref);
++            if (!sl || !sl->has_box) { unknown++; continue; }
++            if (level > 0 && sl->built_t < level) old++;
++            // the box through the transform: centre moved, extent by |M|
++            float c[3], e[3], *o = wb + 6 * nw++;
++            for (int k = 0; k < 3; k++) { c[k] = 0.5f * (sl->box[k] + sl->box[3 + k]); e[k] = 0.5f * (sl->box[3 + k] - sl->box[k]); }
++            for (int r = 0; r < 3; r++) {
++                float wc = d->m[4 * r + 3], we = 0;
++                for (int k = 0; k < 3; k++) { wc += d->m[4 * r + k] * c[k]; we += fabsf(d->m[4 * r + k]) * e[k]; }
++                o[r] = wc - we; o[3 + r] = wc + we;
++                if (o[r] < sc[r]) sc[r] = o[r];
++                if (o[3 + r] > sc[3 + r]) sc[3 + r] = o[3 + r];
++            }
++        }
++        pthread_mutex_unlock(&rt_mu);
++        #define AREA(x) (2.0 * ((double)((x)[3] - (x)[0]) * ((x)[4] - (x)[1]) + (double)((x)[4] - (x)[1]) * ((x)[5] - (x)[2]) + (double)((x)[5] - (x)[2]) * ((x)[3] - (x)[0])))
++        #define DIAG(x) sqrt((double)((x)[3] - (x)[0]) * ((x)[3] - (x)[0]) + (double)((x)[4] - (x)[1]) * ((x)[4] - (x)[1]) + (double)((x)[5] - (x)[2]) * ((x)[5] - (x)[2]))
++        double sa = nw ? AREA(sc) : 0, sd = nw ? DIAG(sc) : 0, sum = 0, largest = 0;
++        for (uint32_t i = 0; i < nw; i++) {
++            const float *o = wb + 6 * i;
++            double dg = DIAG(o);
++            sum += AREA(o);
++            if (dg > largest) largest = dg;
++            if (sd > 0 && dg > 0.25 * sd) {
++                quarter++;
++                if (said++ < 20) RN_LOG("rt: instance check: an instance of %u is %.2f of the scene's size (%.4g of %.4g), at %.4g %.4g %.4g\n",
++                                        n, dg / sd, dg, sd, 0.5 * (o[0] + o[3]), 0.5 * (o[1] + o[4]), 0.5 * (o[2] + o[5]));
++            }
++        }
++        free(wb);
++        pthread_mutex_lock(&rt_i_mu);
++        rt_i.samples++; rt_i.inst += n; rt_i.hidden += hidden; rt_i.nos += nos; rt_i.badm += badm; rt_i.unknown += unknown;
++        rt_i.old += old; rt_i.quarter += quarter; rt_i.overlap += sa > 0 ? sum / sa : 0; rt_i.scene += sd; rt_i.largest += largest;
++        pthread_mutex_unlock(&rt_i_mu);
++        busy = false;
++    }];
++    return b.gpuAddress;
++}
++
+ // vkCmdBuildAccelerationStructuresKHR(cmd, infoCount, pInfos, ppBuildRangeInfos)
+ // ---------------- compaction ----------------
+ // Metal builds a structure into the worst-case size and can copy it into a smaller one once the GPU has measured it.
+@@ -874,7 +997,6 @@
+     }
+     cq[(cq_head + cq_n++) % cq_cap] = (CQ){s->va, rn_now(), s->gen};
+ }
+-static RtSlot *slot_find(uint64_t va) { for (RtSlot *s = slot_map[slot_hash(va)]; s; s = s->next) if (s->va == va) return s; return NULL; }
+ // in a structure encoder of cb, before anything else is encoded there: true if it encoded something
+ static bool compact_step(AsEnc e, void *cb) {
+     static int off = -1; if (off < 0) off = getenv("RT_RN_RT_NOCOMPACT") != NULL;
+@@ -997,6 +1119,8 @@
+         rn_bind_buffer((__bridge void *)ce, NULL, RN_COMP, refs, 0, 4);
+         rn_bind_buffer((__bridge void *)ce, NULL, RN_COMP, ring, gpu - ring.gpuAddress, 7);
+         rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, &nown, 4, 8);
++        uint64_t dbg[2] = {rt_inst_sample(cb, cnt), RT_I_CAP};
++        rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, dbg, 16, 9);
+         [ce dispatchThreads:MTLSizeMake(cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+     }
+     if (ce) { rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding]; }
+@@ -1132,6 +1256,7 @@
+     if (from && slot_reserve(D, from.size, true)) {
+         to = RN_OBJ(id<MTLAccelerationStructure>, D->mtl);
+         D->shape = S->shape; D->need = S->need;
++        D->has_box = S->has_box; memcpy(D->box, S->box, sizeof D->box);
+         slot_built(D, cmd->mtl);
+         D->gen++; D->cstate = 0; D->upd = S->upd;
+         if (dh->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR && !D->upd) compact_queue(D);
+@@ -1235,6 +1360,11 @@
+         // wrote what the hit shaders read)
+         // (timed: the trace in an encoder of its own)
+         bool timed = rt_time_on();
++        if (timed) {   // (a second without traces: a loading screen; builds before it belong to the run of traces before)
++            double now = rt_now();
++            if (rt_last_trace_t > 0 && now - rt_last_trace_t > 1.0) rt_level_prev_end = rt_last_trace_t;
++            rt_last_trace_t = now;
++        }
+         if ((cmd->enc || cmd->pend_rp) && (timed || cmd->enc_kind != RN_ENC_COMPUTE)) rn_enc_end(cmd);
+         if (!cmd->enc) {
+             cmd->enc = rt_encoder(cmd->mtl, RN_ENC_COMPUTE, cmd->at, RT_T_TRACE); cmd->enc_kind = RN_ENC_COMPUTE;

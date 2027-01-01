@@ -1,0 +1,104 @@
+diff --git a/src/kosmickrisp/vulkan/kk_instance.c b/src/kosmickrisp/vulkan/kk_instance.c
+index 90abd528..ac665945 100644
+--- a/src/kosmickrisp/vulkan/kk_instance.c
++++ b/src/kosmickrisp/vulkan/kk_instance.c
+@@ -15,7 +15,6 @@
+ 
+ #include "vulkan/wsi/wsi_common.h"
+ 
+-#include "util/build_id.h"
+ #include "util/driconf.h"
+ #include "util/mesa-blake3.h"
+ #include "util/u_debug.h"
+@@ -115,33 +114,16 @@ kk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+    instance->vk.physical_devices.enumerate = kk_enumerate_physical_devices;
+    instance->vk.physical_devices.destroy = kk_physical_device_destroy;
+ 
+-   const struct build_id_note *note =
+-      build_id_find_nhdr_for_addr(kk_CreateInstance);
+-   if (!note) {
+-      result = vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+-                         "Failed to find build-id");
+-      goto fail_init;
+-   }
+-
+-   unsigned build_id_len = build_id_length(note);
+-   if (build_id_len != VK_UUID_SIZE) {
+-      result = vk_errorf(
+-         NULL, VK_ERROR_INITIALIZATION_FAILED,
+-         "build-id size does not match expected size (VK_UUID_SIZE which is 16 bytes)");
+-      goto fail_init;
+-   }
+-
++   static const uint8_t cache_version[VK_UUID_SIZE] = KK_MGT_CACHE_VERSION;
+    static_assert(sizeof(instance->driver_build_sha) == VK_UUID_SIZE,
+                  "UUID size mismatch");
+-   memcpy(instance->driver_build_sha, build_id_data(note), VK_UUID_SIZE);
++   memcpy(instance->driver_build_sha, cache_version, VK_UUID_SIZE);
+ 
+    kk_process_debug_variable();
+ 
+    *pInstance = kk_instance_to_handle(instance);
+    return VK_SUCCESS;
+ 
+-fail_init:
+-   vk_instance_finish(&instance->vk);
+ fail_alloc:
+    vk_free(pAllocator, instance);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_instance.h b/src/kosmickrisp/vulkan/kk_instance.h
+index c77a2e4d..b8ce7414 100644
+--- a/src/kosmickrisp/vulkan/kk_instance.h
++++ b/src/kosmickrisp/vulkan/kk_instance.h
+@@ -13,6 +13,17 @@
+ #include "util/xmlconfig.h"
+ #include "vk_instance.h"
+ 
++#define KK_MGT_CACHE_VERSION                                                   \
++   {0xbf, 0x89, 0xca, 0x5f, 0xad, 0x5c, 0x46, 0x73,                            \
++    0xa5, 0xc3, 0xc5, 0x7b, 0x17, 0xfa, 0x06, 0x49}
++#define KK_MGT_DRIVER_UUID                                                     \
++   {0x28, 0xa9, 0x06, 0xe5, 0xfd, 0x6b, 0x4f, 0xa0,                            \
++    0xbb, 0x87, 0x11, 0xa2, 0xdf, 0xf0, 0x43, 0x11}
++#define KK_MGT_DEVICE_UUID                                                     \
++   {0x76, 0xb1, 0x8f, 0x80, 0x93, 0xd4, 0x47, 0xaa,                            \
++    0xb4, 0x12, 0x6f, 0x81, 0x07, 0x41, 0xc4, 0x04}
++#define KK_MGT_DRIVER_VERSION VK_MAKE_VERSION(26, 3, 3)
++
+ struct kk_instance {
+    struct vk_instance vk;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 94e2f2c8..bf582ae9 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -545,7 +545,7 @@ kk_get_device_properties(
+ 
+    *properties = (struct vk_properties){
+       .apiVersion = kk_get_vk_version(),
+-      .driverVersion = vk_get_driver_version(),
++      .driverVersion = KK_MGT_DRIVER_VERSION,
+       .vendorID =
+          instance->force_vk_vendor != 0 ? instance->force_vk_vendor : 0x106b,
+       .deviceID = 100,
+@@ -947,16 +947,10 @@ kk_get_device_properties(
+           vk_shaderModuleIdentifierAlgorithmUUID,
+           sizeof(properties->shaderModuleIdentifierAlgorithmUUID));
+ 
+-   const struct {
+-      uint64_t registry_id;
+-      uint64_t pad;
+-   } dev_uuid = {
+-      .registry_id = mtl_device_get_registry_id(pdev->mtl_dev_handle),
+-   };
+-   STATIC_ASSERT(sizeof(dev_uuid) == VK_UUID_SIZE);
+-   memcpy(properties->deviceUUID, &dev_uuid, VK_UUID_SIZE);
+-   STATIC_ASSERT(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
+-   memcpy(properties->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
++   static const uint8_t device_uuid[VK_UUID_SIZE] = KK_MGT_DEVICE_UUID;
++   static const uint8_t driver_uuid[VK_UUID_SIZE] = KK_MGT_DRIVER_UUID;
++   memcpy(properties->deviceUUID, device_uuid, VK_UUID_SIZE);
++   memcpy(properties->driverUUID, driver_uuid, VK_UUID_SIZE);
+ 
+    snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "KosmicKrisp");
+    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,

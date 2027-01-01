@@ -1,0 +1,30 @@
+{
+  "id": "hogwarts-legacy",
+  "name": "Hogwarts Legacy",
+  "order": 73,
+  "stores": [
+    {
+      "store": "epic",
+      "id": "fa4240e57a3c46b39f169041b7811293"
+    }
+  ],
+  "exeNames": [
+    "HogwartsLegacy.exe"
+  ],
+  "folderNames": [
+    "HogwartsLegacy",
+    "Hogwarts Legacy"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, on D3DMetal. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings.",
+  "shortNote": "Direct3D 12, with DLSS.",
+  "checkedByDefault": false
+}

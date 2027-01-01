@@ -1,0 +1,44 @@
+From 2c718affd5efa5cf883b47b6f66ec34eb3319eb5 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:49 +0300
+Subject: [PATCH 25/80] main Wine
+ 1027-ms0077-ntdll-a-lock-NtLockFile-takes-at-once-completes-thro
+
+Carried unchanged from our earlier Wine series, patch 1027-ms0077-ntdll-a-lock-NtLockFile-takes-at-once-completes-thro.patch.
+---
+ dlls/ntdll/unix/file.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index bab0e4a1..d01c3f4d 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -6873,7 +6873,6 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+                             IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
+                             LARGE_INTEGER *count, ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive )
+ {
+-    static int warn;
+     unsigned int ret;
+     HANDLE handle;
+     BOOLEAN async;
+@@ -6883,7 +6882,6 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+         FIXME("Unimplemented yet parameter\n");
+         return STATUS_NOT_IMPLEMENTED;
+     }
+-    if (apc_user && !warn++) FIXME("I/O completion on lock not implemented yet\n");
+ 
+     for (;;)
+     {
+@@ -6902,6 +6900,9 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+         if (ret != STATUS_PENDING)
+         {
+             if (!ret && event) NtSetEvent( event, NULL );
++            /* a lock taken at once completes through the file's completion port too (LockFileEx with an
++             * overlapped whose event doesn't opt out), unless the port skips completions on success */
++            if (!ret && apc_user) add_completion( file, (ULONG_PTR)apc_user, STATUS_SUCCESS, 0, FALSE );
+             return ret;
+         }
+         if (async)
+-- 
+2.54.0 (Apple Git-157)
+

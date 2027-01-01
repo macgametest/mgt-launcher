@@ -1,0 +1,23 @@
+Subject: mgt: the code buffers stay MAP_JIT when MGT_FEX_PROTECTED_CODE=0
+
+MGT_FEX_PROTECTED_CODE=0 also turned off HB_FEX_MAPJIT, the thread's write/execute toggle for the code buffers
+that ntdll maps MAP_JIT. Without it the code buffers fall under write-xor-execute: every page new code is written
+into faults to become writable and again to become executable, through ntdll's one memory lock. Games that need the
+code checks off paid that on every compile (Diablo IV: thousands of single-page mappings, a compiling thread taking
+signals). HB_FEX_MAPJIT now stays on with the switch off; the code checks still follow it. ntdll must map the
+buffers MAP_JIT too (Battle.net pack patch 0007): the two go together.
+---
+--- a/FEXCore/include/FEXCore/Utils/MGTEnv.h
++++ b/FEXCore/include/FEXCore/Utils/MGTEnv.h
+@@ -37,6 +37,11 @@
+     {"HB_FEX_SMC_RETIRE_FAULTS", "1"},
+   };
+   if (!ProtectedCodeOn()) {
++    // The code buffers' MAP_JIT is how the emulator keeps its own code on macOS, not a code check: without it every
++    // page it writes code into faults twice (write-xor-execute). It stays on; the ntdll side does the same.
++    if (std::strcmp(Name, "HB_FEX_MAPJIT") == 0) {
++      return "1";
++    }
+     return nullptr;
+   }
+   for (const auto& Setting : Values) {

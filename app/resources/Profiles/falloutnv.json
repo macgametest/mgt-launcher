@@ -1,0 +1,38 @@
+{
+  "id": "falloutnv",
+  "name": "Fallout: New Vegas",
+  "order": 20,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1454587428",
+      "catalogId": "1454587428",
+      "url": "https://www.gog.com/game/fallout_new_vegas_ultimate_edition_game"
+    }
+  ],
+  "exeNames": [
+    "FalloutNV.exe",
+    "FalloutNVLauncher.exe"
+  ],
+  "programs": [{"name": "FalloutNV.exe", "role": "game"}, {"name": "FalloutNVLauncher.exe", "role": "starter"}],
+  "defaultDriver": "mtld3d",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "saveHints": [
+    "Documents/My Games/FalloutNV"
+  ],
+  "status": "untested",
+  "note": "32-bit Direct3D 9. Uses MTLd3D. The game crashes by itself each time it quits (its loading screen's thread uses a screen that is already gone); MGT_DONOTRUN keeps Wine's crash window away, so it just closes. A crash while playing shows no window either. The GOG launcher (settings) is the second exe; the profile starts the game itself.",
+  "checkedByDefault": false,
+  "extras": [],
+  "environment": [
+    {
+      "name": "MGT_DONOTRUN",
+      "value": "winedbg"
+    }
+  ],
+  "folderNames": [
+    "Fallout New Vegas",
+    "Fallout New Vegas Ultimate Edition"
+  ]
+}

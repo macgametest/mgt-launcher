@@ -1,0 +1,106 @@
+Our Mullion patch 0023, written for this driver: no frame is shown while the layer's view is far smaller than the drawable.
+
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -3,6 +3,9 @@
+ #include "Metal.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
++#include "log/log.hpp"
++#include "util_env.hpp"
++#include "util_string.hpp"
+ #include "util_likely.hpp"
+ 
+ 
+@@ -14,6 +17,7 @@
+     lib_(lib),
+     sample_count_(sample_count) {
+   layer_.getProps(layer_props_);
++  view_scale_ = layer_props_.contents_scale > 0 ? layer_props_.contents_scale : 1.0;
+   layer_props_.device = device;
+   layer_props_.opaque = true;
+   layer_props_.display_sync_enabled = false;
+@@ -162,13 +166,38 @@
+   return {metadata, ++frame_requested_, this};
+ }
+ 
++// MGT: a window gets its size before its view does (the view is the Mac's main thread's to move), so a program that
++// sizes its window right before a frame hands the system a frame for a view still as small as the window was. Nothing
++// of it could be seen; and what the system draws over a frame is scaled by drawable over view: the Metal performance
++// HUD then asks for a texture wider than Metal allows and aborts the process (view 1 point, drawable 2560 pixels: width
++// 896000). Such a frame takes no drawable, as when the layer has none to give (below). 1/16 is far from any use: a
++// small swap chain in a small window is 1/1. DXMT_PRESENT_ANY_VIEW=1 shows every frame as before.
++bool
++Presenter::viewShows() {
++  static const bool any_view = env::getEnvVar("DXMT_PRESENT_ANY_VIEW") == "1";
++  if (any_view)
++    return true;
++  WMTLayerProps props{};
++  layer_.getProps(props);
++  double width = props.drawable_width, height = props.drawable_height;
++  bool shows = props.bounds_width * view_scale_ * 16 >= width && props.bounds_height * view_scale_ * 16 >= height;
++  if (shows == view_too_small_) {
++    view_too_small_ = !shows;
++    Logger::info(str::format(
++        shows ? "Frames are shown again: the view is " : "No frame is shown while the view is ", props.bounds_width, "x",
++        props.bounds_height, " points and the drawable ", width, "x", height
++    ));
++  }
++  return shows;
++}
++
+ WMT::MetalDrawable
+ Presenter::encodeCommands(
+     WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
+     std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+ ) {
+-  auto drawable = layer_.nextDrawable();
++  auto drawable = viewShows() ? layer_.nextDrawable() : WMT::MetalDrawable{};
+ 
+   // Alloy: a window that is hidden, minimised or on another Space gets no drawable (nextDrawable gives up after
+   // its wait and returns nothing). The pass below was then made with no target at all and "presented" nothing:
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -76,6 +76,9 @@
+   );
+ 
+ private:
++  // MGT: whether a frame of the layer's drawable size can be shown: not while its view is under 1/16 of it
++  bool viewShows();
++
+   void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
+ 
+   WMT::Device device_;
+@@ -101,6 +104,8 @@
+   WMT::Reference<WMT::RenderPipelineState> present_blit_;
+   WMT::Reference<WMT::RenderPipelineState> present_scale_;
+   std::atomic_flag pso_valid = 0;
++  double view_scale_ = 1.0;      // MGT: the view's pixels per point, without the upscaling factor
++  bool view_too_small_ = false;  // MGT: the last frame was held back for it (viewShows)
+   uint64_t frame_requested_ = 0;
+   CpuFence frame_presented_ = 0;
+ };
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1650,6 +1650,8 @@
+   props->drawable_height = layer.drawableSize.height;
+   props->drawable_width = layer.drawableSize.width;
+   props->pixel_format = layer.pixelFormat;
++  props->bounds_width = layer.bounds.size.width;
++  props->bounds_height = layer.bounds.size.height;
+   return STATUS_SUCCESS;
+ }
+ 
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1773,6 +1773,9 @@
+   bool display_sync_enabled;
+   bool framebuffer_only;
+   enum WMTPixelFormat pixel_format;
++  // MGT: the layer's size in points; read by getProps, not set
++  double bounds_width;
++  double bounds_height;
+ };
+ 
+ WINEMETAL_API void MetalLayer_setProps(obj_handle_t layer, const struct WMTLayerProps *props);

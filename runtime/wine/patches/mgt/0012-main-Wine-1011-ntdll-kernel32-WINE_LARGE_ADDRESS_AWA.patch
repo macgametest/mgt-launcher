@@ -1,0 +1,90 @@
+From 82ecb531c601736a731f105e8a51cd02efb5dfc1 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:05 +0300
+Subject: [PATCH 12/80] main Wine 1011-ntdll-kernel32-WINE_LARGE_ADDRESS_AWARE
+
+Carried unchanged from our earlier Wine series, patch 1011-ntdll-kernel32-WINE_LARGE_ADDRESS_AWARE.patch.
+---
+ dlls/kernel32/heap.c      | 14 ++++++++++++--
+ dlls/ntdll/unix/virtual.c | 15 +++++++++++++--
+ 2 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/kernel32/heap.c b/dlls/kernel32/heap.c
+index 1ec2f5cc..738dc433 100644
+--- a/dlls/kernel32/heap.c
++++ b/dlls/kernel32/heap.c
+@@ -410,6 +410,15 @@ SIZE_T WINAPI LocalSize( HLOCAL handle )
+ }
+ 
+ 
++/* WINE_LARGE_ADDRESS_AWARE=1: the launch asked for a large address space without the exe's flag */
++static BOOL large_address_aware_env(void)
++{
++    char value[8];
++    DWORD len = GetEnvironmentVariableA( "WINE_LARGE_ADDRESS_AWARE", value, sizeof(value) );
++
++    return len && len < sizeof(value) && atoi( value );
++}
++
+ /***********************************************************************
+  *           GlobalMemoryStatus   (KERNEL32.@)
+  * Provides information about the status of the memory, so apps can tell
+@@ -461,9 +470,10 @@ VOID WINAPI GlobalMemoryStatus( LPMEMORYSTATUS lpBuffer )
+         lpBuffer->dwAvailVirtual = min( memstatus.ullAvailVirtual, MAXDWORD );
+     }
+ 
+-    /* values are limited to 2Gb unless the app has the IMAGE_FILE_LARGE_ADDRESS_AWARE flag */
++    /* values are limited to 2Gb unless the app has the IMAGE_FILE_LARGE_ADDRESS_AWARE flag, or runs with
++     * WINE_LARGE_ADDRESS_AWARE=1 (ntdll gives it the 4Gb address space then) */
+     /* page file sizes are not limited (Adobe Illustrator 8 depends on this) */
+-    if (!(nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE))
++    if (!(nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) && !large_address_aware_env())
+     {
+         if (lpBuffer->dwTotalPhys > MAXLONG) lpBuffer->dwTotalPhys = MAXLONG;
+         if (lpBuffer->dwAvailPhys > MAXLONG) lpBuffer->dwAvailPhys = MAXLONG;
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index bbcbef48..77b7591a 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3949,9 +3949,20 @@ static struct thread_data *init_thread_data( void *ptr )
+     return data;
+ }
+ 
++/* the exe's large address aware flag, or WINE_LARGE_ADDRESS_AWARE=1 for one launch (32-bit games without it) */
++static BOOL is_large_address_aware(void)
++{
++    const char *env = getenv( "WINE_LARGE_ADDRESS_AWARE" );
++
++    if (main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) return TRUE;
++    return env && atoi( env );
++}
++
+ /* enable use of a large address space when allowed by the application */
+ static void set_large_address_space(void)
+ {
++    BOOL large = is_large_address_aware();
++
+     if (is_machine_64bit( main_image_info.Machine )) return;
+ 
+     if (main_image_info.Machine == IMAGE_FILE_MACHINE_I386)
+@@ -3966,7 +3977,7 @@ static void set_large_address_space(void)
+ 
+     if (is_win64)
+     {
+-        if (main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE)
++        if (large)
+         {
+             user_space_wow_limit = limit_4g - 1;
+             /* block a bit of top memory: some apps break if the entire high 2G is available */
+@@ -3978,7 +3989,7 @@ static void set_large_address_space(void)
+             set_mem_area_state( (void *)0x7fff0000, 0x10000, AREA_BLOCKED );
+         }
+     }
+-    else if (!(main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE))
++    else if (!large)
+     {
+         reserve_area( (void *)limit_2g, host_addr_space_limit );
+         return;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MGT Launcher Help</title>
+<style>
+  :root { --bg: #ffffff; --fg: #1d1d1f; --muted: #6e6e73; --accent: #ff5e21; --card: #f5f5f7; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #131315; --fg: #f2f2f2; --muted: #a1a1a6; --card: #1d1d21; }
+  }
+  body { background: var(--bg); color: var(--fg); font: 15px/1.55 -apple-system, BlinkMacSystemFont, sans-serif;
+         max-width: 760px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 28px; margin-bottom: 4px; }
+  h2 { font-size: 18px; margin-top: 32px; border-bottom: 2px solid var(--accent); padding-bottom: 4px; }
+  p.lead { color: var(--muted); margin-top: 0; }
+  code { background: var(--card); padding: 1px 5px; border-radius: 4px; }
+  li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<h1>MGT Launcher Help</h1>
+<p class="lead">Play Windows games you own on your Mac with Apple silicon. MGT Launcher includes no games.</p>
+
+<h2>Adding games</h2>
+<ul>
+  <li><b>Game Profiles</b>: MGT Launcher ships profiles for a few games. Check one to show its tile in the library, then choose Install… on the tile: Install from GOG or Epic (you sign in only then, if needed), or Import from Folder… for a copy already on disk.</li>
+  <li><b>From a Store</b>: sign in to GOG, Epic Games, Amazon Games or Xbox in Settings &gt; Accounts, then install a game you own. Ubisoft Connect, Rockstar Games, the EA app and Battle.net are experimental.</li>
+  <li><b>Import from Heroic</b>: games Heroic already installed are added in place; nothing is copied.</li>
+  <li><b>From a Folder</b>: choose any Windows <code>.exe</code>.</li>
+</ul>
+
+<h2>Graphics</h2>
+<p><b>Automatic</b> picks the graphics for each game and is the best start. If a game doesn't start or doesn't look right, choose another option in the game window's Graphics menu: each option says which kind of game it is for (DirectX 8 to 12, OpenGL or Vulkan). Some options are made for one game and are offered only for it. <b>Custom</b> uses a graphics driver file of your own.</p>
+<p>64-bit games also have a <b>Translator</b> menu (macOS 26.4 or later): what runs the game's Windows code, Apple's CrossArchitecture or FEX. Automatic is the best start here too. If a game crashes or doesn't start, try the other one.</p>
+<p>If a game quits quickly with errors, MGT Launcher says so in the main window and in the game's log.</p>
+
+<h2>Detroit: Become Human</h2>
+<p>The first start prepares the game's graphics (shaders) once: a black screen with a countdown for about 5 minutes, then a progress bar. In total about 25 minutes on a fast Mac and about an hour on a smaller one. Please let it finish.</p>
+<p>MGT Launcher saves the prepared graphics next to the game (about 3 GB), so later starts are quick. For that your Mac needs Xcode (free on the Mac App Store) and Apple's Metal Toolchain, which MGT Launcher can download for you. Without them the game still works, but every start repeats part of the preparation. Shader Cache Fix… in the game window shows what is installed.</p>
+
+<h2>Saves</h2>
+<p>Games keep their saves in a Windows setup. By default 64-bit games share one and 32-bit games another; in the game window, Advanced &gt; Windows setup can give a game its own, named after the game in Finder. Back Up Now in the game window saves a copy (the last 5 are kept), and Restore brings one back.</p>
+
+<h2>Hi Res Display</h2>
+<p>Advanced &gt; Hi Res Display lets one game use the display's full resolution, such as 3840 × 2160 on a 4K display. It costs GPU time, and text in the game may look smaller. It applies to that game only.</p>
+
+<h2>Updating store games</h2>
+<p>Games installed from GOG or Epic have Update from GOG (or Epic) and Verify and Repair Files in their menus. Updates download only what changed, in the game's own folder. You need to be signed in to that store in Settings &gt; Accounts.</p>
+
+<h2>Windows setups and installers</h2>
+<p>Run an Installer… (Advanced) runs an .exe, .msi or .bat in the game's Windows setup, for example a runtime the game needs. In a shared setup it asks first, because other games use it too, and can give the game its own setup instead. Settings &gt; General &gt; Windows setups lists the setups with their size. Each has an Open menu (C drive, Finder); the shared setups can be updated or rebuilt there, and Manage… lists the separate setups, which can be moved to the Trash.</p>
+
+<h2>Removing a game</h2>
+<p>Remove from Library… always removes the game from the library and leaves its files. You can also choose to uninstall a game MGT Launcher installed from GOG or Epic, and to move the game's own Windows setup to the Trash, with its saves. Both go to the Trash, so you can put them back until you empty it.</p>
+
+<h2>Logs</h2>
+<p>Show Log opens one log per game launch. Logs are kept in <code>~/Library/Application Support/MGT Launcher/Logs</code>. Use Help &gt; Report a Problem… to collect them.</p>
+</body>
+</html>

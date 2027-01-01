@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: a thread made without the loader's start can run x64 code
+
+A thread made with THREAD_CREATE_FLAGS_SKIP_LOADER_INIT left the loader before its translator data was made. Its first
+x64 instruction then crashed. The data is made for it too.
+---
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4462,7 +4462,13 @@ void loader_init( CONTEXT *context, void **entry )
+ 
+     if (process_detaching) NtTerminateThread( GetCurrentThread(), 0 );
+ 
+-    if (NtCurrentTeb()->SkipLoaderInit) return;
++    if (NtCurrentTeb()->SkipLoaderInit)
++    {
++#ifdef __arm64ec__
++        if (imports_fixup_done) arm64ec_thread_init();
++#endif
++        return;
++    }
+ 
+     RtlEnterCriticalSection( &loader_section );
+ 

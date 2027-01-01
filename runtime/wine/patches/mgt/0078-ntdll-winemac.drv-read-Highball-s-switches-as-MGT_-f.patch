@@ -1,0 +1,74 @@
+Subject: 0078-ntdll-winemac.drv-read-Highball-s-switches-as-MGT_-f.patch
+
+0078-ntdll-winemac.drv-read-Highball-s-switches-as-MGT_-f.patch
+
+Decision: reworked (only the parts that stand on 11.23 with this branch: the mgt_hb_getenv helper in unix_private.h and the MGT_METAL_SHADER_CACHE reading in winemac.drv. The renames in unix/loader.c (NO_4K_PAGES, base 0005), unix/signal_arm64.c (DIRECT_CONTINUE) and unix/virtual.c (FEX_MAPJIT, both base 0032) belong to patches carried by the other branch and follow when they are merged)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 331a39f2747570b38c665347d9f63eb44aea0e0d..e3563b9a852a47c43621f98afe9a3f9ed415dbb3 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -23,6 +23,8 @@
+ 
+ #include <pthread.h>
+ #include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include "unixlib.h"
+ #include "wine/unixlib.h"
+ #include "wine/server.h"
+@@ -58,6 +60,18 @@ static const BOOL is_win64 = (sizeof(void *) > sizeof(int));
+ static const ULONG_PTR limit_2g = (ULONG_PTR)1 << 31;
+ static const ULONG_PTR limit_4g = (ULONG_PTR)((ULONGLONG)1 << 32);
+ 
++/* MGT: our own names for switches that came with Highball's patches (owner, 2026-11-25). MGT_<name> is read first;
++ * the old HB_<name> still works for one release. */
++static inline const char *mgt_hb_getenv( const char *name )
++{
++    char ours[96], old[96];
++    const char *value;
++    snprintf( ours, sizeof(ours), "MGT_%s", name );
++    if ((value = getenv( ours ))) return value;
++    snprintf( old, sizeof(old), "HB_%s", name );
++    return getenv( old );
++}
++
+ static inline BOOL is_machine_64bit( WORD machine )
+ {
+     return (machine == IMAGE_FILE_MACHINE_AMD64 || machine == IMAGE_FILE_MACHINE_ARM64);
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index fdcfeab09540df04f50ea47fe8b5874041d60f33..22b8b142740e1ad3d99f7d20593accbff77c13c2 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -32,6 +32,20 @@
+ #include <dlfcn.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++/* MGT: our own names for switches that came with Highball's patches (owner, 2026-11-25). MGT_<name> is read first;
++ * the old HB_<name> still works for one release. */
++static inline const char *mgt_hb_getenv( const char *name )
++{
++    char ours[96], old[96];
++    const char *value;
++    snprintf( ours, sizeof(ours), "MGT_%s", name );
++    if ((value = getenv( ours ))) return value;
++    snprintf( old, sizeof(old), "HB_%s", name );
++    return getenv( old );
++}
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
+ 
+@@ -427,7 +441,7 @@ static void load_strings(struct localized_string *str)
+ static void set_metal_shader_cache_path(void)
+ {
+     void (*set_path)(CFStringRef) = dlsym(RTLD_DEFAULT, "MTLSetShaderCachePath");
+-    const char *env = getenv("HB_METAL_SHADER_CACHE");
++    const char *env = mgt_hb_getenv("METAL_SHADER_CACHE");
+     char base[PATH_MAX], path[PATH_MAX], *p;
+     CFStringRef str;
+     size_t len;

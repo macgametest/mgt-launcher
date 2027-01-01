@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Fri, 18 Dec 2026 22:30:00 +0300
+Subject: [PATCH] mgt winhttp: a WebSocket upgrade sends Connection: Upgrade
+
+A program may set its own Connection header before it asks for a WebSocket upgrade (WinHttpSetOption with
+WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET). send_request added "Connection: Upgrade" only when no Connection header was there
+(WINHTTP_ADDREQ_FLAG_ADD_IF_NEW), so the program's value went out instead, and a server answers such a handshake with
+400. Windows sends "Connection: Upgrade". DOOM Eternal sets "Connection: close", and Xbox Live's real-time activity
+service (what its online sessions use) refused every connection.
+
+Connection is now added with ADD | REPLACE. Programs that set no Connection header see no change.
+
+---
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -2497,7 +2497,9 @@
+     {
+         request->websocket_send_buffer_size = request->websocket_set_send_buffer_size;
+         process_header( request, L"Upgrade", L"websocket", WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, TRUE );
+-        process_header( request, L"Connection", L"Upgrade", WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, TRUE );
++        /* MGT: Windows sends "Connection: Upgrade" for a WebSocket upgrade even when the program set its own
++         * Connection header (DOOM Eternal adds "Connection: close"; Xbox's rta.xboxlive.com then answers 400). */
++        process_header( request, L"Connection", L"Upgrade", WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE, TRUE );
+         process_header( request, L"Sec-WebSocket-Version", L"13", WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, TRUE );
+         if ((ret = add_websocket_key_header( request ))) goto end;
+     }
+-- 
+2.50.1
+

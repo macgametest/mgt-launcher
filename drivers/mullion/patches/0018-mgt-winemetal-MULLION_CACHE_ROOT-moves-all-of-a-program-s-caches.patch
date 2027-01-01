@@ -1,0 +1,45 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: winemetal: MULLION_CACHE_ROOT moves all of a program's caches
+
+A program has three caches: the shader store, the pipeline archives and Metal's own cache. MULLION_SHADER_CACHE_PATH
+moves the first two only, without the program's name. Metal's is moved by Mullion's own call, which also removes the
+working folders Metal leaves there, so MULLION_USE_DEFAULT_METAL_CACHE=1 loses that cleaning. All three relative paths
+("mullion/<exe>/...") go through resolve_cache_dir. MULLION_CACHE_ROOT, an absolute folder, takes the place of the
+user's cache folder there. The program's folder, the cleaning and the limit of Metal's caches stay as they are. Without
+it nothing changes. Where the files are doesn't change what is in them.
+Upstream's main of 2026-12-01 (3bc6c85) has no such setting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index 29fde548cbc1ff546b60cee5d6306072c6a2e864..f9593506a5053de11f9b2a95afbc31d867446071 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -66,14 +66,23 @@ reader_close(struct reader_connection connection) {
+ NSString *
+ resolve_cache_dir(NSString *path, bool path_is_file) {
+   if (![path hasPrefix:@"/"]) {
++    // MGT: MULLION_CACHE_ROOT, an absolute folder, in place of the user's cache folder: the shader store, the pipeline
++    // archives and Metal's own cache ("mullion/<exe>/...") go there together, with the cleaning of Metal's folders
++    const char *root = getenv("MULLION_CACHE_ROOT");
+     char buf[PATH_MAX];
+-    size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
+ 
+-    if (!len) {
+-      return nil;
++    if (!root || root[0] != '/') {
++      size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
++
++      if (!len) {
++        return nil;
++      }
++      root = buf;
+     }
+ 
+-    NSString *base = [NSString stringWithUTF8String:buf];
++    NSString *base = [NSString stringWithUTF8String:root];
++    if (!base)
++      return nil;
+     path = [base stringByAppendingPathComponent:path];
+   }
+   [[NSFileManager defaultManager] createDirectoryAtPath:path_is_file ? [path stringByDeletingLastPathComponent] : path

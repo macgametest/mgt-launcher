@@ -1,0 +1,133 @@
+kiln (on patches/0030): the shader binding table's memory, and two measuring lines.
+- rn_resource.m: the sparse buffer with usage SHADER_BINDING_TABLE gets pages of our own where the engine binds, as the
+  other sparse buffers on Metal 4. It was made whole at the first bind: 512 MB in the Great Circle, which binds 1 MB. Its
+  hit group offsets (up to about 100,000) lie outside the bound pages, so the trace kernel can read there: such reads
+  give 0 and no GPU error on an M5 Pro and an M4 (measured with a small test program). RT_RN_SBT_WHOLE=1: whole.
+- rn_rt.m: how much of the build guard's 256 MB ring is taken and held by command buffers not finished (counted only).
+- rn_mtl.m, rn_mtl.h: what the live command buffers' allocators hold (counted only).
+
+--- a/src/render/rn_mtl.h	2026-12-22 16:34:48
++++ b/src/render/rn_mtl.h	2026-12-22 16:34:48
+@@ -35,6 +35,7 @@
+ extern void (*rn_cbw_finished)(void *cb, NSError *err);
+ extern void (*rn_cbw_dropped)(void *cb);
+ void **rn_cb_watch(void *cb);
++void rn_mtl_held(uint64_t out[3]);    // Bytes the live allocators hold: not submitted, in flight, the most of both
+ void rn_mtl_stats(uint64_t out[6]);   // Allocators and command buffers, for the memory line
+ // encoders (+1). kind: RN_ENC_*. at: three argument tables (vertex, fragment, compute) bound to the encoder on Metal 4,
+ // made on first use (NULL: the calling thread's spare set, for encoders that open and end in one place)
+--- a/src/render/rn_mtl.m	2026-12-22 16:34:48
++++ b/src/render/rn_mtl.m	2026-12-22 16:34:48
+@@ -160,6 +160,7 @@
+     uint64_t cseq;   // Its place in commit order (0: not committed)
+     int q;           // 0 the game's queue, 1 the present's
+     void *watch;     // The hang watch's record of it
++    uint64_t held;   // Its allocator's memory, as last read (made; ended)
+ }
+ @end
+ @implementation RnCB4
+@@ -193,6 +194,12 @@
+ // some long before it submits them: a level load, a stalled frame).
+ static pthread_mutex_t live_mu = PTHREAD_MUTEX_INITIALIZER;
+ static uint64_t live[1024], live_next = 1; static uint32_t nlive;
++// For the memory line: what the live command buffers' allocators hold, those recording or not
++// submitted and those in flight. An allocator is read only by the thread that has it: as it is taken from the pool and
++// when its command buffer is ended, so a recording one counts with what it held when it was taken.
++static _Atomic uint64_t held_rec, held_flight, held_most;
++static void held_peak(void) { uint64_t h = held_rec + held_flight, m = held_most; while (h > m && !atomic_compare_exchange_weak(&held_most, &m, h)) {} }
++void rn_mtl_held(uint64_t out[3]) { out[0] = held_rec; out[1] = held_flight; out[2] = held_most; }
+ static uint64_t live_add(void) {
+     pthread_mutex_lock(&live_mu);
+     uint64_t s = live_next++; if (nlive < 1024) live[nlive++] = s;
+@@ -276,6 +283,7 @@
+     w->alloc = pool_take(&free_alloc); if (!w->alloc) { w->alloc = [dev() newCommandAllocator]; n_alloc_made++; }
+     w->cb = pool_take(&free_cb); if (!w->cb) { w->cb = [dev() newCommandBuffer]; n_cb_made++; }
+     w->done = [NSMutableArray new];
++    w->held = w->alloc.allocatedSize; held_rec += w->held; held_peak();
+     w->serial = live_add();
+     pthread_mutex_lock(&live_mu); if (nrec < 1024) { rec_s[nrec] = w->serial; rec_t[nrec] = rn_now(); nrec++; } pthread_mutex_unlock(&live_mu);
+     [w->cb beginCommandBufferWithAllocator:w->alloc];
+@@ -304,6 +312,7 @@
+     for (uint32_t i = 0; i < nrec; i++) if (rec_s[i] == serial) { rec_s[i] = rec_s[--nrec]; rec_t[i] = rec_t[nrec]; break; }
+ }
+ static void recycle(RnCB4 *w) {
++    if (w->cseq) held_flight -= w->held; else held_rec -= w->held;
+     live_remove(w->serial);
+     pthread_mutex_lock(&live_mu);
+     if (w->cseq) { for (uint32_t i = 0; i < nflight; i++) if (flight[i] == w->cseq) { flight[i] = flight[--nflight]; break; } }
+@@ -363,6 +372,7 @@
+     pthread_mutex_unlock(&live_mu);
+     if (rn_cbw_commit) rn_cbw_commit((__bridge void *)w);   // (before it is ended: the watch's last mark; it has its number and queue)
+     [w->cb endCommandBuffer];
++    { uint64_t h = w->alloc.allocatedSize; held_rec -= w->held; w->held = h; held_flight += h; held_peak(); }
+     MTL4CommitOptions *o = [MTL4CommitOptions new];
+     NSArray<Done> *hs = w->done;
+     int q = w->q; uint64_t cseq = w->cseq;
+--- a/src/render/rn_resource.m	2026-12-22 16:34:48
++++ b/src/render/rn_resource.m	2026-12-22 16:34:48
+@@ -225,7 +225,13 @@
+         // the engine's first bind into it (rn_buffer_back). The shader binding table (512 MB, made with ray tracing
+         // off too and then never bound into) is only read through its address and written after a bind: its Metal
+         // buffer is not even made before one of those.
+-        bool later = !mb && (ci->usage & VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR);
++        // On Metal 4 it goes the way of the other sparse buffers, pages of our own mapped where the
++        // engine binds (the Great Circle binds 1 MB of 512). A placement sparse buffer with nothing mapped costs address
++        // space only, and the trace kernel's reads outside the mapped pages (the records of hit group offsets the game
++        // gave nothing) read 0, no record, as the whole buffer's untouched memory did: measured on an M5 Pro and an M4.
++        // RT_RN_SBT_WHOLE=1 (this buffer) or RT_RN_SPARSE_WHOLE=1 (all): whole, as before.
++        bool later = !mb && (ci->usage & VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR) &&
++                     !(rn_m4 && rn_mtl_queue4() && !getenv("RT_RN_SBT_WHOLE") && !getenv("RT_RN_SPARSE_WHOLE"));
+         if (!mb && !later && rn_m4 && rn_mtl_queue4() && !getenv("RT_RN_SPARSE_WHOLE")) {   // pages of our own under the engine's binds
+             mb = [dev newBufferWithLength:(ci->size + RN_SPARSE_PAGE - 1) & ~(uint64_t)(RN_SPARSE_PAGE - 1) options:o placementSparsePageSize:MTLSparsePageSize64];
+             if (mb) {
+--- a/src/render/rn_rt.m	2026-12-22 16:34:48
++++ b/src/render/rn_rt.m	2026-12-22 16:34:48
+@@ -1476,6 +1476,15 @@
+ #define RT_GUARD_RING (256ull << 20)
+ static id<MTLBuffer> rt_guard_ring, rt_guard_count;
+ static uint64_t rt_guard_head;
++// How much of the ring is in use (counted, nothing decided by it): bytes taken in all, held by
++// command buffers not finished (recording ones too), the most of that; geometries too large for the ring. The count of a
++// command buffer goes with the block it was given: run, or dropped with it.
++static _Atomic uint64_t rt_guard_taken, rt_guard_held, rt_guard_most, rt_guard_large;
++@interface RtGuardUse : NSObject { @public uint64_t bytes; } @end
++@implementation RtGuardUse
++- (void)dealloc { rt_guard_held -= bytes; }
++@end
++void rn_rt_guard_use(uint64_t out[5]) { out[0] = RT_GUARD_RING; out[1] = rt_guard_taken; out[2] = rt_guard_held; out[3] = rt_guard_most; out[4] = rt_guard_large; }
+ static pthread_mutex_t rt_guard_mu = PTHREAD_MUTEX_INITIALIZER;
+ static id<MTLComputePipelineState> rt_guard_pso(void) {
+     static id<MTLComputePipelineState> p; static dispatch_once_t once;
+@@ -1508,7 +1517,7 @@
+     uint32_t total = 0; for (uint32_t i = 0; i < n; i++) if (bi[i].type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) total += bi[i].geometryCount;
+     if (!total) return NULL;
+     RtGov *gov = calloc(total, sizeof *gov); uint32_t *st = calloc(n, sizeof *st);
+-    id<MTLComputeCommandEncoder> ce = nil; uint32_t at = 0;
++    id<MTLComputeCommandEncoder> ce = nil; uint32_t at = 0; uint64_t mine = 0;
+     for (uint32_t i = 0; i < n; i++) {
+         st[i] = at;
+         if (bi[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) continue;
+@@ -1517,10 +1526,10 @@
+             Geo G = geo_of(ge, 0, &rr[i][g]);
+             if (!G.tris) continue;
+             uint64_t bytes = (uint64_t)G.tris * 36;
+-            if (bytes > RT_GUARD_RING / 4) { static int said; if (said++ < 5) RN_LOG("rt: guard: a geometry of %u triangles is too large for it (built as is)\n", G.tris); continue; }
++            if (bytes > RT_GUARD_RING / 4) { rt_guard_large++; static int said; if (said++ < 5) RN_LOG("rt: guard: a geometry of %u triangles is too large for it (built as is)\n", G.tris); continue; }
+             pthread_mutex_lock(&rt_guard_mu);
+             if (rt_guard_head + bytes > RT_GUARD_RING) rt_guard_head = 0;
+-            uint64_t off = rt_guard_head; rt_guard_head += (bytes + 255) & ~255ull;
++            uint64_t off = rt_guard_head; rt_guard_head += (bytes + 255) & ~255ull; mine += (bytes + 255) & ~255ull;
+             pthread_mutex_unlock(&rt_guard_mu);
+             const VkAccelerationStructureGeometryTrianglesDataKHR *t = &ge->geometry.triangles;
+             RtGuardP p = {G.vb.gpuAddress + G.vo, G.indexed ? G.ib.gpuAddress + G.io : 0, G.stride, check_fmt(t->vertexFormat),
+@@ -1534,7 +1543,9 @@
+         }
+     }
+     if (!ce) { free(gov); free(st); return NULL; }
+-    rn_cb_done(cb, ^(double t0, double t1, NSError *err) { rt_guard_hits_read(); });
++    RtGuardUse *use = [RtGuardUse new]; use->bytes = mine; rt_guard_taken += mine;
++    { uint64_t h = (rt_guard_held += mine), m = rt_guard_most; while (h > m && !atomic_compare_exchange_weak(&rt_guard_most, &m, h)) {} }
++    rn_cb_done(cb, ^(double t0, double t1, NSError *err) { (void)use; rt_guard_hits_read(); });
+     *start = st;
+     return gov;
+ }

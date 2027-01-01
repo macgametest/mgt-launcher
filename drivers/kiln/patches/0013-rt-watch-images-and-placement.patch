@@ -1,0 +1,259 @@
+idtech-metal: the write watch sees images and what is placed where (MGT)
+
+The watch (RT_RN_RT_WATCH=1) did not see writes into images, nor storage texel buffers: Youngblood's bad vertices
+lie in memory no recorded copy, fill, update, query or shader buffer wrote, with bytes that look copied from
+elsewhere. Now every buffer and image bound to memory is noted with its GPU address range (an image in a heap: the
+heap's base, from its first placed buffer or a probe at offset 0, plus the image's offset), when it was bound and
+when destroyed; writes into images (copies into them, image copies, render passes, clears, blits, resolves, storage
+images, the zeroing at bind) are noted over the image's range. For a vertex the guard finds, everything ever placed
+over its bytes is logged. Always: a buffer or image whose Metal size in its heap is larger than the size the engine
+was told is logged. The guard no longer logs a vertex that is not a number (a legal way to hide a triangle; it
+still keeps it out).
+
+diff -ru a/src/render/rn_copy.m b/src/render/rn_copy.m
+--- a/src/render/rn_copy.m	2026-12-08 23:14:16
++++ b/src/render/rn_copy.m	2026-12-08 23:15:17
+@@ -8,6 +8,7 @@
+ void rn_wr_note(uint32_t kind, uint64_t addr, uint64_t len, uint64_t who);   // rn_rt.m: the write watch
+ void rn_wr_past(uint32_t kind, uint64_t off, uint64_t len, uint64_t size, uint64_t who);
+ extern int rn_wr_on;
++void rn_wr_image(uint32_t kind, void *image);
+ static id<MTLBlitCommandEncoder> blit_on(RnCmd *cmd) {
+     if (cmd->enc && cmd->enc_kind == RN_ENC_BLIT) return RN_OBJ(id<MTLBlitCommandEncoder>, cmd->enc);
+     rn_enc_end(cmd);
+@@ -25,6 +26,7 @@
+     @autoreleasepool {
+         id<MTLTexture> s = RN_OBJ(id<MTLTexture>, si->tex), d = RN_OBJ(id<MTLTexture>, di->tex);
+         id<MTLBlitCommandEncoder> b = blit_on(cmd);
++        rn_wr_image(8, di);
+         const VkImageCopy *r = PTR(regions);
+         for (uint32_t i = 0; i < count; i++, r++) {
+             uint32_t sm = r->srcSubresource.mipLevel, dm = r->dstSubresource.mipLevel;
+@@ -86,6 +88,7 @@
+     @autoreleasepool {
+         id<MTLBuffer> s = RN_OBJ(id<MTLBuffer>, bb->mtl);
+         id<MTLTexture> t = RN_OBJ(id<MTLTexture>, im->tex);
++        rn_wr_image(7, im);
+         uint32_t bw, bh, bytes; rn_block_of(t.pixelFormat, &bw, &bh, &bytes);
+         bool is3d = t.textureType == MTLTextureType3D;
+         NSUInteger slices = t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? t.arrayLength * 6 : t.arrayLength;
+diff -ru a/src/render/rn_image.m b/src/render/rn_image.m
+--- a/src/render/rn_image.m	2026-12-08 23:14:16
++++ b/src/render/rn_image.m	2026-12-08 23:15:17
+@@ -60,10 +60,14 @@
+     *(uint64_t *)PTR(A3) = RN_TOKEN(im);
+     RET(VK_SUCCESS);
+ }
++void rn_wr_place(uint32_t kind, void *obj, void *heap, uint64_t addr, uint64_t off, uint64_t size, uint64_t who);   // rn_rt.m: the write watch
++void rn_wr_unplace(void *obj);
++void rn_wr_image(uint32_t kind, void *image);
+ // vkDestroyImage(device, image, alloc)
+ void I_vulkan_1_dll_vkDestroyImage(CPU *c) {
+     RnImage *im = PTR(A1);
+     if (!im) return;
++    rn_wr_unplace(im);
+     extern _Atomic int64_t rn_mem_placed_img, rn_mem_own_tex;
+     if (im->tex) { if (im->mem) rn_mem_placed_img -= im->size; else if (!im->uncounted) rn_mem_own_tex -= im->size; }
+     if (rn_m4) { rn_defer_retire(im->tex); im->tex = NULL; }   // Metal 4 command buffers don't keep it alive
+@@ -89,7 +93,13 @@
+     { extern _Atomic int64_t rn_mem_placed_img, rn_mem_own_tex; if (!im->tex || !im->mem) rn_mem_placed_img += im->size;
+       if (im->tex && !im->mem && !im->uncounted) rn_mem_own_tex -= im->size; im->uncounted = false; }
+     im->tex = RN_RETAIN(t); im->mem = m; im->offset = off;
++    if (t.allocatedSize > im->size) { static int said; if (said++ < 10)
++        RN_LOG("vkBindImageMemory: a %ux%u image (format %u) takes %lu bytes in its heap, the engine was told %llu\n", im->ci.extent.width,
++               im->ci.extent.height, im->format, (unsigned long)t.allocatedSize, (unsigned long long)im->size); }
++    rn_wr_place(1, im, m->heap, 0, off, MAX((uint64_t)t.allocatedSize, im->size),
++                (uint64_t)im->format << 48 | (uint64_t)(im->ci.extent.width & 0xffffff) << 24 | (im->ci.extent.height & 0xffffff));
+     rn_zero_texture(im->tex);
++    rn_wr_image(12, im);
+     RET(VK_SUCCESS);
+ }
+ 
+diff -ru a/src/render/rn_resource.m b/src/render/rn_resource.m
+--- a/src/render/rn_resource.m	2026-12-08 23:14:16
++++ b/src/render/rn_resource.m	2026-12-08 23:15:17
+@@ -209,7 +209,10 @@
+     RET(VK_SUCCESS);
+ }
+ void rn_bda_forget(void *mtl);
++void rn_wr_place(uint32_t kind, void *obj, void *heap, uint64_t addr, uint64_t off, uint64_t size, uint64_t who);   // rn_rt.m
++void rn_wr_unplace(void *obj);
+ void I_vulkan_1_dll_vkDestroyBuffer(CPU *c) { RnBuffer *b = PTR(A1);
++    rn_wr_unplace(b);
+     if (b && b->fake) { pthread_mutex_lock(&sparse_mu); fakes[(b->fake - RN_FAKE_BASE) >> 40] = NULL; pthread_mutex_unlock(&sparse_mu); }
+     if (b && b->placed && b->mtl) rn_mem_placed_buf -= b->size;   // (never through b->mem: it may be freed already)
+     if (b && b->own) {   // (its pages go with it)
+@@ -242,8 +245,12 @@
+         id<MTLBuffer> mb = [RN_OBJ(id<MTLHeap>, m->heap) newBufferWithLength:b->size options:MTLResourceStorageModePrivate offset:off];
+         if (!mb) { RN_LOG("vkBindBufferMemory: placing %llu bytes at %llu failed\n", (unsigned long long)b->size, (unsigned long long)off); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }
+         b->mtl = RN_RETAIN(mb); b->offset = 0; b->heap_off = off; rn_mem_placed_buf += b->size;
++        if (mb.allocatedSize > ((b->size + 255) & ~255ull)) { static int said; if (said++ < 10)
++            RN_LOG("vkBindBufferMemory: a buffer of %llu bytes takes %lu in its heap (more than the engine was told)\n", (unsigned long long)b->size, (unsigned long)mb.allocatedSize); }
++        rn_wr_place(0, b, m->heap, mb.gpuAddress, off, b->size, b->usage);
+     } else {
+         b->mtl = m->buffer; b->offset = off;   // borrowed: the memory owns it
++        rn_wr_place(0, b, NULL, RN_OBJ(id<MTLBuffer>, m->buffer).gpuAddress + off, off, b->size, b->usage);
+     }
+     RET(VK_SUCCESS);
+ }
+diff -ru a/src/render/rn_rt.m b/src/render/rn_rt.m
+--- a/src/render/rn_rt.m	2026-12-08 23:14:16
++++ b/src/render/rn_rt.m	2026-12-08 23:17:52
+@@ -1180,14 +1180,17 @@
+ static RtWr *rt_wr; static uint32_t rt_wr_used; static uint64_t rt_wr_lost; static double rt_wr_t0;
+ static pthread_mutex_t rt_wr_mu = PTHREAD_MUTEX_INITIALIZER;
+ static const char *const rt_wr_kind[] = {"buffer copy", "fill", "update", "image to buffer copy", "query results copy",
+-                                         "shader (draw or dispatch)", "shader (ray tracing)"};
++                                         "shader (draw or dispatch)", "shader (ray tracing)", "buffer to image copy",
++                                         "image to image copy", "render pass", "shader storage image", "clear, blit or resolve",
++                                         "zeroing of a new image", "shader storage texel buffer"};
++#define RT_WR_KINDS 14
+ void rn_wr_note(uint32_t kind, uint64_t addr, uint64_t len, uint64_t who) {
+-    if (!rn_wr_on || !addr || !len || kind > 6) return;
++    if (!rn_wr_on || !addr || !len || kind >= RT_WR_KINDS) return;
+     double now = rt_now();
+     uint64_t h = addr * 0x9E3779B97F4A7C15ull ^ len * 0xC2B2AE3D27D4EB4Full ^ who * 0x165667B19E3779F9ull ^ kind;
+     h ^= h >> 29;
+     pthread_mutex_lock(&rt_wr_mu);
+-    if (!rt_wr) { rt_wr = calloc(RT_WR_N, sizeof *rt_wr); rt_wr_t0 = now; RN_LOG("watch: on (%u writes can be kept)\n", RT_WR_N * 3 / 4); }
++    if (!rt_wr) { rt_wr = calloc(RT_WR_N, sizeof *rt_wr); if (!rt_wr_t0) rt_wr_t0 = now; RN_LOG("watch: on (%u writes can be kept)\n", RT_WR_N * 3 / 4); }
+     bool kept = false;
+     if (rt_wr) for (uint32_t i = 0; i < 64 && !kept; i++) {
+         RtWr *e = &rt_wr[(h + i) & (RT_WR_N - 1)];
+@@ -1206,11 +1209,116 @@
+                        rt_wr_kind[kind], (unsigned long long)off, (unsigned long long)(off + len), (unsigned long long)size,
+                        kind >= 5 ? "shader" : kind == 0 ? "from" : kind == 3 ? "image" : "value", (unsigned long long)who);
+ }
++// who: a shader's hash, a copy's source address, a fill's value; an image: (format << 48 | width << 24 | height)
++static const char *rt_wr_who(uint32_t kind, uint64_t who, char *buf, size_t n) {
++    if (kind == 3 || (kind >= 7 && kind <= 12))
++        snprintf(buf, n, "image of format %llu, %llux%llu", (unsigned long long)(who >> 48), (unsigned long long)(who >> 24 & 0xffffff), (unsigned long long)(who & 0xffffff));
++    else snprintf(buf, n, "%s 0x%llx", kind == 5 || kind == 6 ? "shader" : kind == 0 ? "from" : kind == 13 ? "texel format" : "value", (unsigned long long)who);
++    return buf;
++}
+ static void rt_wr_line(const char *what, const RtWr *e, uint64_t a) {
+-    RN_LOG("watch:   %s: %s, %s 0x%llx: bytes %+lld to %+lld from the vertex, %u times, first at %.1f s, last at %.1f s\n", what,
+-           rt_wr_kind[e->kind], e->kind >= 5 ? "shader" : e->kind == 0 ? "from" : e->kind == 3 ? "image" : "value", (unsigned long long)e->who,
++    char w[96];
++    RN_LOG("watch:   %s: %s, %s: bytes %+lld to %+lld from the vertex, %u times, first at %.1f s, last at %.1f s\n", what,
++           rt_wr_kind[e->kind], rt_wr_who(e->kind, e->who, w, sizeof w),
+            (long long)(e->addr - a), (long long)(e->addr + e->len - a), e->count, e->first - rt_wr_t0, e->last - rt_wr_t0);
+ }
++// ---------------- what the game placed where (the write watch) ----------------
++// Every buffer and image bound to memory, by GPU address range (an image placed in a heap: the heap's base, from a
++// probe buffer placed at its start, plus the image's offset), with when it was bound and destroyed. A bad vertex lists
++// everything ever placed over its bytes: an image there means its writes land in the vertex buffer.
++typedef struct { uint64_t addr, size, who; void *obj; uint32_t kind; double bound, freed; } RtPl;
++static RtPl *rt_pl; static uint32_t rt_pl_n, rt_pl_cap;
++#define RT_PL_H (1u << 21)
++static uint32_t *rt_pl_h;   // obj -> index + 1 of its latest placement (0 empty, ~0u removed)
++typedef struct { void *heap; uint64_t base; } RtHeapBase;
++static RtHeapBase *rt_hb; static uint32_t rt_hb_n, rt_hb_cap;
++static pthread_mutex_t rt_pl_mu = PTHREAD_MUTEX_INITIALIZER;
++static uint32_t *rt_pl_slot(void *obj, bool add) {
++    uint64_t h = (uint64_t)(uintptr_t)obj * 0x9E3779B97F4A7C15ull; h ^= h >> 31;
++    uint32_t *tomb = NULL;
++    for (uint32_t i = 0; i < 128; i++) {
++        uint32_t *s = &rt_pl_h[(h + i) & (RT_PL_H - 1)];
++        if (*s == 0) return add ? (tomb ? tomb : s) : NULL;
++        if (*s == ~0u) { if (!tomb) tomb = s; continue; }
++        if (rt_pl[*s - 1].obj == obj) return s;
++    }
++    return add ? tomb : NULL;
++}
++// a heap's base address (heap: id<MTLHeap>; addr: a buffer's placed at off in it, or 0): the first one decides; later
++// buffers check that buffers sit at base + offset (what an image's address here rests on)
++static uint64_t rt_heap_base(void *heap, uint64_t addr, uint64_t off) {
++    for (uint32_t i = 0; i < rt_hb_n; i++) if (rt_hb[i].heap == heap) {
++        if (addr && addr - off != rt_hb[i].base) {
++            static int said; if (said++ < 3) RN_LOG("watch: a heap's buffers are not at its base + offset (0x%llx, not 0x%llx): images' places are not exact\n",
++                                                 (unsigned long long)(addr - off), (unsigned long long)rt_hb[i].base);
++        }
++        return rt_hb[i].base;
++    }
++    uint64_t base = 0;
++    if (addr) base = addr - off;
++    else @autoreleasepool {
++        id<MTLBuffer> p = [RN_OBJ(id<MTLHeap>, heap) newBufferWithLength:256 options:MTLResourceStorageModePrivate offset:0];
++        base = p ? p.gpuAddress : 0;
++    }
++    if (rt_hb_n == rt_hb_cap) { rt_hb_cap = rt_hb_cap ? rt_hb_cap * 2 : 256; rt_hb = realloc(rt_hb, rt_hb_cap * sizeof *rt_hb); }
++    rt_hb[rt_hb_n++] = (RtHeapBase){heap, base};
++    return base;
++}
++// kind 0 a buffer (addr: its GPU address), 1 an image (placed at off in heap)
++void rn_wr_place(uint32_t kind, void *obj, void *heap, uint64_t addr, uint64_t off, uint64_t size, uint64_t who) {
++    if (!rn_wr_on || !obj || !size) return;
++    double now = rt_now();
++    if (!rt_wr_t0) rt_wr_t0 = now;
++    pthread_mutex_lock(&rt_pl_mu);
++    if (!rt_pl_h) rt_pl_h = calloc(RT_PL_H, sizeof *rt_pl_h);
++    if (heap) {
++        uint64_t base = rt_heap_base(heap, kind == 0 ? addr : 0, off);
++        if (kind == 1) addr = base ? base + off : 0;
++    }
++    if (addr && rt_pl_h && rt_pl_n < (64u << 20) / sizeof *rt_pl) {
++        if (rt_pl_n == rt_pl_cap) { rt_pl_cap = rt_pl_cap ? rt_pl_cap * 2 : 65536; rt_pl = realloc(rt_pl, rt_pl_cap * sizeof *rt_pl); }
++        rt_pl[rt_pl_n++] = (RtPl){addr, size, who, obj, kind, now - rt_wr_t0, -1};
++        uint32_t *s = rt_pl_slot(obj, true);
++        if (s) *s = rt_pl_n;
++    }
++    pthread_mutex_unlock(&rt_pl_mu);
++}
++void rn_wr_unplace(void *obj) {
++    if (!rn_wr_on || !obj || !rt_pl_h) return;
++    double now = rt_now();
++    pthread_mutex_lock(&rt_pl_mu);
++    uint32_t *s = rt_pl_slot(obj, false);
++    if (s) { rt_pl[*s - 1].freed = now - rt_wr_t0; *s = ~0u; }
++    pthread_mutex_unlock(&rt_pl_mu);
++}
++// a write into a placed image (its whole range: which of its bytes is not known here)
++void rn_wr_image(uint32_t kind, void *image) {
++    if (!rn_wr_on || !image || !rt_pl_h) return;
++    uint64_t addr = 0, size = 0, who = 0;
++    pthread_mutex_lock(&rt_pl_mu);
++    uint32_t *s = rt_pl_slot(image, false);
++    if (s) { addr = rt_pl[*s - 1].addr; size = rt_pl[*s - 1].size; who = rt_pl[*s - 1].who; }
++    pthread_mutex_unlock(&rt_pl_mu);
++    if (addr) rn_wr_note(kind, addr, size, who);
++}
++static void rt_pl_report(uint64_t a) {
++    enum { WP = 16 };
++    RtPl p[WP]; uint32_t np = 0, total = 0;
++    pthread_mutex_lock(&rt_pl_mu);
++    for (uint32_t i = rt_pl_n; i-- > 0;) {   // the latest first
++        const RtPl *e = &rt_pl[i];
++        if (e->addr <= a + 11 && e->addr + e->size > a) { total++; if (np < WP) p[np++] = *e; }
++    }
++    pthread_mutex_unlock(&rt_pl_mu);
++    RN_LOG("watch:   placed over its bytes, ever: %u (the latest %u shown)\n", total, np);
++    for (uint32_t i = 0; i < np; i++) {
++        char w[96];
++        if (p[i].kind == 1) rt_wr_who(7, p[i].who, w, sizeof w); else snprintf(w, sizeof w, "usage 0x%llx", (unsigned long long)p[i].who);
++        char fr[32]; if (p[i].freed < 0) snprintf(fr, sizeof fr, "still there"); else snprintf(fr, sizeof fr, "destroyed at %.1f s", p[i].freed);
++        RN_LOG("watch:   placed there: %s (%s): bytes %+lld to %+lld from the vertex, bound at %.1f s, %s\n", p[i].kind ? "an image" : "a buffer", w,
++               (long long)(p[i].addr - a), (long long)(p[i].addr + p[i].size - a), p[i].bound, fr);
++    }
++}
+ // one vertex the guard found: its address, bytes, and the writes noted around it
+ static void rt_wr_report(uint64_t a, const uint32_t *e) {
+     float f[3]; memcpy(f, e + 2, 12);
+@@ -1243,6 +1351,7 @@
+     for (uint32_t i = 0; i < no; i++) rt_wr_line("covered it", &over[i], a);
+     for (uint32_t i = 0; i < nb; i++) rt_wr_line("ended below", &below[i], a);
+     for (uint32_t i = 0; i < na; i++) rt_wr_line("began above", &above[i], a);
++    rt_pl_report(a);
+ }
+ // the guard's hits since the last read (a command buffer with guard passes has completed): each address once
+ static id<MTLBuffer> rt_guard_hits;
+@@ -1297,7 +1406,8 @@
+             else if (p.isz == 4u) ix = reinterpret_cast<device const uint*>(p.ib)[j];
+             v[k] = vtx(p, ix);
+             bool ok = all(isfinite(v[k])) && all(abs(v[k]) <= float3(p.limit));
+-            if (!ok && p.hits != 0) {   // where it is, and its bytes (rt_guard_hits_read)
++            if (!ok && p.hits != 0 && !any(isnan(v[k]))) {   // where it is, and its bytes (rt_guard_hits_read; a vertex not a
++                                                              // number is Vulkan's way to hide a triangle: not logged)
+                 uint h = atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(p.hits), 1u, memory_order_relaxed);
+                 if (h < 256u) {
+                     device uint* e = reinterpret_cast<device uint*>(p.hits) + 4u + 8u * h;

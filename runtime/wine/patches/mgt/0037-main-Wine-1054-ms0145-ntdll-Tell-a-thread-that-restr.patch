@@ -1,0 +1,52 @@
+Subject: 0037-main-Wine-1054-ms0145-ntdll-Tell-a-thread-that-restr.patch
+
+0037-main-Wine-1054-ms0145-ntdll-Tell-a-thread-that-restr.patch
+
+Decision: reworked (as 0032: the original's NtSetInformationThread hunk lands by offset in the wrong case on 11.23; refitted into ThreadAffinityMask. The old trial's refit arm64_1123/mgt-0037, read again)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 359f287120b019d0cc3eb2d9206bf709ef5084b6..a7273d2388d895c825f6c094d342abd987ec0a31 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2562,6 +2562,11 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+ }
+ 
+ 
++#ifdef __APPLE__
++/* the affinity mask the thread set for itself, 0 when it never did; see NtGetCurrentProcessorNumber */
++static __thread ULONG_PTR own_affinity_mask;
++#endif
++
+ /******************************************************************************
+  *              NtSetInformationThread  (NTDLL.@)
+  */
+@@ -2649,6 +2654,9 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
++#ifdef __APPLE__
++        if (!status && handle == GetCurrentThread()) own_affinity_mask = req_aff & get_system_affinity_mask();
++#endif
+         return status;
+     }
+ 
+@@ -2843,6 +2851,17 @@ ULONG WINAPI NtGetCurrentProcessorNumber(void)
+     {
+         size_t cpu_id;
+         pthread_cpu_number_np( &cpu_id );
++        /* macOS does not pin threads. A thread that restricted itself to some processors is told it runs on
++         * one of them, as it would be on Windows, where programs index per-processor data by this number. */
++        if (own_affinity_mask && cpu_id < 8 * sizeof(own_affinity_mask) && !(own_affinity_mask & ((ULONG_PTR)1 << cpu_id)))
++        {
++            unsigned int i, count = 0, pick;
++
++            for (i = 0; i < 8 * sizeof(own_affinity_mask); i++) if (own_affinity_mask & ((ULONG_PTR)1 << i)) count++;
++            pick = cpu_id % count;
++            for (i = 0; i < 8 * sizeof(own_affinity_mask); i++)
++                if ((own_affinity_mask & ((ULONG_PTR)1 << i)) && !pick--) return i;
++        }
+         return cpu_id;
+     }
+ #endif

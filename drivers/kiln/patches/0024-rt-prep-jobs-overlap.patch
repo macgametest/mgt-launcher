@@ -1,0 +1,48 @@
+Kiln: ray tracing's step before the builds as overlapping jobs, in the second queue family's order
+
+The jobs before a batch of builds (instances, the input check, the guard) each write a range of their own and read what
+the game wrote before the call: their encoder is a concurrent one while IDM_RT_PREP is on (cmd.m, idm_prep_on). And the
+batch's encoder is entered into the order as ray tracing work, not as compute: the second queue family's work has an
+order of its own (cmd.m, IDM_ASYNC).
+
+--- a/src/render/rn_rt.m
++++ b/src/render/rn_rt.m
+@@ -265,8 +265,11 @@
+ }
+ // an encoder on cb (+1 retained, as rn_cb_encoder), timed into bucket `what` while RT_RN_RT_TIME is on
+ bool idm_overlap_on(void);   // the game's dispatches after a trace join its encoder and may overlap (its barriers order them)
++bool idm_prep_on(void);
+ static void *rt_encoder(void *cb, int kind, void **at, int what) {
+-    bool together = !rn_m4 && kind == RN_ENC_COMPUTE && what == RT_T_TRACE && idm_overlap_on();
++    // the step before builds (instances, check, guard): each job writes a range of its own and reads what
++    // the game wrote before the call, so they may overlap too. IDM_RT_PREP=0: one by one, as before.
++    bool together = !rn_m4 && kind == RN_ENC_COMPUTE && ((what == RT_T_TRACE && idm_overlap_on()) || (what == RT_T_INST && idm_prep_on()));
+     if ((rn_m4 || !rt_time_on()) && together) return RN_RETAIN([RN_OBJ(id<MTLCommandBuffer>, cb) computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]);
+     if (rn_m4 || !rt_time_on()) return rn_cb_encoder(cb, kind, nil, at);
+     uint32_t i = rt_t_next++ % RT_T_SLOTS;
+@@ -280,6 +283,7 @@
+         e = [b accelerationStructureCommandEncoderWithDescriptor:d];
+     } else {
+         MTLComputePassDescriptor *d = [MTLComputePassDescriptor computePassDescriptor];
++        if (together && what == RT_T_INST) d.dispatchType = MTLDispatchTypeConcurrent;
+         d.sampleBufferAttachments[0].sampleBuffer = sb;
+         d.sampleBufferAttachments[0].startOfEncoderSampleIndex = j; d.sampleBufferAttachments[0].endOfEncoderSampleIndex = j + 1;
+         e = [b computeCommandEncoderWithDescriptor:d];
+@@ -1517,7 +1521,7 @@
+     if (!(cmd->rt_batch && cmd->enc && cmd->enc_kind == RN_ENC_ACCEL)) {
+         rn_enc_end(cmd);
+         cmd->enc = rt_encoder(cmd->mtl, RN_ENC_COMPUTE, NULL, RT_T_INST);
+-        rn_order_begin(cmd->enc, RN_ENC_COMPUTE);
++        rn_order_begin(cmd->enc, RN_ENC_ACCEL);   // ray tracing work: in the second queue family's own order (cmd.m)
+         cmd->enc_kind = RN_ENC_ACCEL;
+         cmd->rt_batch = calloc(1, sizeof(RtBatch));
+     }
+@@ -1538,7 +1542,7 @@
+     RtBatch *B = cmd->rt_batch;
+     cmd->rt_batch = NULL; rt_pre = nil;
+     if (cmd->enc) {
+-        rn_order_end(cmd->enc, RN_ENC_COMPUTE);
++        rn_order_end(cmd->enc, RN_ENC_ACCEL);
+         [RN_OBJ(id<MTLCommandEncoder>, cmd->enc) endEncoding];
+         RN_RELEASE(cmd->enc);
+     }

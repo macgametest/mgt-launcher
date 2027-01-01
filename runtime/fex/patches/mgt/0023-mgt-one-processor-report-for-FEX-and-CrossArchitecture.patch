@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Sun, 13 Dec 2026 00:00:00 +0300
+Subject: [PATCH] mgt: one processor report for FEX and CrossArchitecture
+
+A program can run on FEX or on Apple's CrossArchitecture, and the two named different processors: name, family and model,
+cache sizes, features, RDTSC rate. A game that keeps its settings per computer reset them at each change (GTA V
+Enhanced), and a licence bound to the computer saw another one. CrossArchitecture has no setting for it, so FEX now gives
+its answers: CPUID (64-bit and 32-bit programs), Windows' processor information and features, and RDTSC at 1 GHz. They
+were read by a program running there, nothing else. RDRAND and RDTSCP, which that processor has,
+now run on FEX too; features it does not have are no longer named, though FEX still runs them.
+FEX_CROSSARCHITECTUREREPORT=0 is FEX's own report. Still different: the processor number RDTSCP gives (0 here) and a few
+system instructions (SIDT, SGDT, STR, SLDT).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index c1fa451afb..80265e6abd 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -163,6 +163,16 @@
+           "brand string give the same frequency. 0 uses SmallTSCScale (the host rate doubled up to 1 GHz)."
+         ]
+       },
++      "CrossArchitectureReport": {
++        "Type": "bool",
++        "Default": "true",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "CPUID and the Windows processor information report the processor Apple's CrossArchitecture reports, and RDTSC",
++          "counts at its 1 GHz (GuestTSCMHz is not used), so a program sees one PC whichever of the two translators runs it.",
++          "RDRAND and RDTSCP run, as that processor has them. 0 is FEX's own report."
++        ]
++      },
+       "SmallTSCScale": {
+         "Type": "bool",
+         "Default": "true",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index c846c7d4bc..0fce513c75 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -492,6 +492,7 @@ public:
+     FEX_CONFIG_OPT(DisableVixlIndirectCalls, DISABLE_VIXL_INDIRECT_RUNTIME_CALLS);
+     FEX_CONFIG_OPT(SmallTSCScale, SMALLTSCSCALE);
+     FEX_CONFIG_OPT(GuestTSCMHz, GUESTTSCMHZ);
++    FEX_CONFIG_OPT(CrossArchitectureReport, CROSSARCHITECTUREREPORT);
+     FEX_CONFIG_OPT(SoftwareRNG, SOFTWARERNG);
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+@@ -564,7 +565,7 @@ public:
+   }
+ 
+   bool SoftwareRNGEnabled() const {
+-    return Config.SoftwareRNG() && HostRNGAvailable;
++    return (Config.SoftwareRNG() || Config.CrossArchitectureReport()) && HostRNGAvailable;
+   }
+   bool HostRNGAvailable {};
+ 
+diff --git a/FEXCore/Source/Interface/Core/CPUID.cpp b/FEXCore/Source/Interface/Core/CPUID.cpp
+index c3d6a60b34..a6a9c52804 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.cpp
++++ b/FEXCore/Source/Interface/Core/CPUID.cpp
+@@ -1712,6 +1712,52 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_Reserved(uint32_t Leaf) const
+   return Res;
+ }
+ 
++// The processor Apple's CrossArchitecture reports, as a program reads it there with CPUID (macOS 27.2, Game Porting
++// Toolkit 4.0 beta 4). The same on every Mac: no processor count, no APIC id. A function past the highest one answers
++// as 0xD, as on Intel's processors. Only what FEX runs on this Mac is named, whatever the table says.
++FEXCore::CPUID::FunctionResults CPUIDEmu::RunCrossArchitectureFunction(uint32_t Function, uint32_t Leaf) const {
++  switch (Function) {
++  case 0x0000'0000: return {.eax = 0xD, .ebx = CPUID_VENDOR_INTEL1, .ecx = CPUID_VENDOR_INTEL3, .edx = CPUID_VENDOR_INTEL2};
++  case 0x0000'0001: {
++    // Family 6, model 44. FEX's own answer has the bits the host decides: PCLMULQDQ, FMA, SSE4.2, AES, XSAVE, AVX, F16C, RDRAND.
++    constexpr uint32_t HostBits = (1U << 1) | (1U << 12) | (1U << 20) | (1U << 25) | (0xFU << 26) | (1U << 30);
++    return {.eax = 0x000206C0, .ebx = 0x00010800, .ecx = 0x7ED8320F & (Function_01h(0).ecx | ~HostBits), .edx = 0x0F8B8B15};
++  }
++  case 0x0000'0002: return {.eax = 0x00FFFF01, .ebx = 0x00FFFFFF, .ecx = 0x00FFFFFF, .edx = 0x00FFFFFF};
++  case 0x0000'0004:
++    switch (Leaf) {
++    case 0: return {.eax = 0x00000121, .ebx = 0x01C0003F, .ecx = 0x000000FF, .edx = 1}; // L1 data
++    case 1: return {.eax = 0x00000122, .ebx = 0x01C0003F, .ecx = 0x000000FF, .edx = 1}; // L1 instructions
++    case 2: return {.eax = 0x0C00C143, .ebx = 0x03C0003F, .ecx = 0x00001FFF, .edx = 1}; // L2
++    default: return {};
++    }
++  case 0x0000'0005: return {.eax = 0x40, .ebx = 0x40, .ecx = 0, .edx = 0};
++  case 0x0000'0007: return {.eax = 0, .ebx = SupportsAVX() ? 0x128U : 0U, .ecx = 0, .edx = 0}; // BMI1, AVX2, BMI2
++  case 0x0000'0003:
++  case 0x0000'0006:
++  case 0x0000'0008 ... 0x0000'000C: return {};
++  case 0x8000'0000: return {.eax = 0x8000'0008, .ebx = 0, .ecx = 0, .edx = 0};
++  case 0x8000'0001: return {.eax = 0, .ebx = 0, .ecx = 0x00000021, .edx = 0x28100800}; // LAHF, LZCNT; SYSCALL, NX, RDTSCP, LM
++  case 0x8000'0002:
++  case 0x8000'0003:
++  case 0x8000'0004: {
++    constexpr char Brand[48] = "VirtualApple @ 2.50GHz";
++    FEXCore::CPUID::FunctionResults Res {};
++    memcpy(&Res, Brand + (Function - 0x8000'0002) * sizeof(Res), sizeof(Res));
++    return Res;
++  }
++  case 0x8000'0005: return {};
++  case 0x8000'0006: return {.eax = 0, .ebx = 0, .ecx = 0x20008040, .edx = 0};
++  case 0x8000'0007: return {.eax = 0, .ebx = 0, .ecx = 0, .edx = 0x100}; // Invariant TSC
++  case 0x8000'0008: return {.eax = 0x3028, .ebx = 0, .ecx = 0, .edx = 0};
++  default:
++    if (Leaf == 1) {
++      return {}; // no XSAVEOPT
++    }
++    return Function_0Dh(Leaf);
++  }
++}
++
+ FEXCore::CPUID::XCRResults CPUIDEmu::XCRFunction_0h() const {
+   // This just returns XCR0
+   FEXCore::CPUID::XCRResults Res {
+diff --git a/FEXCore/Source/Interface/Core/CPUID.h b/FEXCore/Source/Interface/Core/CPUID.h
+index 7aaf1ad736..4cd325e40e 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.h
++++ b/FEXCore/Source/Interface/Core/CPUID.h
+@@ -41,6 +41,10 @@ public:
+   constexpr static uint64_t CACHELINE_SIZE = 64;
+ 
+   FEXCore::CPUID::FunctionResults RunFunction(uint32_t Function, uint32_t Leaf) const {
++    if (CrossArchitectureReport()) {
++      return RunCrossArchitectureFunction(Function, Leaf);
++    }
++
+     if (Function < Primary.size()) {
+       const auto Handler = Primary[Function];
+       return (this->*Handler)(Leaf);
+@@ -62,6 +66,10 @@ public:
+   }
+ 
+   FEXCore::CPUID::FunctionResults RunFunctionName(uint32_t Function, uint32_t Leaf, uint32_t CPU) const {
++    if (CrossArchitectureReport()) {
++      return RunCrossArchitectureFunction(Function, Leaf);
++    }
++
+     if (Function == 0x8000'0002U) {
+       return Function_8000_0002h(Leaf, CPU % PerCPUData.size());
+     } else if (Function == 0x8000'0003U) {
+@@ -123,6 +131,7 @@ private:
+   bool Hybrid {};
+   uint32_t Cores {};
+   FEX_CONFIG_OPT(HideHypervisorBit, HIDEHYPERVISORBIT);
++  FEX_CONFIG_OPT(CrossArchitectureReport, CROSSARCHITECTUREREPORT);
+   FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+ 
+   // XFEATURE_ENABLED_MASK
+@@ -171,6 +180,9 @@ private:
+   };
+   fextl::vector<CPUData> PerCPUData {};
+ 
++  // The answers of Apple's CrossArchitecture (the CrossArchitectureReport option)
++  FEXCore::CPUID::FunctionResults RunCrossArchitectureFunction(uint32_t Function, uint32_t Leaf) const;
++
+   // Functions
+   FEXCore::CPUID::FunctionResults Function_0h(uint32_t Leaf) const;
+   FEXCore::CPUID::FunctionResults Function_01h(uint32_t Leaf) const;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 89e2b057de..60aade1607 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -123,7 +123,7 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
+   }
+ 
+   uint64_t FrequencyCounter = FEXCore::GetCycleCounterFrequency();
+-  const uint64_t GuestTSCHz = uint64_t(Config.GuestTSCMHz()) * 1'000'000;
++  const uint64_t GuestTSCHz = uint64_t(Config.CrossArchitectureReport() ? 1000 : Config.GuestTSCMHz()) * 1'000'000;
+   if (FrequencyCounter && GuestTSCHz) {
+     // One guest frequency whatever the host's counter rate (macOS gives 24 MHz or 1 GHz by the program's SDK): a whole
+     // factor, so RDTSC is one multiply. 1000 MHz is 1 GHz x 1 (and 24 MHz x 42, 1008).
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 36df6f3148..92295ef688 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -5303,14 +5303,17 @@ void OpDispatchBuilder::RDTSCPOp(OpcodeArgs) {
+   //  - Explicitly use an MFENCE before this instruction if you want this behaviour
+   // This instruction is not an execution fence, so subsequent instructions can execute after this
+   //  - Explicitly use an LFENCE after RDTSCP if you want to block this behaviour
+-  if (CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux && !CTX->HostFeatures.SupportsCPUIndexInTPIDRRO) {
++  const bool HasProcessorID =
++    CTX->HostFeatures.ProcessFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Linux || CTX->HostFeatures.SupportsCPUIndexInTPIDRRO;
++  if (!HasProcessorID && !CTX->Config.CrossArchitectureReport()) {
+     // RDTSCP is unsupported on Win32 platforms if TPIDRRO isn't supported.
+     UnimplementedOp(Op);
+     return;
+   }
+   auto Counter = CycleCounter(true);
+ 
+-  auto ID = _ProcessorID();
++  // CrossArchitecture's processor has RDTSCP. macOS names no processor: always 0.
++  Ref ID = HasProcessorID ? Ref(_ProcessorID()) : Ref(Constant(0));
+   StoreGPRRegister(X86State::REG_RAX, Counter.CounterLow);
+   StoreGPRRegister(X86State::REG_RCX, ID);
+   StoreGPRRegister(X86State::REG_RDX, Counter.CounterHigh);
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index 719a3fdab0..5d2ca109e8 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "Common/CPUInfo.h"
+ 
++#include <FEXCore/Config/Config.h>
+ #include <FEXCore/Core/Context.h>
+ #include <FEXCore/Core/HostFeatures.h>
+ #include <FEXCore/fextl/fmt.h>
+@@ -153,9 +154,30 @@ CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX) {
+   CpuInfo.ProcessorRevision = (FamilyIdentifier & 0xf0000) >> 4;                                // Extended Model
+   CpuInfo.ProcessorRevision |= (FamilyIdentifier & 0xf0) << 4;                                  // Model
+   CpuInfo.ProcessorRevision |= FamilyIdentifier & 0xf;                                          // Stepping
++
++  FEX_CONFIG_OPT(CrossArchitectureReport, CROSSARCHITECTUREREPORT);
++  if (CrossArchitectureReport()) {
++    // The same answers as CrossArchitecture's: the feature bits of SystemProcessorInformation, and what
++    // IsProcessorFeaturePresent names (by its PF_ numbers; not PAE and 3DNow, unlike FEX's own).
++    CpuInfo.ProcessorFeatureBits = 0x00181203;
++    auto Set = [this](std::initializer_list<uint32_t> List, bool Present = true) {
++      for (uint32_t Feature : List) {
++        CrossArchitectureFeatures |= uint64_t(Present) << Feature;
++      }
++    };
++    Set({2, 3, 6, 8, 10, 11, 12, 13, 14, 22, 23, 32, 36, 37}); // CX8, MMX, SSE, TSC, SSE2, DAZ, NX, SSE3, CX16, FSGSBASE, fast fail, RDTSCP, SSSE3, SSE4.1
++    Set({17}, CPUIDResult01.ecx & (1U << 27));                 // XSAVE
++    Set({28}, CPUIDResult01.ecx & (1U << 30));                 // RDRAND
++    Set({38}, CPUIDResult01.ecx & (1U << 20));                 // SSE4.2
++    Set({39}, CPUIDResult01.ecx & (1U << 28));                 // AVX
++    Set({40, 60}, CPUIDResult07.ebx & (1U << 5));              // AVX2, BMI2
++  }
+ }
+ 
+ bool CPUFeatures::IsFeaturePresent(uint32_t Feature) {
++  if (CrossArchitectureFeatures) {
++    return Feature < 64 && ((CrossArchitectureFeatures >> Feature) & 1);
++  }
+   switch (Feature) {
+   case PF_FLOATING_POINT_PRECISION_ERRATA: return FALSE;
+   case PF_FLOATING_POINT_EMULATED: return FALSE;
+diff --git a/Source/Windows/Common/CPUFeatures.h b/Source/Windows/Common/CPUFeatures.h
+index 1b7c0f9bed..65cb461efa 100644
+--- a/Source/Windows/Common/CPUFeatures.h
++++ b/Source/Windows/Common/CPUFeatures.h
+@@ -32,6 +32,7 @@ public:
+ 
+ private:
+   SYSTEM_CPU_INFORMATION CpuInfo {};
++  uint64_t CrossArchitectureFeatures {}; // PF_* bits; 0: FEX's own report
+ };
+ 
+ FEX::CPUFeatures FetchCPUFeatures();

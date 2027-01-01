@@ -1,0 +1,54 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: d3d12: the command queue's ExecuteCommandLists and Signal have a patchable entry
+
+An overlay hooks Direct3D 12 by writing an x86 jump over the first bytes of a method whose address it read from a
+vtable (MinHook and the like). In an ARM64EC process that works only where the address holds x64 code: Mullion gives
+the swap chain's and the factory's often-hooked methods a patchable x64 entry (MULLION_HOTPATCHABLE,
+src/util/util_hotpatch.h), but not the command queue's.
+
+Rockstar's Social Club overlay (SocialClubD3D12Renderer.dll 2.4.0.302) makes a device, a queue and a swap chain on a
+window it never shows, then creates and enables its hooks one after the other and gives up at the first failure:
+IDXGIFactory CreateSwapChain, CreateSwapChainForHwnd, ForCoreWindow, ForComposition, ID3D12CommandQueue
+ExecuteCommandLists and Signal, IDXGISwapChain Present and ResizeBuffers. On Mullion the first four pass and
+ExecuteCommandLists fails: the game's socialclub.log says "[ERROR] Failed to hook DirectX12 DLL", Social Club's
+in-game sign-in screen never starts, and GTA V Enhanced stays on its loading slideshow (a run on
+2026-11-29). That the loading waits for exactly this is to be shown by a run with this patch.
+
+Here ExecuteCommandLists and Signal of the command queue are MULLION_HOTPATCHABLE too. Known limit: the swap chain's
+own Signal calls on a queue given through ResizeBuffers1, and D3D11On12's, enter the patchable entry like a
+program's call, so a hook sees them.
+Test without a game: Social Club's steps and its eight hooks; before
+"2 of 8 addresses hold ARM64 code" and FAIL, after all eight hooked, reached and the originals working.
+---
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 9a10594578ff69967c89361c947f50868e20ee57..7d9c098ea8ccf83e032de8b1640bd3df8089ebba 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -29,6 +29,7 @@
+ #include "dxgi_interfaces.h"
+ #include "log/log.hpp"
+ #include "util_env.hpp"
++#include "util_hotpatch.h"
+ #include "mullion_capture.hpp"
+ #include "mullion_diag.hpp"
+ #include "mullion_command_constants.hpp"
+@@ -1509,6 +1510,11 @@ public:
+     });
+   };
+ 
++  // ExecuteCommandLists and Signal have a patchable x64 entry on ARM64EC, as the swap chain's Present and the
++  // factory's CreateSwapChain methods have: overlays hook them too (Rockstar's Social Club places MinHook hooks on
++  // these two, on the factory's four CreateSwapChain methods and on the swap chain's Present and ResizeBuffers, one
++  // after the other, and gives up at the first that fails). A hook written over ARM64 code fails or breaks the function.
++  MULLION_HOTPATCHABLE
+   void STDMETHODCALLTYPE
+   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
+     device_->AgeTexturePool();
+@@ -2565,6 +2571,7 @@ public:
+       opener.open(event, seq);
+   }
+ 
++  MULLION_HOTPATCHABLE
+   HRESULT STDMETHODCALLTYPE
+   Signal(ID3D12Fence *pFence, UINT64 Value) {
+     // from the CPU, once the work before has completed and what it left for the CPU is done

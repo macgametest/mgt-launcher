@@ -1,0 +1,109 @@
+{
+  "id": "rockstar-games-launcher",
+  "name": "Rockstar Games Launcher",
+  "order": 39,
+  "stores": [],
+  "exeNames": [
+    "LauncherPatcher.exe"
+  ],
+  "defaultDriver": "mgt-dxmt",
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "Experimental: Rockstar's own launcher, installed in a Wine setup of its own; games are installed and started from inside it. Rockstar's installer has no silent mode, so it opens in its own window. The launcher is told the PC has one graphics card, an AMD Radeon RX 6800 XT (1002:73bf), as Ubisoft Connect is: the sign-in went through with it and the Mac's time zone in the trial of 2026-11-27 (whether the card is needed is not known yet).",
+  "shortNote": "Experimental. Rockstar's launcher: install and start Rockstar games from inside it.",
+  "checkedByDefault": false,
+  "windowsPC": "rockstar",
+  "environment": [
+    {
+      "name": "MGT_QUIT_ENDS_SESSION",
+      "value": "1"
+    }
+  ],
+  "installer": {
+    "fileNames": [
+      "Rockstar-Games-Launcher*.exe"
+    ],
+    "arguments": [],
+    "folder": "C:\\Program Files\\Rockstar Games\\Launcher",
+    "exe": "LauncherPatcher.exe",
+    "registryName": "Rockstar Games Launcher",
+    "setupName": "Rockstar Games Launcher",
+    "setupType": "64",
+    "windowsVersion": "win10",
+    "sizeGB": 0.7,
+    "sourceName": "rockstargames.com",
+    "source": "https://socialclub.rockstargames.com/rockstar-games-launcher",
+    "download": "https://gamedownloads.rockstargames.com/public/installer/Rockstar-Games-Launcher.exe",
+    "downloadHosts": [
+      "rockstargames.com"
+    ],
+    "selfUpdating": true,
+    "experimental": true,
+    "intro": "MGT Launcher opens Rockstar's installer inside a Wine setup of its own and gives the Rockstar Games Launcher a tab of its own. Finish the installer in its own window.",
+    "installedIntro": "Installed in a Wine setup of its own. The Rockstar Games Launcher updates itself.",
+    "setupCaption": "the launcher's own setup",
+    "hint": "Rockstar's installer opens in its own window: choose the language, accept and install. At its end, untick “Run Rockstar”. If it shows “The Rockstar Games Launcher failed to initialize!”, click OK: the install then finishes here. Start the launcher from its tab; its first start updates it and installs Social Club by itself. Games are installed by the launcher: at your first game install, choose your games folder (drive {drive}) with Browse. The launcher remembers it.",
+    "guided": {
+      "startName": "Rockstar",
+      "firstStart": "It updates the launcher and installs Social Club.",
+      "needsUser": true,
+      "needsUserHint": "At the end, untick “Run Rockstar”: you can start it here. If it says “failed to initialize”, click OK.",
+      "startedByInstaller": [
+        "Launcher\\Launcher.exe",
+        "Launcher\\LauncherPatcher.exe"
+      ]
+    },
+    "launcherGames": {
+      "key": "Software\\Wow6432Node\\Rockstar Games",
+      "folderValue": "InstallFolder",
+      "ownKeys": [
+        "Launcher",
+        "Rockstar Games Social Club",
+        "Social Club"
+      ],
+      "uninstallKey": "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+      "programValue": "DisplayIcon",
+      "nameValue": "DisplayName",
+      "versionValue": "DisplayVersion",
+      "noMetalHUD": true,
+      "ownFolders": [
+        "C:\\Program Files\\Rockstar Games\\Launcher",
+        "C:\\Program Files\\Rockstar Games\\Social Club"
+      ],
+      "gamesDrive": "G",
+      "oldGamesDrive": "R",
+      "tabTitle": "Rockstar",
+      "coverWords": {
+        "GTA": "Grand Theft Auto",
+        "- Definitive Edition": "The Definitive Edition"
+      },
+      "emptyText": "Games you install in Rockstar Games Launcher appear here.",
+      "gamesFolderHint": "No games folder yet. A folder or disk you choose becomes drive {drive} in Rockstar Games Launcher; at your first game install, choose {drive} with Browse. The launcher remembers it.",
+      "starterPattern": "Play*.exe",
+      "drivePaths": true,
+      "argumentsThroughWine": true,
+      "removeUninstalled": true,
+      "watch": {
+        "files": [
+          "C:\\ProgramData\\Rockstar Games\\Launcher\\titles.dat"
+        ]
+      },
+      "rescanHint": "In Rockstar Games Launcher, Settings > General > Scan PC for supported installs > Scan Now may find them again.",
+      "mainProgram": "Launcher.exe",
+      "readySeconds": 10,
+      "minimizeForGames": true,
+      "windowPrograms": [
+        "\\Rockstar Games\\Launcher\\",
+        "\\Rockstar Games\\Social Club\\"
+      ],
+      "mainWindow": {
+        "title": "Rockstar Games Launcher"
+      },
+      "keepMinimized": true
+    }
+  }
+}

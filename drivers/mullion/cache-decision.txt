@@ -1,0 +1,2 @@
+inputs=91621c4c9b268a16760c9d96e8e0292159712828a475f4842ae865ad1cabb2d7
+decision=keep: patch 0024 changes only how checkEncoderRelation orders a Clear pass before a Render pass it cannot join (the CPU side's pass list). No shader is converted or compiled differently, the converter version (141) and StableGPUKey (3) are unchanged, so saved shaders and pipeline archives fit as before.

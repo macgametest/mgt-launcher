@@ -1,0 +1,256 @@
+From fda4631fee1ab46c5bdba1848c83ab221193f86b Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 30 Nov 2026 20:12:12 +0300
+Subject: [PATCH] mgt: the session's graphics card identity, its LUID, and
+ saved shaders that a restart keeps
+
+DXGI shows the identity (card, subsystem, revision, driver version) unless the program's settings show another card.
+The LUID is Wine's in every case. The keys of saved shaders and pipelines used Metal's registry id, which macOS can
+change at each start: they now have the GPU's families. Saved shaders are made again once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Re-fitted 2026-12-01 to dttdrv/mullion main e43029f: upstream's new dxgi.customSubSysId and dxgi.customRevision win over the
+identity's, and StableGPUKey is version 2 (a new shader converter).
+---
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index f8d5d4cf488e9e84572e5b53dfe29cb99848b9d6..64be51f2aef8678a5787f13c76e26833feff442f 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -299,7 +299,7 @@ public:
+       return FAIL(E_INVALIDARG);
+     if (version != AIRCONV_VERSION)
+       return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+-    if (adapter != device_->GetMTLDevice().registryID())
++    if (adapter != WMT::StableGPUKey(device_->GetMTLDevice()))
+       return D3D12_ERROR_ADAPTER_NOT_FOUND;
+     uint64_t shaders;
+     if (!read(shaders) || shaders > (size - offset) / (sizeof(Sha1Digest) + sizeof(uint64_t)))
+@@ -426,7 +426,7 @@ public:
+       offset += bytes;
+     };
+     uint32_t version = AIRCONV_VERSION;
+-    uint64_t adapter = device_->GetMTLDevice().registryID();
++    uint64_t adapter = WMT::StableGPUKey(device_->GetMTLDevice());
+     write(kMagic, sizeof(kMagic)), write(&version, sizeof(version)), write(&adapter, sizeof(adapter));
+     offset = kHeaderSize;
+     uint64_t count = shaders_.size();
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 824dcf0f7f5bc074a49dbd9e700332d7cd829e52..c82babde0fc5ed819ae7870a7040ee9eb108c46a 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -462,7 +462,7 @@ CompileFunction(
+       h.update(data, size);
+   };
+   bytes("d3d12", strlen("d3d12"));
+-  hash(AIRCONV_VERSION, device->GetMTLDevice().registryID(), uint64_t(shaders.size()));
++  hash(AIRCONV_VERSION, WMT::StableGPUKey(device->GetMTLDevice()), uint64_t(shaders.size()));
+   bytes(name, strlen(name));
+   for (auto shader : shaders) {
+     h.update(uint64_t(shader.BytecodeLength));
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 15cd677a7f19d83b680c672f3462fc8e8da128a5..5c3dffe03f3ecc66035bd1b21d1bd9f321e4b4c3 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -535,7 +535,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject,
+     // stored is the same whatever slot the shader has
+     Sha1HashState h;
+     auto hash = [&](const auto &...values) { (h.update(values), ...); };
+-    hash("d3d12 ray", uint32_t(AIRCONV_VERSION), device_->GetMTLDevice().registryID(), shader.library->digest);
++    hash("d3d12 ray", uint32_t(AIRCONV_VERSION), WMT::StableGPUKey(device_->GetMTLDevice()), shader.library->digest);
+     hash(uint64_t(shader.function.size()));
+     h.update(shader.function.data(), shader.function.size());
+     hash(uint32_t(device_->GetMetalVersion()), uint32_t(device_->GetShaderFlags()), uint32_t(device_->GetSIMDWidth()));
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index 05ba931672367d146f8957ffd1ad7aeb982d4b7e..964d90bdc1868e41e91d421b9b95a5bbafab9149 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -9,6 +9,7 @@
+ #include "com/com_guid.hpp"
+ #include "com/com_pointer.hpp"
+ #include "dxgi_options.hpp"
++#include "mgt_identity.hpp"
+ #include "util_string.hpp"
+ #include "thread.hpp"
+ #include "log/log.hpp"
+@@ -46,6 +47,9 @@ LUID GetAdapterLuid(WMT::Device device) {
+     }
+   }
+ #endif
++  // MGT: the same LUID as Wine's device list in every case
++  if (LUID luid; mgt::sessionLuid(luid))
++    return luid;
+   WARN("Wine adapter identity unavailable; using Metal registry ID");
+   // without a host mapping, keep distinct Metal devices distinct, in MoltenVK's byte order.
+   return std::bit_cast<LUID>(__builtin_bswap64(device.registryID()));
+@@ -121,6 +125,25 @@ public:
+     desc_.SubSysId =
+         options_.customSubSysId >= 0 ? UINT(options_.customSubSysId) : 0;
+     desc_.Revision = options_.customRevision >= 0 ? options_.customRevision : 0;
++
++    // MGT: the whole card every place of the setup shows, unless this program's own settings show another one, or
++    // the NVIDIA extension is on for a card that is not NVIDIA's
++    if (const auto &card = mgt::gpuIdentity();
++        card.fits(options_.customVendorId, options_.customDeviceId, options_.customDeviceDesc) &&
++        (g_extension_enabled != VendorExtension::Nvidia || card.vendor == 0x10DE)) {
++      std::memset(desc_.Description, 0, sizeof(desc_.Description));
++      str::transcodeString(
++          desc_.Description, sizeof(desc_.Description) / sizeof(desc_.Description[0]) - 1, card.name.c_str(),
++          card.name.size()
++      );
++      desc_.VendorId = card.vendor;
++      desc_.DeviceId = card.device;
++      if (options_.customSubSysId < 0)
++        desc_.SubSysId = card.subsystem;
++      if (options_.customRevision < 0)
++        desc_.Revision = card.revision;
++      card_ = &card;
++    }
+     // as much of it as a SIZE_T holds, which in a 32-bit process is less than there is
+     desc_.DedicatedVideoMemory = std::min<uint64_t>(memory_, std::numeric_limits<SIZE_T>::max());
+     desc_.DedicatedSystemMemory = 0;
+@@ -288,8 +311,8 @@ public:
+     // as DXVK gives. NVIDIA's public number is the last five decimal digits of c and d ((c % 10) * 10000 + d,
+     // 32.0.15.7628 is 576.28), where all ones would be 155.35: 35.0.19.9999 is 999.99
+     if (SUCCEEDED(hr) && umd_version) {
+-      umd_version->HighPart = 0x00230000u;
+-      umd_version->LowPart = desc_.VendorId == 0x10DE ? 0x0013270fu : 0xffffffffu;
++      umd_version->HighPart = card_ ? card_->versionHigh() : 0x00230000u;
++      umd_version->LowPart = card_ ? card_->versionLow() : desc_.VendorId == 0x10DE ? 0x0013270fu : 0xffffffffu;
+     }
+ 
+     if (FAILED(hr)) {
+@@ -393,6 +416,7 @@ private:
+   // what GetDesc3 answers, and the memory behind it before a SIZE_T narrows it: made once, of DeviceIdentity and the
+   // configuration, which is the process's
+   DXGI_ADAPTER_DESC3 desc_ = {};
++  const mgt::GpuIdentity *card_ = nullptr; // MGT: the identity desc_ shows, if any
+   uint64_t memory_ = 0;
+   // every device's pooled memory, of all the process's adapters (IMTLDXGIAdapter::PooledMemory)
+   static inline std::atomic<uint64_t> pooled_memory = 0;
+diff --git a/src/nvapi/nvapi.cpp b/src/nvapi/nvapi.cpp
+index 65726dd362f0046d2946b7889592c74d25bf2f7f..d118a8cbd8dbadd6c911d396e5383b49a383fa8e 100644
+--- a/src/nvapi/nvapi.cpp
++++ b/src/nvapi/nvapi.cpp
+@@ -3,6 +3,7 @@
+ #include "com/com_pointer.hpp"
+ #include "log/log.hpp"
+ #include "nvapi_lite_common.h"
++#include "mgt_identity.hpp"
+ #include "util_string.hpp"
+ #include "util_env.hpp"
+ #include "config/config.hpp"
+@@ -878,6 +879,9 @@ GetAdapterLuid(WMT::Device device) {
+       return open.AdapterLuid;
+     }
+   }
++  // MGT: the same LUID as Wine's device list and DXGI in every case
++  if (LUID luid; mgt::sessionLuid(luid))
++    return luid;
+   return std::bit_cast<LUID>(__builtin_bswap64(device.registryID()));
+ }
+ 
+diff --git a/src/util/mgt_identity.hpp b/src/util/mgt_identity.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9835aba7797d0e7f621065bac493870c19fb47c
+--- /dev/null
++++ b/src/util/mgt_identity.hpp
+@@ -0,0 +1,71 @@
++#pragma once
++
++// MGT: the graphics card every place of the Windows setup shows. MGT_GPU_IDENTITY is this program's own; without it
++// the session's counts, which Wine's device list shows too. The format is in Wine's dlls/win32u/sysparams.c:
++// 1|vendor|device|subsystem|revision|version|date|Direct3D 9 driver file|provider|name, or "none" for the Mac's GPU.
++// Only what is reported follows it: features, memory and shader caches stay those of the real GPU.
++
++#include <windows.h>
++#include <cstdio>
++#include <cstring>
++#include <string>
++
++namespace mgt {
++
++struct GpuIdentity {
++  bool valid = false;
++  unsigned int vendor = 0, device = 0, subsystem = 0, revision = 0;
++  unsigned int version[4] = {};
++  std::string name;
++
++  // whether the program's own settings (below zero or empty: not set) show this card or leave it open
++  bool fits(int vendor_id, int device_id, const std::string &description) const {
++    return valid && (vendor_id < 0 || unsigned(vendor_id) == vendor) &&
++           (device_id < 0 || unsigned(device_id) == device) && (description.empty() || description == name);
++  }
++
++  long versionHigh() const { return long((version[0] << 16) | version[1]); }
++  unsigned long versionLow() const { return (version[2] << 16) | version[3]; }
++};
++
++constexpr const char *kDisplayKey = "System\\CurrentControlSet\\Control\\MGT\\Display";
++
++inline const GpuIdentity &gpuIdentity() {
++  static const GpuIdentity identity = [] {
++    GpuIdentity id;
++    char text[512] = {}, file[64], provider[64], name[128];
++    unsigned int year, month, day;
++    int end = 0;
++    DWORD size = GetEnvironmentVariableA("MGT_GPU_IDENTITY", text, sizeof(text));
++    if (!size || size >= sizeof(text)) {
++      size = sizeof(text);
++      if (RegGetValueA(HKEY_LOCAL_MACHINE, kDisplayKey, "Identity", RRF_RT_REG_SZ, nullptr, text, &size))
++        return id;
++    }
++    if (std::sscanf(text, "1|%4x|%4x|%8x|%2x|%u.%u.%u.%u|%4u-%2u-%2u|%63[^|]|%63[^|]|%127[^|]%n", &id.vendor,
++                    &id.device, &id.subsystem, &id.revision, &id.version[0], &id.version[1], &id.version[2],
++                    &id.version[3], &year, &month, &day, file, provider, name, &end) != 14 ||
++        !end || text[end])
++      return id;
++    for (auto part : id.version)
++      if (part > 0xffff)
++        return id;
++    id.name = name;
++    id.valid = id.vendor && id.device;
++    return id;
++  }();
++  return identity;
++}
++
++// the LUID Wine's device list has in this session, for when Wine cannot be asked for it
++inline bool sessionLuid(LUID &luid) {
++  LUID value = {};
++  DWORD size = sizeof(value);
++  if (RegGetValueA(HKEY_LOCAL_MACHINE, kDisplayKey, "Luid0", RRF_RT_REG_BINARY, nullptr, &value, &size) ||
++      size != sizeof(value))
++    return false;
++  luid = value;
++  return true;
++}
++
++} // namespace mgt
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 14e2d8b7363c66892caa14f1a84f4fe569492c75..eb6ba96f820f46fd1b1dc672dae4c666b984b8ee 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -1851,4 +1851,21 @@ public:
+   }
+ };
+ 
++// MGT: what a GPU can do, as one value for the keys of saved shaders and pipelines. Not its registry ID, which macOS
++// can change at each start: the same GPU then no longer finds what it saved. Another kind of GPU has another value.
++inline uint64_t
++StableGPUKey(Device device) {
++  static const uint64_t key = [](Device device) {
++    uint64_t families = 0x4d47540200000000; // "MGT", version 2: change it for a new meaning of the bits
++    unsigned bit = 0;
++    for (auto family :
++         {WMTGPUFamilyApple1, WMTGPUFamilyApple2, WMTGPUFamilyApple3, WMTGPUFamilyApple4, WMTGPUFamilyApple5,
++          WMTGPUFamilyApple6, WMTGPUFamilyApple7, WMTGPUFamilyApple8, WMTGPUFamilyApple9, WMTGPUFamilyApple10,
++          WMTGPUFamilyMac1, WMTGPUFamilyMac2, WMTGPUFamilyMetal3, WMTGPUFamilyMetal4})
++      families |= uint64_t(device.supportsFamily(family)) << bit++;
++    return families;
++  }(device);
++  return key;
++}
++
+ } // namespace WMT
+\ No newline at end of file

@@ -1,0 +1,92 @@
+{
+  "id": "ubisoft-connect",
+  "name": "Ubisoft Connect",
+  "order": 38,
+  "stores": [],
+  "exeNames": [
+    "UbisoftConnect.exe"
+  ],
+  "defaultDriver": "mgt-dxmt",
+  "displayMode": "windowed",
+  "launchArguments": "--use-angle=swiftshader-webgl --no-sandbox --in-process-gpu --disable-gpu-compositing --use-gl=angle --use-angle=d3d11",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "Experimental: Ubisoft's own launcher, installed in a Wine setup of its own; games are installed and started from inside it. Its browser gets the switches above: the GPU in its own process, pages drawn in software, WebGL on Direct3D 11. Connect and the games it starts are told the PC has one graphics card, an AMD Radeon RX 6800 XT (1002:73bf), a card Ubisoft's sign-in check is known to accept. MGT Launcher's Wine passes on wake-ups that get lost, which froze Connect before. Two old install helpers some games bring (firewallGE, firewallGE_rem: Windows Firewall rules and Game Explorer, which Wine does not have) are not started: under Wine they never end, and Connect's install step waits for them forever.",
+  "shortNote": "Experimental. Ubisoft's launcher: install and start Ubisoft games from inside it.",
+  "checkedByDefault": false,
+  "windowsPC": "ubisoft",
+  "largeAddressAware": true,
+  "environment": [
+    {
+      "name": "MGT_DONOTRUN",
+      "value": "firewallGE_rem;firewallGE"
+    }
+  ],
+  "folderNames": [
+    "Ubisoft Game Launcher"
+  ],
+  "installer": {
+    "fileNames": [
+      "UbisoftConnectInstaller*.exe"
+    ],
+    "arguments": [
+      "/S"
+    ],
+    "folder": "C:\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher",
+    "exe": "UbisoftConnect.exe",
+    "registryName": "Ubisoft Connect",
+    "coverProduct": "9PGQ6G1K5QD7",
+    "setupName": "Ubisoft Connect",
+    "setupType": "64",
+    "windowsVersion": "win10",
+    "sizeGB": 0.6,
+    "sourceName": "ubisoft.com",
+    "source": "https://www.ubisoft.com/en-us/ubisoft-connect/download",
+    "download": "https://ubi.li/4vxt9",
+    "downloadHosts": [
+      "ubi.li",
+      "ubi.com"
+    ],
+    "selfUpdating": true,
+    "experimental": true,
+    "intro": "MGT Launcher runs Ubisoft's installer by itself, inside a Wine setup of its own, and gives Ubisoft Connect a tab of its own.",
+    "installedIntro": "Installed in a Wine setup of its own. Ubisoft Connect updates itself.",
+    "setupCaption": "Ubisoft Connect's own setup",
+    "hint": "Games are installed by Ubisoft Connect: in its install dialog choose your games folder (drive {drive}). Every other Mac folder is on drive Z:, for example Z:\\Volumes\\<drive>\\Games\\Ubisoft.",
+    "guided": {
+      "startName": "Ubisoft",
+      "firstStart": "Ubisoft Connect may update itself before it opens."
+    },
+    "launcherGames": {
+      "key": "Software\\Wow6432Node\\Ubisoft\\Launcher\\Installs",
+      "folderValue": "InstallDir",
+      "uninstallKey": "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+      "nameValue": "DisplayName",
+      "versionValue": "DisplayVersion",
+      "startArguments": "uplay://launch/{id}/0",
+      "gameLibraries": ["uplay_r1_loader", "upc_r2_loader"],
+      "mainProgram": "upc.exe",
+      "readySeconds": 20,
+      "ownFolders": [
+        "C:\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher"
+      ],
+      "gamesFolders": [
+        "C:\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\games"
+      ],
+      "downloadFolder": "uplay_download",
+      "gamesDrive": "G",
+      "oldGamesDrive": "U",
+      "drivePaths": true,
+      "removeUninstalled": true,
+      "watch": {},
+      "tabTitle": "Ubisoft Connect",
+      "emptyText": "Games you install in Ubisoft Connect appear here.",
+      "gamesFolderHint": "No games folder yet. A folder or disk you choose becomes drive {drive} in Ubisoft Connect; choose {drive} there when you install a game.",
+      "minimizeForGames": false,
+      "windowPrograms": [
+        "\\Ubisoft\\Ubisoft Game Launcher\\"
+      ]
+    }
+  }
+}

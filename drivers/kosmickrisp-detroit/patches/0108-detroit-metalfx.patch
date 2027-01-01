@@ -1,0 +1,531 @@
+diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
+index 03ba43b..420043f 100644
+--- a/src/kosmickrisp/bridge/meson.build
++++ b/src/kosmickrisp/bridge/meson.build
+@@ -24,6 +24,7 @@ if host_machine.system() == 'darwin'
+     'mtl_sampler.m',
+     'mtl_sync.m',
+     'mtl_texture.m',
++    'mtl_upscaler.m',
+     'ns_process_info.m',
+   )
+ else
+diff --git a/src/kosmickrisp/bridge/mtl_upscaler.h b/src/kosmickrisp/bridge/mtl_upscaler.h
+new file mode 100644
+index 0000000..2625759
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_upscaler.h
+@@ -0,0 +1,23 @@
++/*
++ * MGT Launcher: MetalFX spatial scaling of the finished picture.
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef MTL_UPSCALER_H
++#define MTL_UPSCALER_H 1
++
++#include "mtl_types.h"
++
++#include <stdint.h>
++
++typedef void mtl_upscaler;
++
++/* NULL when MetalFX cannot scale this format or size. output gets the texture
++ * the scaler writes: private, as MetalFX asks, and the caller's to release. */
++mtl_upscaler *mtl_new_upscaler(mtl_device *device, mtl_texture *input,
++                               uint32_t width, uint32_t height,
++                               mtl_texture **output);
++
++void mtl_upscaler_encode(mtl_upscaler *upscaler, mtl_command_buffer *cmd);
++
++#endif /* MTL_UPSCALER_H */
+diff --git a/src/kosmickrisp/bridge/mtl_upscaler.m b/src/kosmickrisp/bridge/mtl_upscaler.m
+new file mode 100644
+index 0000000..95c805a
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_upscaler.m
+@@ -0,0 +1,94 @@
++/*
++ * MGT Launcher: MetalFX spatial scaling of the finished picture.
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_upscaler.h"
++
++#include <Metal/Metal.h>
++#include <MetalFX/MetalFX.h>
++
++#include <dlfcn.h>
++#include <stdio.h>
++
++mtl_upscaler *
++mtl_new_upscaler(mtl_device *device, mtl_texture *input, uint32_t width,
++                 uint32_t height, mtl_texture **output)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      id<MTLTexture> in = (id<MTLTexture>)input;
++
++      dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY);
++      Class descriptor = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
++      if (!descriptor || ![descriptor supportsMetal4FX:dev]) {
++         fprintf(stderr, "[MetalFX] not available on this Mac\n");
++         return NULL;
++      }
++      if (in.textureType != MTLTextureType2D) {
++         fprintf(stderr, "[MetalFX] the picture is not a plain 2D image\n");
++         return NULL;
++      }
++
++      MTLFXSpatialScalerDescriptor *d = [[[descriptor alloc] init] autorelease];
++      d.colorTextureFormat = in.pixelFormat;
++      d.outputTextureFormat = in.pixelFormat;
++      d.inputWidth = in.width;
++      d.inputHeight = in.height;
++      d.outputWidth = width;
++      d.outputHeight = height;
++      d.colorProcessingMode = in.pixelFormat == MTLPixelFormatRGBA16Float
++                                 ? MTLFXSpatialScalerColorProcessingModeHDR
++                                 : MTLFXSpatialScalerColorProcessingModePerceptual;
++
++      id<MTL4Compiler> compiler =
++         [dev newCompilerWithDescriptor:[[MTL4CompilerDescriptor new] autorelease]
++                                  error:nil];
++      if (!compiler)
++         return NULL;
++      id<MTL4FXSpatialScaler> scaler = [d newSpatialScalerWithDevice:dev
++                                                            compiler:compiler];
++      [compiler release];
++      if (!scaler) {
++         fprintf(stderr, "[MetalFX] no scaler for format %lu\n",
++                 (unsigned long)in.pixelFormat);
++         return NULL;
++      }
++      if ((in.usage & scaler.colorTextureUsage) != scaler.colorTextureUsage) {
++         fprintf(stderr, "[MetalFX] texture usage %lx; needs %lx\n",
++                 (unsigned long)in.usage,
++                 (unsigned long)scaler.colorTextureUsage);
++         [scaler release];
++         return NULL;
++      }
++
++      MTLTextureDescriptor *t = [MTLTextureDescriptor
++         texture2DDescriptorWithPixelFormat:in.pixelFormat
++                                      width:width
++                                     height:height
++                                  mipmapped:NO];
++      t.storageMode = MTLStorageModePrivate;
++      t.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead;
++      id<MTLTexture> out = [dev newTextureWithDescriptor:t];
++      if (!out) {
++         [scaler release];
++         return NULL;
++      }
++
++      scaler.inputContentWidth = in.width;
++      scaler.inputContentHeight = in.height;
++      scaler.colorTexture = in;
++      scaler.outputTexture = out;
++      *output = (mtl_texture *)out;
++      return (mtl_upscaler *)scaler;
++   }
++}
++
++void
++mtl_upscaler_encode(mtl_upscaler *upscaler, mtl_command_buffer *cmd)
++{
++   @autoreleasepool {
++      [(id<MTL4FXSpatialScaler>)upscaler
++         encodeToCommandBuffer:(id<MTL4CommandBuffer>)cmd];
++   }
++}
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index b22cb96..c7bad0f 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -290,6 +290,12 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
+ 
++   if (cmd->after_upscale) {
++      mtl_barrier_after_queue_stages(cmd->metal.render, MTL_STAGE_ALL,
++                                     MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT);
++      cmd->after_upscale = false;
++   }
++
+    if (kk_perf_on) {
+       uint32_t loads =
+          cmd->perf.first ? cmd->perf.first_loads : cmd->perf.atts;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 6b7c41b..322a167 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -241,6 +241,9 @@ struct kk_cmd_buffer {
+    struct util_dynarray post_render_writes;
+ 
+    void *drawable;
++
++   /* A MetalFX scaler was encoded: the next render encoder waits for it */
++   bool after_upscale;
+    mtl_argument_table *argument_table;
+ 
+    struct {
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index d863766..6e70da6 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -15,6 +15,7 @@
+ #include "wsi_common.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_upscaler.h"
+ 
+ static PFN_vkVoidFunction
+ kk_instance_get_proc_addr_unchecked(const struct vk_instance *instance,
+@@ -90,6 +91,51 @@ kk_encode_drawable_present(VkCommandBuffer vk_cmd, void *drawable)
+    cmd->drawable = drawable;
+ }
+ 
++static void *
++kk_wsi_new_upscaler(VkDevice device, VkImage input, VkImage output)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   VK_FROM_HANDLE(kk_image, in, input);
++   VK_FROM_HANDLE(kk_image, out, output);
++   mtl_texture *texture = NULL;
++
++   mtl_upscaler *upscaler = mtl_new_upscaler(
++      dev->mtl_handle, in->planes[0].mtl_handle, out->vk.extent.width,
++      out->vk.extent.height, &texture);
++   if (upscaler == NULL)
++      return NULL;
++
++   /* The image has no memory of its own, like the one the drawables go into */
++   struct kk_image_plane *plane = &out->planes[0];
++   plane->mtl_handle = texture;
++   plane->addr = mtl_texture_get_gpu_resource_id(texture);
++   kk_device_add_buffer_to_residency_set(dev, texture);
++
++   return upscaler;
++}
++
++static void
++kk_wsi_free_upscaler(VkDevice device, void *upscaler, VkImage output)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   VK_FROM_HANDLE(kk_image, out, output);
++
++   kk_device_remove_buffer_from_residency_set(dev, out->planes[0].mtl_handle);
++   mtl_release(upscaler);
++}
++
++static void
++kk_wsi_cmd_upscale(VkCommandBuffer vk_cmd, void *upscaler)
++{
++   VK_FROM_HANDLE(kk_cmd_buffer, cmd, vk_cmd);
++
++   /* Our encoders end with a barrier for what follows, the scaler's do not:
++    * the next render encoder waits for it itself. */
++   cs_end(cmd);
++   mtl_upscaler_encode(upscaler, cmd->metal.cmd_buf);
++   cmd->after_upscale = true;
++}
++
+ static void *
+ kk_get_mtl4_command_queue(VkDevice device)
+ {
+@@ -129,6 +175,9 @@ kk_init_wsi(struct kk_physical_device *pdev)
+    wsi->metal.bind_drawable_to_vkimage = kk_bind_drawable_to_vkimage;
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
+    wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
++   wsi->metal.new_upscaler = kk_wsi_new_upscaler;
++   wsi->metal.free_upscaler = kk_wsi_free_upscaler;
++   wsi->metal.cmd_upscale = kk_wsi_cmd_upscale;
+    wsi->metal.get_mtl4_command_queue = kk_get_mtl4_command_queue;
+    wsi->get_blit_queue = kk_get_blit_queue;
+ 
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index cfb921d..f3b7ae4 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -160,6 +160,11 @@ struct wsi_device {
+       void (*cmd_blit_image)(VkCommandBuffer cmd,
+                              const VkBlitImageInfo2 *blit_info,
+                              bool opaque_alpha);
++      /* MetalFX scaling of a presentable image into a larger one, which is
++       * created without memory and gets its texture here. */
++      void *(*new_upscaler)(VkDevice device, VkImage input, VkImage output);
++      void (*free_upscaler)(VkDevice device, void *upscaler, VkImage output);
++      void (*cmd_upscale)(VkCommandBuffer cmd, void *upscaler);
+    } metal;
+ 
+ 
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 54542c6..b8f4756 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -337,6 +337,11 @@ wsi_metal_surface_get_present_rectangles(VkIcdSurfaceBase *surface,
+ struct wsi_metal_image {
+    struct wsi_image base;
+    CAMetalDrawable *drawable;
++
++   /* MetalFX: the scaler, and the larger image it writes, which is what the
++    * drawable gets. NULL without scaling. */
++   void *upscaler;
++   VkImage upscaled;
+ };
+ 
+ struct wsi_metal_present_info {
+@@ -356,6 +361,9 @@ struct wsi_metal_swapchain {
+    VkExtent2D extent;
+    VkFormat vk_format;
+ 
++   /* The drawables' size: the extent, or larger with MetalFX */
++   VkExtent2D drawable_extent;
++
+    VkIcdSurfaceMetal *surface;
+ 
+    struct wsi_metal_layer_blit_context *blit_context;
+@@ -479,6 +487,13 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+       };
+       wsi->BeginCommandBuffer(image->blit.cmd_buffers[i], &begin_info);
+ 
++      VkImage source = image->image;
++      if (metal_image->upscaler) {
++         wsi->metal.cmd_upscale(image->blit.cmd_buffers[i],
++                                metal_image->upscaler);
++         source = metal_image->upscaled;
++      }
++
+       VkImageMemoryBarrier img_mem_barriers[] = {
+          {
+             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+@@ -489,7 +504,7 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+             .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-            .image = image->image,
++            .image = source,
+             .subresourceRange = {
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .baseMipLevel = 0,
+@@ -534,8 +549,8 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+       };
+ 
+       const VkOffset3D extent = {
+-         .x = info->create.extent.width,
+-         .y = info->create.extent.height,
++         .x = metal_chain->drawable_extent.width,
++         .y = metal_chain->drawable_extent.height,
+          .z = 1,
+       };
+       const VkImageBlit2 image_blit = {
+@@ -547,7 +562,7 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+       };
+       const VkBlitImageInfo2 blit_info = {
+          .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+-         .srcImage = image->image,
++         .srcImage = source,
+          .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          .dstImage = image->blit.image,
+          .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+@@ -773,6 +788,116 @@ wsi_metal_swapchain_set_hdr_metadata(struct wsi_swapchain *wsi_chain,
+    wsi_metal_layer_set_hdr_metadata(chain->surface->pLayer, pMetadata);
+ }
+ 
++static void
++wsi_metal_destroy_upscaler(const struct wsi_metal_swapchain *metal_chain,
++                           struct wsi_metal_image *metal_image)
++{
++   const struct wsi_swapchain *chain = &metal_chain->base;
++   const struct wsi_device *wsi = chain->wsi;
++
++   if (metal_image->upscaler)
++      wsi->metal.free_upscaler(chain->device, metal_image->upscaler,
++                               metal_image->upscaled);
++   wsi->DestroyImage(chain->device, metal_image->upscaled, &chain->alloc);
++   metal_image->upscaler = NULL;
++   metal_image->upscaled = VK_NULL_HANDLE;
++}
++
++static VkResult
++wsi_metal_create_upscaler(const struct wsi_metal_swapchain *metal_chain,
++                          VkExtent2D extent,
++                          struct wsi_metal_image *metal_image)
++{
++   const struct wsi_swapchain *chain = &metal_chain->base;
++   const struct wsi_device *wsi = chain->wsi;
++
++   const VkImageCreateInfo create = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .imageType = VK_IMAGE_TYPE_2D,
++      .format = chain->image_info.create.format,
++      .extent = { extent.width, extent.height, 1 },
++      .mipLevels = 1,
++      .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++   VkResult result = wsi->CreateImage(chain->device, &create, &chain->alloc,
++                                      &metal_image->upscaled);
++   if (result != VK_SUCCESS)
++      return result;
++
++   metal_image->upscaler = wsi->metal.new_upscaler(
++      chain->device, metal_image->base.image, metal_image->upscaled);
++   return metal_image->upscaler ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++/* MGT_KK_METALFX=<factor above 1, up to 3>: the game's picture is scaled up by
++ * MetalFX and the drawables are that much larger. Anything that does not work
++ * leaves the swapchain as it is without the variable. */
++static void
++wsi_metal_setup_upscaling(struct wsi_metal_swapchain *chain)
++{
++   const struct wsi_device *wsi = chain->base.wsi;
++   const char *value = getenv("MGT_KK_METALFX");
++   const double factor = value ? strtod(value, NULL) : 0.0;
++
++   if (!(factor > 1.0 && factor <= 3.0) || wsi->sw || !wsi->metal.new_upscaler)
++      return;
++
++   const VkExtent2D extent = {
++      (uint32_t)(chain->extent.width * factor + 0.5),
++      (uint32_t)(chain->extent.height * factor + 0.5),
++   };
++   if (extent.width > wsi->maxImageDimension2D ||
++       extent.height > wsi->maxImageDimension2D) {
++      fprintf(stderr, "[MetalFX] off: %ux%u is too large\n", extent.width,
++              extent.height);
++      return;
++   }
++
++   VkImageCreateInfo blit_create = chain->base.image_info.create;
++   blit_create.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++   blit_create.extent.width = extent.width;
++   blit_create.extent.height = extent.height;
++
++   VkImage *blit_images = vk_zalloc(&chain->base.alloc,
++                                    sizeof(VkImage) * chain->base.image_count,
++                                    8, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   VkResult result = blit_images ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
++   for (uint32_t i = 0; i < chain->base.image_count && result == VK_SUCCESS; i++) {
++      result = wsi_metal_create_upscaler(chain, extent, &chain->images[i]);
++      if (result == VK_SUCCESS)
++         result = wsi->CreateImage(chain->base.device, &blit_create,
++                                   &chain->base.alloc, &blit_images[i]);
++   }
++
++   if (result != VK_SUCCESS) {
++      fprintf(stderr, "[MetalFX] off: could not be set up (%d)\n", result);
++      for (uint32_t i = 0; i < chain->base.image_count; i++) {
++         wsi_metal_destroy_upscaler(chain, &chain->images[i]);
++         if (blit_images)
++            wsi->DestroyImage(chain->base.device, blit_images[i],
++                              &chain->base.alloc);
++      }
++   } else {
++      for (uint32_t i = 0; i < chain->base.image_count; i++) {
++         wsi->DestroyImage(chain->base.device, chain->images[i].base.blit.image,
++                           &chain->base.alloc);
++         chain->images[i].base.blit.image = blit_images[i];
++      }
++      chain->drawable_extent = extent;
++      wsi_metal_layer_set_upscaled_size(chain->surface->pLayer,
++                                        chain->extent.width,
++                                        chain->extent.height, extent.width,
++                                        extent.height);
++   }
++   vk_free(&chain->base.alloc, blit_images);
++}
++
+ static void
+ wsi_metal_destroy_image(const struct wsi_metal_swapchain *metal_chain,
+                         struct wsi_metal_image *metal_image)
+@@ -808,6 +933,7 @@ wsi_metal_destroy_image(const struct wsi_metal_swapchain *metal_chain,
+       image->blit.cmd_buffers = NULL;
+    }
+ 
++   wsi_metal_destroy_upscaler(metal_chain, metal_image);
+    wsi_destroy_image(chain, image);
+ }
+ 
+@@ -946,6 +1072,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
+    chain->base.image_count = num_images;
+    chain->extent = pCreateInfo->imageExtent;
++   chain->drawable_extent = pCreateInfo->imageExtent;
+    chain->vk_format = pCreateInfo->imageFormat;
+    chain->surface = metal_surface;
+    chain->current_image_index = 0;
+@@ -974,6 +1101,8 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       created_image_count++;
+    }
+ 
++   wsi_metal_setup_upscaling(chain);
++
+    if (is_sw_driver)
+       chain->blit_context = wsi_create_metal_layer_blit_context();
+ 
+@@ -1135,6 +1264,7 @@ wsi_metal_configure_image(const struct wsi_swapchain *chain,
+ 
+    if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+       info->create.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++      info->usage2.usage |= VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR;
+       info->wsi.blit_src = true;
+       info->finish_create = wsi_metal_allocate_command_buffer;
+       info->select_image_memory_type = wsi_select_device_memory_type;
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index f98fd1a..33ef2bd 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -19,6 +19,11 @@ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+    uint32_t *width, uint32_t *height);
+ 
++/* The drawables' size when it is not the swapchain's; logs what the window has */
++void
++wsi_metal_layer_set_upscaled_size(const CAMetalLayer *metal_layer,
++   uint32_t width, uint32_t height, uint32_t out_width, uint32_t out_height);
++
+ void
+ wsi_metal_layer_set_immediate(const CAMetalLayer *metal_layer,
+                               bool enable_immediate);
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 6308d70..d1ea42b 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -11,6 +11,8 @@
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
+ 
++#include <stdio.h>
++
+ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+    uint32_t *width, uint32_t *height)
+@@ -182,6 +184,20 @@
+    return VK_SUCCESS;
+ }
+ 
++void
++wsi_metal_layer_set_upscaled_size(const CAMetalLayer *metal_layer,
++   uint32_t width, uint32_t height, uint32_t out_width, uint32_t out_height)
++{
++   @autoreleasepool {
++      metal_layer.drawableSize = (CGSize){.width = out_width, .height = out_height};
++      fprintf(stderr, "[MetalFX] on: %ux%u to %ux%u, Metal format %lu; the window's layer is %.0fx%.0f points, scale %.2f\n",
++              width, height, out_width, out_height,
++              (unsigned long)metal_layer.pixelFormat,
++              metal_layer.bounds.size.width, metal_layer.bounds.size.height,
++              metal_layer.contentsScale);
++   }
++}
++
+ /* Note: HDR data is in big endian */
+ struct cie1931xy {
+    uint16_t x;

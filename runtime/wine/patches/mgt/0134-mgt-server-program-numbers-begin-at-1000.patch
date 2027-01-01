@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 23 Dec 2026 23:30:00 +0300
+Subject: [PATCH] mgt server: program numbers begin at 1000
+
+Wine gives its first program number 32 and counts up by 4, so with one game running every number stays below about
+250. On a PC the numbers below 1000 belong to the system, and ordinary programs, the desktop among them, are above.
+DEATHLOOP opens every number from 900 to 39999 at its start until it finds a program it may open; with none there it
+goes over the whole range 67 times: 2.6 million calls to the server, about 20 seconds before the first window.
+
+The first number is now 1000. Everything in the server already counts from PTID_OFFSET; it becomes a variable, set
+once before the first number is given out. Nothing else depends on the value, msync included (it compares numbers
+only with each other).
+
+MGT_FIRST_PROGRAM_NUMBER=32 is Wine's own way (32 to 60000; read by the wineserver, so by the setup's first program).
+---
+--- a/server/process.c
++++ b/server/process.c
+@@ -423,8 +423,21 @@
+ 
+ static void kill_all_processes(void);
+ 
+-#define PTID_OFFSET 8  /* offset for first ptid value */
++/* MGT: numbers begin near 1000, as those of ordinary programs on a PC do, instead of 32. DEATHLOOP looks for any program it can
++ * open from 900 up and goes over the whole range 67 times when there is none. MGT_FIRST_PROGRAM_NUMBER=32 is Wine's own way.
++ * Set once, before the first number is given out. */
++static unsigned int ptid_offset;
++#define PTID_OFFSET ptid_offset
++
++static void init_ptid_offset(void)
++{
++    const char *value = getenv( "MGT_FIRST_PROGRAM_NUMBER" );
++    unsigned int first = value ? strtoul( value, NULL, 10 ) : 1000;
+ 
++    if (first < 32 || first > 60000) first = 1000;
++    ptid_offset = first / 4;
++}
++
+ static unsigned int index_from_ptid(unsigned int id) { return id / 4; }
+ static unsigned int ptid_from_index(unsigned int index) { return index * 4; }
+ 
+@@ -434,6 +447,7 @@
+     struct ptid_entry *entry;
+     unsigned int index;
+ 
++    if (!ptid_offset) init_ptid_offset();
+     if (used_ptid_entries < alloc_ptid_entries)
+     {
+         index = used_ptid_entries + PTID_OFFSET;

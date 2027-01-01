@@ -1,0 +1,48 @@
+{
+  "id": "arc-raiders",
+  "name": "ARC Raiders",
+  "order": 43,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9NDF1F263RZ4"
+    }
+  ],
+  "exeNames": [
+    "PioneerGame.exe"
+  ],
+  "folderNames": [
+    "ARC Raiders"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, from the Xbox store, an online game with anti-cheat. This profile tells the game that this Mac is a PC (MGT_X64_PC); without that it is not known to start. The game's makers do not support this, and what it means for your account is not known: play at your own risk. If the game stays open after Exit, press Stop.",
+  "shortNote": "Direct3D 12, anti-cheat. Tells the game this Mac is a PC: at your own risk.",
+  "checkedByDefault": false,
+  "antiCheat": true,
+  "environment": [
+    {
+      "name": "MGT_GROUP_FEX_FAST",
+      "value": "1"
+    },
+    {
+      "name": "FEX_STRICTINPROCESSSPLITLOCKS",
+      "value": "1"
+    },
+    {
+      "name": "MGT_WAKE_DELAY",
+      "value": "20000"
+    },
+    {
+      "name": "MGT_X64_PC",
+      "value": "1"
+    }
+  ]
+}

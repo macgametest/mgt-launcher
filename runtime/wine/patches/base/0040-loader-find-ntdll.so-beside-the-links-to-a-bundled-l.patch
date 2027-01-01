@@ -1,0 +1,64 @@
+Subject: base/0040-loader-find-ntdll.so-beside-the-links-to-a-bundled-l.patch
+
+base/0040-loader-find-ntdll.so-beside-the-links-to-a-bundled-l.patch
+reworked: kept as the last fallback after 11.23's own lookups (11.23 finds ntdll.so beside wine.app itself); dlopen flags as 11.23's try_dlopen
+---
+diff --git a/loader/main.c b/loader/main.c
+index ca55eb114e1d3339edfdbca241a54742aa5cae3e..f5d9e4bc2ef4eba323f84a41f7ccb9fbee5cbda7 100644
+--- a/loader/main.c
++++ b/loader/main.c
+@@ -190,6 +190,44 @@ static void *try_dlopen( const char *argv0 )
+ }
+ 
+ 
++/* The signed loader lives in a bundle (wine.app) and is reached through links (bin/wine ->
++ * lib/wine/aarch64-unix/wine -> wine.app/Contents/MacOS/wine): when ntdll.so is not beside the real file,
++ * look beside each link on the way, the first one first. */
++static void *try_dlopen_links( const char *argv0 )
++{
++    char *path, *dir, *p, target[PATH_MAX];
++    void *handle = NULL;
++    ssize_t len;
++    int i;
++
++    if (!argv0 || !strchr( argv0, '/' )) return NULL;
++    path = strdup( argv0 );
++    for (i = 0; path && i < 16 && !handle; i++)
++    {
++        dir = strdup( path );
++        if ((p = strrchr( dir, '/' ))) *p = 0;
++        if ((p = realpath( *dir ? dir : "/", NULL )))  /* dlopen wants an absolute path in a hardened program */
++        {
++            char *lib = build_path( p, "ntdll.so" );
++            if (!access( lib, R_OK )) handle = dlopen( lib, RTLD_NOW | RTLD_NODELETE );  /* as try_dlopen */
++            free( lib );
++            free( p );
++        }
++        if (handle || (len = readlink( path, target, sizeof(target) - 1 )) <= 0)
++        {
++            free( dir );
++            break;
++        }
++        target[len] = 0;
++        free( path );
++        path = target[0] == '/' ? strdup( target ) : build_path( dir, target );
++        free( dir );
++    }
++    free( path );
++    return handle;
++}
++
++
+ /**********************************************************************
+  *           main
+  */
+@@ -200,7 +238,8 @@ int main( int argc, char *argv[] )
+     init_reserved_areas();
+ 
+     if ((handle = try_dlopen( get_self_exe() )) ||
+-        (handle = try_dlopen( argv[0] )))
++        (handle = try_dlopen( argv[0] )) ||
++        (handle = try_dlopen_links( argv[0] )))
+     {
+         void (*init_func)(int, char **) = dlsym( handle, "__wine_main" );
+         if (init_func) init_func( argc, argv );

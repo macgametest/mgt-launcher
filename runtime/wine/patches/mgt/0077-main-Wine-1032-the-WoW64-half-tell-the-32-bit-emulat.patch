@@ -1,0 +1,38 @@
+From daaef47210a588af95d0dfcce94376bfbc2189ed Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 20:04:38 +0300
+Subject: [PATCH 77/80] main Wine 1032 (the WoW64 half): tell the 32-bit
+ emulator about data views mapped executable (fitted)
+
+From our earlier Wine series, patch 1032 (MetalSharp 0128). Only dlls/wow64/virtual.c: the ARM64EC half is done by the base its own way (Highball 0046/0049). Without it 32-bit code in a view mapped with FILE_MAP_EXECUTE faults on execute (a test program, 32-bit: mapexec and viewcode crashed on the debug Wine, pass on the main Wine).
+---
+ dlls/wow64/virtual.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/wow64/virtual.c b/dlls/wow64/virtual.c
+index 6f692f3a..6261911b 100644
+--- a/dlls/wow64/virtual.c
++++ b/dlls/wow64/virtual.c
+@@ -448,8 +448,18 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size,
+     SECTION_IMAGE_INFORMATION info;
+     NTSTATUS status;
+ 
++    if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL ))
++    {
++        /* MetalSharp: a data view mapped executable (MapViewOfFile with FILE_MAP_EXECUTE) is code the
++         * emulator runs and must track for changes, as memory allocated executable is */
++        if (pBTCpuNotifyMemoryAlloc && (protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
++        {
++            pBTCpuNotifyMemoryAlloc( addr, size, MEM_COMMIT, protect, FALSE, 0 );
++            pBTCpuNotifyMemoryAlloc( addr, size, MEM_COMMIT, protect, TRUE, STATUS_SUCCESS );
++        }
++        return;
++    }
+     if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
+-    if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL )) return;
+     if (info.Machine != current_machine) return;
+     init_image_mapping( addr );
+     if (!pBTCpuNotifyMapViewOfSection) return;
+-- 
+2.54.0 (Apple Git-157)
+

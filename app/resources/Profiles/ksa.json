@@ -1,0 +1,117 @@
+{
+ "id": "ksa",
+ "name": "Kitten Space Agency",
+ "order": 37,
+ "stores": [],
+ "exeNames": [
+  "KSA.exe"
+ ],
+ "folderNames": [
+  "Kitten Space Agency"
+ ],
+ "defaultDriver": "mgt-orbit",
+ "displayMode": "windowed",
+ "launchArguments": "",
+ "extras": [],
+ "saveHints": [
+  "Documents/My Games/Kitten Space Agency"
+ ],
+ "status": "untested",
+ "note": "Install and update it with File › Install Kitten Space Agency…: the game gets a Wine setup of its own and is drawn by MGT Orbit, our driver made for this game, with a few shader fixes (originals kept). Its settings are in the game: Settings › MGT Orbit (Graphics, Ray Tracing, MetalFX, Frame Generation); most take effect at once with Apply, Ray Tracing and parts of Graphics when the game starts again. Now and then it closes while the game loads; start it again.",
+ "shortNote": "Install and update with File › Install Kitten Space Agency…",
+ "checkedByDefault": false,
+ "extraDrivers": [
+  "mgt-orbit"
+ ],
+ "environment": [
+  {
+   "name": "MGT_DOTNET",
+   "value": "1"
+  },
+  {
+   "name": "DOTNET_EnableWriteXorExecute",
+   "value": "0"
+  },
+  {
+   "name": "DOTNET_GCgen0size",
+   "value": "80000000"
+  },
+  {
+   "name": "DOTNET_gcConcurrent",
+   "value": "0"
+  },
+  {
+   "name": "DOTNET_STARTUP_HOOKS",
+   "value": "{resourcesWindows}\\graphics\\mgt-orbit\\addon\\MgtOrbit.dll",
+   "whenDriver": "mgt-orbit"
+  },
+  {
+   "name": "WINEDLLPATH",
+   "value": "{resources}/graphics/mgt-orbit/bridge",
+   "whenDriver": "mgt-orbit"
+  },
+  {
+   "name": "WINEDLLOVERRIDES",
+   "value": "ksabridge=b",
+   "whenDriver": "mgt-orbit"
+  },
+  {
+   "name": "KSA_BRIDGE_DRIVER",
+   "value": "{resources}/graphics/mgt-orbit/libvulkan_orbit.dylib",
+   "whenDriver": "mgt-orbit"
+  }
+ ],
+ "displayModeNote": "Kitten Space Agency sets its screen mode in the game's own options.",
+ "installer": {
+  "fileNames": [
+   "setup_ksa_v*.exe"
+  ],
+  "arguments": [
+   "/VERYSILENT",
+   "/SUPPRESSMSGBOXES",
+   "/NORESTART",
+   "/NOICONS",
+   "/DIR={folder}",
+   "/LOG={log}"
+  ],
+  "folder": "C:\\Program Files\\Kitten Space Agency",
+  "exe": "KSA.exe",
+  "registryName": "Kitten Space Agency",
+  "coverArt": "kitten-space-agency.png",
+  "setupName": "Kitten Space Agency",
+  "setupType": "plain",
+  "windowsVersion": "win10",
+  "files": 1763,
+  "sizeGB": 2.7,
+  "sourceName": "ksa.ahwoo.com",
+  "source": "https://ksa.ahwoo.com",
+  "featuresBuiltFor": "2026.12.16.6121",
+  "featuresVersionFile": "graphics/mgt-orbit/addon/VERSION",
+  "featuresTitle": "MGT Orbit's own settings",
+  "featuresLabel": "Own settings",
+  "edits": "graphics/mgt-orbit/addon/shader-edits",
+  "editsTarget": "Content/Core/Shaders",
+  "editsTitle": "MGT Orbit's shader fixes",
+  "editsLabel": "Shader fixes",
+  "guided": {
+   "startName": "Kitten Space Agency",
+   "firstStart": "Kitten Space Agency prepares its shaders, about a minute. Later starts are faster."
+  }
+ },
+ "releaseGraphics": [
+  "mgt-orbit"
+ ],
+ "setupSystemFiles": [
+  "graphics/mgt-orbit/bridge/aarch64-windows/ksabridge.dll"
+ ],
+ "optionalParts": {
+  "title": "Use MGT Orbit's own settings",
+  "hint": "Graphics, Ray Tracing, MetalFX and Frame Generation: the MGT Orbit tab in the game's settings.",
+  "variables": [
+   "DOTNET_STARTUP_HOOKS",
+   "WINEDLLPATH",
+   "WINEDLLOVERRIDES"
+  ]
+ },
+ "releaseGraphicsInDebug": true
+}

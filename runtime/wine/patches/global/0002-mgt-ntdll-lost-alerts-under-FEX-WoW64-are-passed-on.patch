@@ -1,0 +1,100 @@
+ntdll: lost alerts under WoW64 emulation are passed on, for every 32-bit program
+
+In a WoW64 process the emulator's own 64-bit locks (FEX) wait with RtlWaitOnAddress on the same per-thread alert as
+the 32-bit code, and can swallow a wake meant for it: the 32-bit thread then sleeps forever. Found with Ubisoft
+Connect (start hangs, input freeze). A 64-bit wait woken by such an alert goes on waiting for its own wake and passes
+the alert on. On for every 32-bit program; MGT_ALERT_REPOST=0 turns it off. 64-bit programs are not affected.
+
+Proof: 20 of 20 later starts of Ubisoft Connect with it, 32 of 50 without (2026-11-27); installing Connect
+and signing in worked with it (2026-11-29). That build needed MGT_ALERT_REPOST=1 and logged each such alert; the code that
+passes alerts on is the same.
+
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -867,6 +867,38 @@
+     }
+ 
+     return FALSE;
++}
++
++/* MGT: alerts are not lost between the two sides of a WoW64 process. The alert NtWaitForAlertByThreadId waits for is
++ * one flag per thread, and in a WoW64 process the 64-bit side (an emulator's own locks wait with WaitOnAddress) and
++ * the 32-bit code share it. An alert that arrives while this wait's entry is still queued is not a wake of this wait.
++ * On the 64-bit side of a WoW64 process such a wait goes on waiting for its own wake and, when it ends after any
++ * alert, posts one alert to its thread again, so an alert meant for the 32-bit code on the same thread is passed on
++ * instead of swallowed. MGT_ALERT_REPOST=0 turns this off. */
++static int mgt_alert_repost = -1;
++
++static int mgt_alert_repost_enabled(void)
++{
++    if (mgt_alert_repost < 0)
++    {
++        int on = 0;
++#ifndef __i386__
++        if (NtCurrentTeb()->WowTebOffset)
++        {
++            on = 1;
++            /* read without the PEB lock: this runs inside lock waits */
++            const WCHAR *env = NtCurrentTeb()->Peb->ProcessParameters->Environment;
++            static const WCHAR name[] = {'M','G','T','_','A','L','E','R','T','_','R','E','P','O','S','T','=','0',0};
++            while (env && *env)
++            {
++                if (!wcscmp( env, name )) { on = 0; break; }
++                env += wcslen( env ) + 1;
++            }
++        }
++#endif
++        mgt_alert_repost = on;
++    }
++    return mgt_alert_repost;
+ }
+ 
+ /***********************************************************************
+@@ -903,15 +935,39 @@
+ 
+     spin_unlock( &queue->lock );
+ 
+-    ret = NtWaitForAlertByThreadId( NULL, timeout );
+-
+-    /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
+-    if (ReadPointerAcquire( (void * volatile *)&entry.addr ))
+     {
+-        spin_lock( &queue->lock );
+-        if (entry.addr)
+-            list_remove( &entry.entry );
+-        spin_unlock( &queue->lock );
++        LARGE_INTEGER deadline;
++        const LARGE_INTEGER *wait_timeout = timeout;
++        BOOL foreign = FALSE;
++
++        for (;;)
++        {
++            ret = NtWaitForAlertByThreadId( NULL, wait_timeout );
++            if (ret != STATUS_ALERTED || !ReadPointerAcquire( (void * volatile *)&entry.addr )) break;
++            /* MGT: alerted while our entry is still queued, so not by a wake of this wait */
++            if (!mgt_alert_repost_enabled()) break;
++            foreign = TRUE;
++            if (timeout && timeout->QuadPart < 0 && wait_timeout == timeout)
++            {
++                LARGE_INTEGER now;
++                NtQuerySystemTime( &now );
++                deadline.QuadPart = now.QuadPart - timeout->QuadPart;
++                wait_timeout = &deadline;
++            }
++        }
++
++        /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
++        if (ReadPointerAcquire( (void * volatile *)&entry.addr ))
++        {
++            spin_lock( &queue->lock );
++            if (entry.addr)
++                list_remove( &entry.entry );
++            spin_unlock( &queue->lock );
++        }
++
++        /* MGT: an alert for the 32-bit code may have been merged into ours or taken above: pass it on */
++        if ((ret == STATUS_ALERTED || foreign) && mgt_alert_repost_enabled())
++            NtAlertThreadByThreadId( ULongToHandle( GetCurrentThreadId() ) );
+     }
+ 
+     TRACE("returning %#lx\n", ret);

@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: ARM64EC: a call into a page that is locked faults there
+
+Native code that calls x64 code looks at the first bytes of the destination, for a jump it can follow. On an x64 PC a call
+reads nothing: a locked page faults when it runs. A fault while looking now means "ordinary x64 code", and the program
+gets the fault of the destination itself.
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -101,6 +101,7 @@ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX] = { [PF_AVX_IN
+ static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
+ extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
+ void *mgt_instrumentation_callback = NULL;
++extern const ULONG_PTR mgt_check_call_range[2];  /* start of arm64x_check_call, its way out for ordinary x64 code */
+ extern void KiUserExceptionDispatcher_callback(void) asm("mgt_enter_x64_exception_callback");  /* signal_x86_64.c */
+ extern void KiUserExceptionDispatcher_enter(void) asm("mgt_enter_x64_exception_dispatcher");  /* signal_x86_64.c */
+ 
+@@ -2480,6 +2481,12 @@ static void init_x64_exception_frame( const EXCEPTION_RECORD *rec, const struct
+ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, struct xcontext *context, ARM64_NT_CONTEXT *arm_ctx )
+ {
+     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
++    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION && arm_ctx->Pc >= mgt_check_call_range[0] &&
++        arm_ctx->Pc < mgt_check_call_range[1])
++    {
++        arm_ctx->Pc = mgt_check_call_range[1];
++        syscall_NtContinue( arm_ctx, FALSE );
++    }
+     init_xcontext( context, arm_ctx );
+     if (pResetToConsistentState)
+     {
+@@ -3176,6 +3183,7 @@ static void __attribute__((naked)) arm64x_check_call(void)
+          "ldr x11, [x16, w9, sxtw]\n\t"
+          "b \"#arm64x_check_call\"\n"       /* restart checks with jump destination */
+          /* not a special sequence, call the exit thunk */
++         ".Lmgt_exit:\n"
+          ".Lexit:\n\t"
+          "mov x9, x11\n\t"
+          "mov x11, x10\n\t"
+@@ -3183,6 +3191,10 @@ static void __attribute__((naked)) arm64x_check_call(void)
+          "ret\n"
+          ".seh_endproc\n\t"
+ 
++         ".balign 8\n\t"
++         ".globl mgt_check_call_range\n"
++         "mgt_check_call_range:\n\t"
++         ".quad \"#arm64x_check_call\", .Lmgt_exit\n"
+          ".Lffwd_seq:\n\t"
+          ".byte 0x48, 0x8b, 0xc4\n\t"       /* mov  %rsp,%rax */
+          ".byte 0x48, 0x89, 0x58, 0x20\n\t" /* mov  %rbx,0x20(%rax) */

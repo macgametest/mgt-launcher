@@ -1,0 +1,217 @@
+Subject: mgt: diagnosis files in a chosen folder: an events file and the block map
+
+MGT_FEX_DIAG=<an existing folder> (off by default; a Unix path is taken too) makes this FEX write two files per
+process there. fex-events-<pid>.txt gets one line when one of the instructions of 0027 is translated (with
+its address), a start line with the settings in use, and at most 2000 lines in all. FEX's own block map
+(FEX_BLOCKJITNAMING=1) is written there as fex-blocks-<pid>.map instead of /tmp/perf-<pid>.map, which a Windows
+build cannot write: a sampler's code addresses are looked up in it to find the program address a hot block was made
+from.
+
+Two faults in the block map's writer are fixed with it: the time since the last write was taken the wrong way
+round, so a thread's newest blocks were only written when its buffer filled; and two threads could write at once,
+which loses lines where appending is a seek followed by a write.
+---
+--- a/FEXCore/Source/Common/JitSymbols.cpp
++++ b/FEXCore/Source/Common/JitSymbols.cpp
+@@ -2,7 +2,10 @@
+ #include <FEXCore/fextl/fmt.h>
+ 
+ #include "Common/JitSymbols.h"
++#include <FEXCore/Utils/MGTDiag.h>
+ 
++#include <mutex>
++
+ #include <fcntl.h>
+ #include <unistd.h>
+ 
+@@ -17,7 +20,8 @@
+ 
+ void JITSymbols::InitFile(uint32_t ProcessPID) {
+   // We can't use FILE here since we must be robust against forking processes closing our FD from under us.
+-  const auto PerfMap = fextl::fmt::format("/tmp/perf-{}.map", ProcessPID);
++  // With the diagnosis folder (MGT_FEX_DIAG) the map goes there: /tmp is no place a Windows build can write to.
++  const auto PerfMap = MGTDiag::On() ? MGTDiag::FilePath("fex-blocks", "map") : fextl::fmt::format("/tmp/perf-{}.map", ProcessPID);
+   fd = open(PerfMap.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644);
+ }
+ 
+@@ -126,13 +130,17 @@
+ void JITSymbols::WriteBuffer(FEXCore::JITSymbolBuffer* Buffer, bool ForceWrite) {
+   auto Now = std::chrono::steady_clock::now();
+   if (!ForceWrite) {
+-    if (((Buffer->LastWrite - Now) < Buffer->MAXIMUM_THRESHOLD) && Buffer->Offset < Buffer->NEEDS_WRITE_DISTANCE) {
++    // (Now - LastWrite: the other way round the time never passed, and a thread's last blocks stayed unwritten)
++    if (((Now - Buffer->LastWrite) < Buffer->MAXIMUM_THRESHOLD) && Buffer->Offset < Buffer->NEEDS_WRITE_DISTANCE) {
+       // Still buffering, no need to write.
+       return;
+     }
+   }
+ 
+   Buffer->LastWrite = Now;
++  // One writer at a time: a Windows build appends by seeking to the end and writing, which two threads can interleave.
++  static std::mutex WriteLock;
++  std::scoped_lock Lock {WriteLock};
+   auto Result = write(fd, Buffer->Buffer, Buffer->Offset);
+   if (Result == -1 && errno == EBADF) {
+     fd = -1;
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <cstdint>
+ #include <FEXCore/Utils/MGTEnv.h>
++#include <FEXCore/Utils/MGTDiag.h>
+ #ifdef ZYDIS_DISASSEMBLER
+ #include <Zydis/Zydis.h>
+ #endif
+@@ -120,6 +121,11 @@
+   if (Config.BlockJITNaming() || Config.GlobalJITNaming() || Config.LibraryJITNaming()) {
+     // Only initialize symbols file if enabled. Ensures we don't pollute /tmp with empty files.
+     Symbols.InitFile(Features.ProcessPID);
++  }
++  if (MGTDiag::On()) {
++    MGTDiag::Event(fextl::fmt::format("start: protected-code settings {}, block map {}, multiblock {}, largest block {} instructions",
++                                      ProtectedCodeOn() ? "on" : "off", Config.BlockJITNaming() ? "on" : "off",
++                                      Config.Multiblock() ? "on" : "off", Config.MaxInstPerBlock()));
+   }
+ 
+   uint64_t FrequencyCounter = FEXCore::GetCycleCounterFrequency();
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -22,6 +22,7 @@
+ #include <FEXCore/IR/IR.h>
+ #include <FEXCore/Utils/EnumUtils.h>
+ #include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/MGTDiag.h>
+ 
+ #include <FEXHeaderUtils/BitUtils.h>
+ 
+@@ -478,6 +479,9 @@
+ 
+   if (Is64BitMode && (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX || SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX)) {
+     // See MOVSegOp: in 64-bit mode the selector changes and the base stays.
++    if (MGTDiag::On()) {
++      MGTDiag::Event(fextl::fmt::format("translated: pop {} at {:#x}", SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX ? "fs" : "gs", Op->PC));
++    }
+     return;
+   }
+ 
+@@ -1312,6 +1316,9 @@
+         // (UpdatePrefixFromSegment would replace it). Refusing the instruction gave the program an
+         // illegal-instruction exception each time; copy protections run it as a probe.
+         _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, gs_idx));
++        if (MGTDiag::On()) {
++          MGTDiag::Event(fextl::fmt::format("translated: mov gs, r at {:#x}", Op->PC));
++        }
+       }
+       break;
+     case FEXCore::X86State::REG_RSP: // FS
+@@ -1322,6 +1329,9 @@
+       } else {
+         // As GS above.
+         _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, fs_idx));
++        if (MGTDiag::On()) {
++          MGTDiag::Event(fextl::fmt::format("translated: mov fs, r at {:#x}", Op->PC));
++        }
+       }
+       break;
+     default: UnimplementedOp(Op); return;
+@@ -3362,6 +3372,9 @@
+   }
+   // The address size prefix in 64-bit mode: EDI and ECX instead of RDI and RCX, as CMPS, SCAS and LODS do
+   const bool Addr32 = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0;
++  if (Addr32 && MGTDiag::On()) {
++    MGTDiag::Event(fextl::fmt::format("translated: stos with the address size prefix at {:#x}", Op->PC));
++  }
+   const auto RegSize = Addr32 ? OpSize::i32Bit : OpSize::iInvalid;
+ 
+   const auto Size = OpSizeFromSrc(Op);
+@@ -3415,6 +3428,9 @@
+   }
+   // The address size prefix in 64-bit mode: ESI, EDI and ECX, as in STOSOp
+   const bool Addr32 = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0;
++  if (Addr32 && MGTDiag::On()) {
++    MGTDiag::Event(fextl::fmt::format("translated: movs with the address size prefix at {:#x}", Op->PC));
++  }
+   const auto RegSize = Addr32 ? OpSize::i32Bit : OpSize::iInvalid;
+ 
+   // RA now can handle these to be here, to avoid DF accesses
+--- a/FEXCore/include/FEXCore/Utils/MGTDiag.h
++++ b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <FEXCore/fextl/fmt.h>
++#include <FEXCore/fextl/string.h>
++
++#include <atomic>
++#include <cstdlib>
++#include <fcntl.h>
++#include <mutex>
++#include <string_view>
++#include <unistd.h>
++
++// Diagnosis files, off by default: MGT_FEX_DIAG=<an existing folder> (a Unix path, or a Windows one in a Windows
++// build). Two files per process are written there:
++//   fex-events-<pid>.txt   one line per event worth knowing about a program (Event below), at most MaxEvents
++//   fex-blocks-<pid>.map   FEX's own block map (BlockJITNaming, FEX_BLOCKJITNAMING=1): where each translated block
++//                          is and which program address it was made from; a sampler's addresses are looked up in it
++namespace FEXCore::MGTDiag {
++inline const char* Folder() {
++  static const char* Value = std::getenv("MGT_FEX_DIAG");
++  return Value && Value[0] ? Value : nullptr;
++}
++
++// <folder>/<Name>-<pid>.<Ext>, or empty when the diagnosis is off
++inline fextl::string FilePath(std::string_view Name, std::string_view Ext) {
++  const char* Dir = Folder();
++  if (!Dir) {
++    return {};
++  }
++  fextl::string Path;
++#ifdef _WIN32
++  if (Dir[0] == '/') {
++    // a Unix path, as the launcher's other log variables give it
++    Path = "\\\\?\\unix";
++  }
++  Path += Dir;
++  for (auto& C : Path) {
++    if (C == '/') {
++      C = '\\';
++    }
++  }
++  Path += '\\';
++#else
++  Path = Dir;
++  Path += '/';
++#endif
++  Path += fextl::fmt::format("{}-{}.{}", Name, static_cast<unsigned>(::getpid()), Ext);
++  return Path;
++}
++
++inline constexpr uint32_t MaxEvents = 2000;
++inline std::mutex EventLock;
++inline std::atomic<uint32_t> EventCount {};
++inline int EventFD = -2; // -2: not opened yet
++
++inline bool On() {
++  return Folder() != nullptr;
++}
++
++// One line into fex-events-<pid>.txt. Cheap when the diagnosis is off; after MaxEvents lines nothing more is written.
++inline void Event(std::string_view Line) {
++  if (!On() || EventCount.load(std::memory_order_relaxed) >= MaxEvents) {
++    return;
++  }
++  std::scoped_lock Lock {EventLock};
++  if (EventFD == -2) {
++    EventFD = ::open(FilePath("fex-events", "txt").c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644);
++  }
++  if (EventFD < 0) {
++    return;
++  }
++  const uint32_t Number = EventCount.fetch_add(1, std::memory_order_relaxed);
++  const auto Text = Number + 1 == MaxEvents ? fextl::fmt::format("{}\n(the limit of {} lines: no more are written)\n", Line, MaxEvents) :
++                                              fextl::fmt::format("{}\n", Line);
++  [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
++}
++} // namespace FEXCore::MGTDiag

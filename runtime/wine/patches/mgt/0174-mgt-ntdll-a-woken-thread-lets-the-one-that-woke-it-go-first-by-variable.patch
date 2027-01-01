@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: a woken thread lets the one that woke it go first, by variable
+
+On Windows waking a thread takes longer than returning from NtSetEvent. Here it can be faster, and a program that writes a
+mark right after the signal finds the woken thread ahead of it. With MGT_WAKE_DELAY=<us> (1 to 100000) a thread that waited
+for a manual event goes on when the signalling thread has reached its next call, at the latest that long after the
+signal. Only for signals of threads that take jobs from a completion queue. Off without the variable.
+---
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -1193,6 +1193,43 @@ NTSTATUS WINAPI NtReleaseSemaphore( HANDLE handle, LONG count, ULONG *previous )
+ 
+ 
+ 
++/* MGT_WAKE_DELAY=<us> (1 to 100000, off without it): a thread that waited for a manual event goes on when the thread that signalled it has
++ * reached its next call, at the latest that long after the signal. On Windows waking a thread takes longer than returning from NtSetEvent;
++ * here it can be faster, and a program that writes a mark right after the signal finds the woken thread ahead of it.
++ * Only for signals of threads that take jobs from an I/O completion queue. */
++static unsigned long long wake_time[16384], wake_by[16384];
++static unsigned int wake_steps[65536];
++static unsigned char wake_manual[16384], wake_worker[65536];
++
++static int wake_delay(void)
++{
++    static int delay = -1;  /* in ns */
++
++    if (delay < 0)
++    {
++        const char *value = getenv( "MGT_WAKE_DELAY" );
++        int us = value ? atoi( value ) : 0;
++        delay = us > 0 && us <= 100000 ? us * 1000 : 0;
++    }
++    return delay;
++}
++
++static unsigned long long wake_now(void)
++{
++#ifdef __APPLE__
++    return clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
++#else
++    struct timespec ts;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return ts.tv_sec * 1000000000ull + ts.tv_nsec;
++#endif
++}
++
++static unsigned int wake_slot( HANDLE handle )
++{
++    return ((ULONG_PTR)handle >> 2) & 16383;
++}
++
+ /**************************************************************************
+  *              NtCreateEvent (NTDLL.@)
+  */
+@@ -1222,6 +1259,11 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
+     SERVER_END_REQ;
+ 
+     if (!ret) msync_mark_local_event( *handle );
++    if (!ret && wake_delay())
++    {
++        wake_manual[wake_slot( *handle )] = type == NotificationEvent;
++        __atomic_store_n( &wake_time[wake_slot( *handle )], 0, __ATOMIC_RELEASE );
++    }
+ 
+     free( objattr );
+     return ret;
+@@ -1257,10 +1299,51 @@ NTSTATUS WINAPI NtOpenEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
+ }
+ 
+ 
++/* this thread has reached its next call */
++static unsigned int note_call(void)
++{
++    return __atomic_add_fetch( &wake_steps[GetCurrentThreadId() & 0xffff], 1, __ATOMIC_RELEASE );
++}
++
++static void note_worker(void)
++{
++    note_call();
++    wake_worker[GetCurrentThreadId() & 0xffff] = TRUE;
++}
++
++static void note_signal( HANDLE handle )
++{
++    unsigned int slot = wake_slot( handle );
++
++    __atomic_store_n( &wake_by[slot], ((unsigned long long)note_call() << 32) | (GetCurrentThreadId() & 0xffff), __ATOMIC_RELEASE );
++    __atomic_store_n( &wake_time[slot], wake_now(), __ATOMIC_RELEASE );
++}
++
++static void wait_for_signaller( HANDLE handle )
++{
++    unsigned int slot = wake_slot( handle ), thread, step;
++    unsigned long long set, by;
++
++    if (!wake_manual[slot] || !(set = __atomic_load_n( &wake_time[slot], __ATOMIC_ACQUIRE ))) return;
++    by = __atomic_load_n( &wake_by[slot], __ATOMIC_ACQUIRE );
++    thread = by & 0xffff;
++    step = by >> 32;
++    if (!wake_worker[thread]) return;
++    for (;;)
++    {
++        unsigned long long now = wake_now();
++        BOOL called = __atomic_load_n( &wake_steps[thread], __ATOMIC_ACQUIRE ) != step;
++
++        if (called || now >= set + wake_delay()) return;
++        if (now < set + 50000) __asm__ __volatile__( "yield" );
++        else usleep( 20 );
++    }
++}
++
+ /******************************************************************************
+  *              NtSetEvent (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
++static NTSTATUS do_NtSetEvent( HANDLE handle, LONG *prev_state )
+ {
+     unsigned int ret;
+ 
+@@ -1286,6 +1369,15 @@ NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
+     return ret;
+ }
+ 
++NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
++{
++    NTSTATUS ret;
++
++    if (wake_delay()) note_signal( handle );
++    ret = do_NtSetEvent( handle, prev_state );
++    return ret;
++}
++
+ 
+ 
+ /******************************************************************************
+@@ -1300,7 +1392,7 @@ NTSTATUS WINAPI NtSetEventBoostPriority( HANDLE handle )
+ /******************************************************************************
+  *              NtResetEvent (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtResetEvent( HANDLE handle, LONG *prev_state )
++static NTSTATUS do_NtResetEvent( HANDLE handle, LONG *prev_state )
+ {
+     unsigned int ret;
+ 
+@@ -1326,6 +1418,16 @@ NTSTATUS WINAPI NtResetEvent( HANDLE handle, LONG *prev_state )
+     return ret;
+ }
+ 
++NTSTATUS WINAPI NtResetEvent( HANDLE handle, LONG *prev_state )
++{
++    NTSTATUS ret;
++
++    if (wake_delay()) note_call();
++    ret = do_NtResetEvent( handle, prev_state );
++    if (!ret && wake_delay()) wake_manual[wake_slot( handle )] = TRUE;
++    return ret;
++}
++
+ 
+ 
+ /******************************************************************************
+@@ -2446,7 +2548,7 @@ NTSTATUS WINAPI NtQueryTimer( HANDLE handle, TIMER_INFORMATION_CLASS class,
+ /******************************************************************
+  *		NtWaitForMultipleObjects (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WAIT_TYPE type,
++static NTSTATUS do_NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                                           BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+     union select_op select_op;
+@@ -2497,11 +2599,21 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
+     return ret;
+ }
+ 
++NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WAIT_TYPE type,
++                                          BOOLEAN alertable, const LARGE_INTEGER *timeout )
++{
++    NTSTATUS ret;
++
++    if (wake_delay()) note_call();
++    ret = do_NtWaitForMultipleObjects( count, handles, type, alertable, timeout );
++    return ret;
++}
++
+ 
+ /******************************************************************
+  *		NtWaitForSingleObject (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
++static NTSTATUS do_NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+     union select_op select_op;
+     UINT flags = SELECT_INTERRUPTIBLE;
+@@ -2559,6 +2671,16 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
+     return ret;
+ }
+ 
++NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
++{
++    NTSTATUS ret;
++
++    if (wake_delay()) note_call();
++    ret = do_NtWaitForSingleObject( handle, alertable, timeout );
++    if (!ret && wake_delay()) wait_for_signaller( handle );
++    return ret;
++}
++
+ 
+ /******************************************************************
+  *		NtSignalAndWaitForSingleObject (NTDLL.@)
+@@ -2970,7 +3092,7 @@ NTSTATUS WINAPI NtOpenIoCompletion( HANDLE *handle, ACCESS_MASK access, const OB
+ /***********************************************************************
+  *             NtSetIoCompletion (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtSetIoCompletion( HANDLE handle, ULONG_PTR key, ULONG_PTR value,
++static NTSTATUS do_NtSetIoCompletion( HANDLE handle, ULONG_PTR key, ULONG_PTR value,
+                                    NTSTATUS status, SIZE_T count )
+ {
+     unsigned int ret;
+@@ -2990,6 +3112,16 @@ NTSTATUS WINAPI NtSetIoCompletion( HANDLE handle, ULONG_PTR key, ULONG_PTR value
+     return ret;
+ }
+ 
++NTSTATUS WINAPI NtSetIoCompletion( HANDLE handle, ULONG_PTR key, ULONG_PTR value,
++                                   NTSTATUS status, SIZE_T count )
++{
++    NTSTATUS ret;
++
++    if (wake_delay()) note_call();
++    ret = do_NtSetIoCompletion( handle, key, value, status, count );
++    return ret;
++}
++
+ /***********************************************************************
+  *             NtSetIoCompletionEx (NTDLL.@)
+  *
+@@ -3023,7 +3155,7 @@ NTSTATUS WINAPI NtSetIoCompletionEx( HANDLE completion_handle, HANDLE completion
+ /***********************************************************************
+  *             NtRemoveIoCompletion (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *value,
++static NTSTATUS do_NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *value,
+                                       IO_STATUS_BLOCK *io, LARGE_INTEGER *timeout )
+ {
+     HANDLE wait_handle = NULL;
+@@ -3065,11 +3197,21 @@ NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *
+     return status;
+ }
+ 
++NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *value,
++                                      IO_STATUS_BLOCK *io, LARGE_INTEGER *timeout )
++{
++    NTSTATUS ret;
++
++    if (wake_delay()) note_worker();
++    ret = do_NtRemoveIoCompletion( handle, key, value, io, timeout );
++    return ret;
++}
++
+ 
+ /***********************************************************************
+  *             NtRemoveIoCompletionEx (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORMATION *info, ULONG count,
++static NTSTATUS do_NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORMATION *info, ULONG count,
+                                         ULONG *written, LARGE_INTEGER *timeout, BOOLEAN alertable )
+ {
+     HANDLE wait_handle = NULL;
+@@ -3132,6 +3274,16 @@ done:
+     return status;
+ }
+ 
++NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORMATION *info, ULONG count,
++                                        ULONG *written, LARGE_INTEGER *timeout, BOOLEAN alertable )
++{
++    NTSTATUS ret;
++
++    if (wake_delay()) note_worker();
++    ret = do_NtRemoveIoCompletionEx( handle, info, count, written, timeout, alertable );
++    return ret;
++}
++
+ 
+ /***********************************************************************
+  *             NtQueryIoCompletion (NTDLL.@)

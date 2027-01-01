@@ -1,0 +1,683 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 29 Dec 2026 04:00:00 +0300
+Subject: [PATCH] mgt winemac: the screen of a virtual desktop is a Mac window
+
+On a virtual desktop a program has one small screen, and its full-screen window is a window on the Mac. That window had
+no title bar and stayed in the display's top left corner, under the menu bar, where the mouse could not reach its lowest
+lines.
+
+A window that covers the virtual desktop now has the Mac's title bar with a close button. The virtual desktop has a place
+on the Mac, shared by its programs: the middle of the game's display at first, then where the user drags it, also on
+another display. Every place on the desktop (windows, pointer, pointer hold, clicks) is counted from it, so for the
+programs nothing moves: their window stays at 0,0, they get no message, and they go on drawing during the drag. Moving a
+dialog moves the whole screen with it. When its display goes away, the screen comes back to one that is there.
+
+Programs that are not on a virtual desktop: as before.
+---
+
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index c92e552709..9b7eb348b7 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -25,6 +25,8 @@
+ /* Internal notification sent on NSApp for display configuration changes. The
+    userInfo contains the two keys, NSNumbers for the effected CGDirectDisplayID
+    and the CGDisplayChangeSummaryFlags from the underlying CG callback. */
++/* Between programs: the virtual screen (macdrv_cocoa.h) has a new place. */
++static NSString* const WineVirtualScreenMovedNotification = @"WineVirtualScreenMoved";
+ static NSString* const WineDisplayConfigurationChangedNotification = @"WineDisplayConfigurationChanged";
+ static NSString* const WineDisplayConfigurationNotificationDisplayIDKey = @"DisplayID";
+ static NSString* const WineDisplayConfigurationNotificationFlagsKey = @"Flags";
+@@ -94,8 +96,14 @@ @interface WineApplicationController : NSObject <NSApplicationDelegate>
+     BOOL beenActive;
+ 
+     NSMutableSet* windowsBeingDragged;
++
++    CGRect clipRectFromWine;
++    BOOL followingVirtualScreen;
+ }
+ 
++@property (nonatomic) CGRect clipRectFromWine;
++@property (readonly, nonatomic) BOOL followingVirtualScreen;
++
+ @property (nonatomic) CGEventSourceKeyboardType keyboardType;
+ @property (readonly, copy, nonatomic) NSEvent* lastFlagsChanged;
+ @property (readonly, nonatomic) BOOL areDisplaysCaptured;
+@@ -131,6 +139,9 @@ - (BOOL) isAnyWineWindowVisible;
+     - (void) adjustWindowLevels;
+     - (void) updateFullscreenWindows;
+ 
++    - (void) observeVirtualScreen;
++    - (void) virtualScreenMoved;
++
+     - (BOOL) handleEvent:(NSEvent*)anEvent;
+     - (void) didSendEvent:(NSEvent*)anEvent;
+ 
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 90b8a1fab9..04e6ad5807 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -123,6 +123,7 @@ @implementation WineApplicationController
+     @synthesize cursorFrames, cursorTimer, cursor;
+     @synthesize mouseCaptureWindow;
+     @synthesize lastSetCursorPositionTime;
++    @synthesize clipRectFromWine, followingVirtualScreen;
+ 
+     + (void) initialize
+     {
+@@ -2212,6 +2213,37 @@ - (void) setRetinaMode:(BOOL)mode
+     /*
+      * ---------- NSApplicationDelegate methods ----------
+      */
++    /* A program on a virtual desktop: its windows follow the virtual screen, also when another program's window moved it. */
++    - (void) observeVirtualScreen
++    {
++        [[NSDistributedNotificationCenter defaultCenter] addObserver:self
++                                                            selector:@selector(virtualScreenMoved)
++                                                                name:WineVirtualScreenMovedNotification
++                                                              object:@(macdrv_virtual_screen_name())
++                                                  suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
++        [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
++                                                          object:nil
++                                                           queue:nil
++                                                      usingBlock:^(NSNotification *note){ macdrv_keep_virtual_screen_reachable(); }];
++    }
++
++    - (void) virtualScreenMoved
++    {
++        if (followingVirtualScreen) return;
++
++        followingVirtualScreen = TRUE;
++        for (WineWindow* window in [NSApp windows])
++        {
++            if ([window isKindOfClass:[WineWindow class]])
++                [window followVirtualScreen];
++        }
++        followingVirtualScreen = FALSE;
++
++        if (self.clippingCursor)
++            [self startClippingCursor:cgrect_desktop_from_win(clipRectFromWine)];
++        forceNextMouseMoveAbsolute = TRUE;
++    }
++
+     - (void)cgDisplay:(CGDirectDisplayID)display wasReconfiguredWithFlags:(CGDisplayChangeSummaryFlags)flags
+     {
+         NSDictionary *userInfo;
+@@ -2628,6 +2660,7 @@ int macdrv_clip_cursor(CGRect r)
+             }
+         }
+ 
++        controller.clipRectFromWine = r;
+         if (clipping)
+             ret = [controller startClippingCursor:rect];
+         else
+diff --git a/dlls/winemac.drv/cocoa_display.m b/dlls/winemac.drv/cocoa_display.m
+index 50f5b99bc3..d44364f5e7 100644
+--- a/dlls/winemac.drv/cocoa_display.m
++++ b/dlls/winemac.drv/cocoa_display.m
+@@ -26,6 +26,9 @@
+ #import <IOKit/graphics/IOGraphicsLib.h>
+ #import <Metal/Metal.h>
+ #include <dlfcn.h>
++#include <stdatomic.h>
++#import "cocoa_app.h"
++#import "cocoa_event.h"
+ 
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+@@ -64,6 +67,156 @@ CGPoint macdrv_main_display_origin(void)
+     return display ? CGDisplayBounds(display).origin : CGPointZero;
+ }
+ 
++/* The virtual screen (see macdrv_cocoa.h). The place is one 64-bit value, so that every thread of every program reads
++ * a whole one without a lock: x and y in half points (a window can be at one on a Retina display), never 0. */
++static struct macdrv_virtual_screen *virtual_screen;
++static CGSize virtual_screen_size;  /* in points; main thread */
++static const char *virtual_screen_name;
++
++#define PLACE_BIAS 0x40000000
++
++static uint64_t pack_place(CGPoint point)
++{
++    uint32_t x = lround(point.x * 2) + PLACE_BIAS, y = lround(point.y * 2) + PLACE_BIAS;
++    return (uint64_t)x << 32 | y;
++}
++
++static CGPoint unpack_place(uint64_t place)
++{
++    return CGPointMake(((int64_t)(place >> 32) - PLACE_BIAS) / 2.0, ((int64_t)(place & 0xffffffff) - PLACE_BIAS) / 2.0);
++}
++
++bool macdrv_on_virtual_screen(void)
++{
++    return virtual_screen != NULL;
++}
++
++const char *macdrv_virtual_screen_name(void)
++{
++    return virtual_screen_name;
++}
++
++CGPoint macdrv_desktop_origin(void)
++{
++    uint64_t place = virtual_screen ? atomic_load(&virtual_screen->place) : 0;
++    return place ? unpack_place(place) : macdrv_main_display_origin();
++}
++
++/* The part of a screen a window can use, less a title bar, from the top left corner of the Mac's desktop. */
++static CGRect room_for_virtual_screen(NSScreen *screen)
++{
++    NSRect room = [screen visibleFrame];
++    CGFloat title = NSHeight([NSWindow frameRectForContentRect:NSMakeRect(0, 0, 100, 100) styleMask:NSWindowStyleMaskTitled]) - 100;
++
++    return CGRectMake(NSMinX(room), NSMaxY([[NSScreen screens][0] frame]) - NSMaxY(room) + title, NSWidth(room), NSHeight(room) - title);
++}
++
++static NSScreen *screen_of_display(CGDirectDisplayID display)
++{
++    for (NSScreen *screen in [NSScreen screens])
++        if ([[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue] == display) return screen;
++    return [[NSScreen screens] firstObject];
++}
++
++/* The place in the room that is nearest to the wanted one. Larger than the room: its top left corner is kept. */
++static CGPoint place_in_room(CGPoint point, CGSize size, CGRect room)
++{
++    point.x = MAX(MIN(point.x, CGRectGetMaxX(room) - size.width), CGRectGetMinX(room));
++    point.y = MAX(MIN(point.y, CGRectGetMaxY(room) - size.height), CGRectGetMinY(room));
++    return point;
++}
++
++/* The display that shows most of the virtual screen, or the game's. */
++static NSScreen *screen_of_virtual_screen(CGPoint place)
++{
++    NSScreen *best = screen_of_display(macdrv_main_display());
++    CGFloat most = 0;
++
++    for (NSScreen *screen in [NSScreen screens])
++    {
++        CGRect shared = CGRectIntersection(room_for_virtual_screen(screen), (CGRect){ place, virtual_screen_size });
++        CGFloat area = CGRectIsNull(shared) ? 0 : shared.size.width * shared.size.height;
++        if (area > most) { most = area; best = screen; }
++    }
++    return best;
++}
++
++/* Main thread. */
++static void set_place(CGPoint origin)
++{
++    uint64_t place = pack_place(origin);
++
++    if (atomic_exchange(&virtual_screen->place, place) == place) return;
++    [[WineApplicationController sharedController] virtualScreenMoved];
++    [[NSDistributedNotificationCenter defaultCenter] postNotificationName:WineVirtualScreenMovedNotification
++                                                                   object:@(virtual_screen_name)
++                                                                 userInfo:nil
++                                                       deliverImmediately:YES];
++}
++
++/* The screen's size for programs, at first and after each change of it. It is in the middle of the game's display until
++ * the user moves it; then it stays where it is, moved only when it would no longer fit on its display. */
++void macdrv_set_virtual_screen_size(CGSize size)
++{
++    OnMainThread(^{
++        CGPoint place = macdrv_desktop_origin();
++        CGSize points = cgsize_mac_from_win(size);
++        uint64_t packed = pack_place(CGPointMake(points.width, points.height));
++        CGRect room;
++
++        if (!virtual_screen || ![[NSScreen screens] count]) return;
++        virtual_screen_size = points;
++        if (atomic_exchange(&virtual_screen->size, packed) == packed) return;  /* another program was first */
++
++        if (atomic_load(&virtual_screen->moved))
++            room = room_for_virtual_screen(screen_of_virtual_screen(place));
++        else
++        {
++            room = room_for_virtual_screen(screen_of_display(macdrv_main_display()));
++            place.x = floor(CGRectGetMidX(room) - points.width / 2);
++            place.y = floor(CGRectGetMidY(room) - points.height / 2);
++        }
++        set_place(place_in_room(place, points, room));
++    });
++}
++
++/* The user moved one of the windows (main thread). */
++void macdrv_virtual_screen_dragged(CGPoint origin)
++{
++    if (!virtual_screen || pack_place(origin) == atomic_load(&virtual_screen->place)) return;
++    atomic_store(&virtual_screen->moved, 1);
++    set_place(origin);
++}
++
++/* After a change of the displays: when no display shows the title bar any more, the screen comes back to one. */
++void macdrv_keep_virtual_screen_reachable(void)
++{
++    CGPoint now = macdrv_desktop_origin();
++    CGRect title = CGRectMake(now.x, now.y - 20, virtual_screen_size.width, 16);
++
++    if (!virtual_screen || !virtual_screen_size.width || ![[NSScreen screens] count]) return;
++    for (NSScreen *screen in [NSScreen screens])
++    {
++        CGRect room = room_for_virtual_screen(screen), shared;
++
++        room.origin.y -= 28;
++        room.size.height += 28;
++        shared = CGRectIntersection(room, title);
++        if (!CGRectIsNull(shared) && shared.size.width >= 60 && shared.size.height >= 8) return;
++    }
++    set_place(place_in_room(now, virtual_screen_size, room_for_virtual_screen(screen_of_virtual_screen(now))));
++}
++
++void macdrv_use_virtual_screen(struct macdrv_virtual_screen *screen, const char *name)
++{
++    OnMainThread(^{
++        if (virtual_screen) return;
++        virtual_screen_name = strdup(name);
++        virtual_screen = screen;
++        [[WineApplicationController sharedController] observeVirtualScreen];
++    });
++}
++
+ /***********************************************************************
+  *              convert_display_rect
+  *
+diff --git a/dlls/winemac.drv/cocoa_window.h b/dlls/winemac.drv/cocoa_window.h
+index 466ee870c7..f57625af25 100644
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -76,6 +76,10 @@ @interface WineWindow : NSPanel <NSWindowDelegate>
+ 
+     BOOL ignore_windowDeminiaturize;
+     BOOL ignore_windowResize;
++
++    NSRect virtualPlace;
++    BOOL hasVirtualPlace;
++    BOOL coversVirtualScreen;
+     BOOL fakingClose;
+ 
+     CAShapeLayer* contentViewMaskLayer;
+@@ -107,4 +111,6 @@ - (void) updateForCursorClipping;
+ 
+     - (void) setRetinaMode:(BOOL)mode;
+ 
++    - (void) followVirtualScreen;
++
+ @end
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index cffe38d9ac..0669307ce0 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -341,6 +341,8 @@ - (void) becameIneligibleChild;
+ 
+     - (void) windowDidDrawContent;
+ 
++    - (void) noteVirtualPlace;
++
+ @end
+ 
+ 
+@@ -1108,6 +1110,8 @@ + (WineWindow*) createWindowWithFeatures:(const struct macdrv_window_features*)w
+                  object:NSApp];
+ 
+         [window setFrameAndWineFrame:[window frameRectForContentRect:window_frame]];
++        window->coversVirtualScreen = wf->virtual_screen;
++        [window noteVirtualPlace];
+ 
+         return window;
+     }
+@@ -1131,7 +1135,9 @@ - (BOOL) preventResizing
+ 
+     - (BOOL) allowsMovingWithMaximized:(BOOL)inMaximized
+     {
+-        if (allow_immovable_windows && (disabled || inMaximized))
++        if (coversVirtualScreen)  /* moves the virtual screen, not the program's window */
++            return YES;
++        else if (allow_immovable_windows && (disabled || inMaximized))
+             return NO;
+         else if (cursor_clipping_locks_windows && [[WineApplicationController sharedController] clippingCursor])
+             return NO;
+@@ -1203,9 +1209,13 @@ - (void) setWindowFeatures:(const struct macdrv_window_features*)wf
+         NSUInteger newStyle = style_mask_for_features(wf) | (currentStyle & ~usedStyles);
+ 
+         self.preventsAppActivation = wf->prevents_app_activation;
++        coversVirtualScreen = wf->virtual_screen;
+ 
+         if (newStyle != currentStyle)
+         {
++            BOOL wasIgnoring = ignore_windowResize;
++            if (hasVirtualPlace) ignore_windowResize = TRUE;
++
+             NSString* title = [[[self title] copy] autorelease];
+             BOOL showingButtons = (currentStyle & (NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)) != 0;
+             BOOL shouldShowButtons = (newStyle & (NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)) != 0;
+@@ -1240,6 +1250,10 @@ - (void) setWindowFeatures:(const struct macdrv_window_features*)wf
+ 
+             if ([[self title] length] == 0 && [title length] > 0)
+                 [self setTitle:title];
++
++            // The program's part of the window stays where it is, the title bar comes on top of it or goes.
++            ignore_windowResize = wasIgnoring;
++            [self followVirtualScreen];
+         }
+ 
+         resizable = wf->resizable;
+@@ -1968,8 +1982,58 @@ - (void) setFrameAndWineFrame:(NSRect)frame
+ #endif
+     }
+ 
++    /* On a virtual desktop: where the window's content is on the virtual screen, in points from its top left corner. */
++    - (void) noteVirtualPlace
++    {
++        CGPoint origin = macdrv_desktop_origin();
++        NSRect content;
++
++        if (!macdrv_on_virtual_screen()) return;
++        content = [self contentRectForFrameRect:self.wine_fractionalFrame];
++        [[WineApplicationController sharedController] flipRect:&content];
++        virtualPlace = NSOffsetRect(content, -origin.x, -origin.y);
++        hasVirtualPlace = TRUE;
++    }
++
++    /* Puts the window at its place on the virtual screen. Wine is not told: for the program nothing moved. */
++    - (void) followVirtualScreen
++    {
++        CGPoint origin = macdrv_desktop_origin();
++        NSRect frame, now = self.wine_fractionalFrame;
++        BOOL wasIgnoring = ignore_windowResize;
++
++        if (!hasVirtualPlace) return;
++        frame = NSOffsetRect(virtualPlace, origin.x, origin.y);
++        [[WineApplicationController sharedController] flipRect:&frame];
++        frame = [self frameRectForContentRect:frame];
++        if (fabs(NSMinX(frame) - NSMinX(now)) < 0.5 && fabs(NSMinY(frame) - NSMinY(now)) < 0.5 &&
++            NSEqualSizes(frame.size, now.size))
++            return;
++
++        ignore_windowResize = TRUE;
++        [NSAnimationContext beginGrouping];
++        if (NSEqualSizes(frame.size, now.size) && [[self childWineWindows] count])
++        {
++            // As in -setFrameFromWine:, so that Cocoa doesn't take the child windows along: they follow by themselves.
++            NSRect bogusFrame = frame;
++            bogusFrame.size.width++;
++            [self setFrame:bogusFrame display:NO];
++        }
++        [self setFrameAndWineFrame:frame];
++        [NSAnimationContext endGrouping];
++        ignore_windowResize = wasIgnoring;
++        nonFullscreenFrame = frame;
++    }
++
+     - (void) setFrameFromWine:(NSRect)contentRect
+     {
++        if (macdrv_on_virtual_screen() && !NSIsEmptyRect(contentRect))
++        {
++            CGPoint origin = macdrv_desktop_origin();
++            virtualPlace = NSOffsetRect(contentRect, -origin.x, -origin.y);
++            hasVirtualPlace = TRUE;
++        }
++
+         /* Origin is (left, top) in a top-down space.  Need to convert it to
+            (left, bottom) in a bottom-up space. */
+         [[WineApplicationController sharedController] flipRect:&contentRect];
+@@ -2415,6 +2479,10 @@ - (NSRect) constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen
+         // it.
+         NSArray* screens = [NSScreen screens];
+         NSRect contentRect = [self contentRectForFrameRect:frameRect];
++
++        // A window has its place on the virtual screen, which is kept in reach as a whole.
++        if (hasVirtualPlace) return frameRect;
++
+         if (!screen_covered_by_rect(contentRect, screens) &&
+             frame_intersects_screens(frameRect, screens))
+             frameRect = [super constrainFrameRect:frameRect toScreen:screen];
+@@ -2965,6 +3033,24 @@ - (void)windowDidMove:(NSNotification *)notification
+     {
+         TRACE("win %p/%p\n", self.hwnd, self);
+ 
++        if (hasVirtualPlace && !ignore_windowResize && ![self inLiveResize])
++        {
++            NSRect content = [self contentRectForFrameRect:self.wine_fractionalFrame];
++
++            [[WineApplicationController sharedController] flipRect:&content];
++            if (NSEqualSizes(content.size, virtualPlace.size))
++            {
++                // Moving any window on a virtual desktop moves the whole screen. The program's window stays where it
++                // is on that screen, so the mouse stays right and can reach every part of it.
++                CGPoint origin = CGPointMake(NSMinX(content) - NSMinX(virtualPlace), NSMinY(content) - NSMinY(virtualPlace));
++
++                if (![[WineApplicationController sharedController] followingVirtualScreen])
++                    macdrv_virtual_screen_dragged(origin);
++                [[[self contentView] inputContext] invalidateCharacterCoordinates];
++                [self updateFullscreen];
++                return;
++            }
++        }
+         [self windowDidResize:notification];
+     }
+ 
+@@ -3003,6 +3089,7 @@ - (void)windowDidResize:(NSNotification *)notification skipSizeMove:(BOOL)skipSi
+                             resizing:[self inLiveResize]
+                         skipSizeMove:skipSizeMove];
+ 
++        [self noteVirtualPlace];
+         [[[self contentView] inputContext] invalidateCharacterCoordinates];
+         [self updateFullscreen];
+     }
+diff --git a/dlls/winemac.drv/gdi.c b/dlls/winemac.drv/gdi.c
+index b707f42125..b2843afeed 100644
+--- a/dlls/winemac.drv/gdi.c
++++ b/dlls/winemac.drv/gdi.c
+@@ -70,7 +70,9 @@ static void compute_desktop_rect(void)
+ 
+     for (i = 0; i < count; i++)
+         desktop_rect = CGRectUnion(desktop_rect, CGDisplayBounds(displayIDs[i]));
+-    desktop_rect = cgrect_win_from_desktop(desktop_rect);
++    /* counted from the display, also on a virtual desktop */
++    desktop_rect = CGRectOffset(desktop_rect, -macdrv_main_display_origin().x, -macdrv_main_display_origin().y);
++    desktop_rect = cgrect_win_from_mac(desktop_rect);
+ }
+ 
+ 
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index bda80a1145..5c7cdf2b49 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -197,23 +197,40 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+ extern CGPoint macdrv_main_display_origin(void);
+ extern bool macdrv_main_display_named(void);
+ 
++/* A program on a virtual desktop has one screen, which is a window on the Mac. Its place, the top left corner of that
++ * screen on the Mac's desktop, is shared by all programs on the virtual desktop; the user moves it. */
++struct macdrv_virtual_screen
++{
++    _Atomic(uint64_t) place;    /* half points, see cocoa_display.m; 0: not placed yet */
++    _Atomic(uint64_t) size;     /* the same way: the screen's size the place was chosen for */
++    _Atomic(uint32_t) moved;    /* the user has moved it */
++};
++extern void macdrv_use_virtual_screen(struct macdrv_virtual_screen *screen, const char *name);
++extern void macdrv_set_virtual_screen_size(CGSize size);
++extern bool macdrv_on_virtual_screen(void);
++extern void macdrv_virtual_screen_dragged(CGPoint origin);
++extern void macdrv_keep_virtual_screen_reachable(void);
++extern const char *macdrv_virtual_screen_name(void);
++/* 0,0 of Windows programs on the Mac's desktop: the virtual screen's corner, or the main display's. */
++extern CGPoint macdrv_desktop_origin(void);
++
+ /* For places on the desktop, not for sizes or places within a window. */
+ static inline CGPoint cgpoint_win_from_desktop(CGPoint point)
+ {
+-    CGPoint origin = macdrv_main_display_origin();
++    CGPoint origin = macdrv_desktop_origin();
+     return cgpoint_win_from_mac(CGPointMake(point.x - origin.x, point.y - origin.y));
+ }
+ 
+ static inline CGPoint cgpoint_desktop_from_win(CGPoint point)
+ {
+-    CGPoint origin = macdrv_main_display_origin();
++    CGPoint origin = macdrv_desktop_origin();
+     point = cgpoint_mac_from_win(point);
+     return CGPointMake(point.x + origin.x, point.y + origin.y);
+ }
+ 
+ static inline CGRect cgrect_win_from_desktop(CGRect rect)
+ {
+-    CGPoint origin = macdrv_main_display_origin();
++    CGPoint origin = macdrv_desktop_origin();
+     rect.origin.x -= origin.x;
+     rect.origin.y -= origin.y;
+     return cgrect_win_from_mac(rect);
+@@ -221,7 +238,7 @@ static inline CGRect cgrect_win_from_desktop(CGRect rect)
+ 
+ static inline CGRect cgrect_desktop_from_win(CGRect rect)
+ {
+-    CGPoint origin = macdrv_main_display_origin();
++    CGPoint origin = macdrv_desktop_origin();
+     rect = cgrect_mac_from_win(rect);
+     rect.origin.x += origin.x;
+     rect.origin.y += origin.y;
+@@ -461,6 +478,7 @@ extern int macdrv_register_hot_key(WineEventQueue *queue, unsigned int vkey, uns
+     unsigned int    utility:1;
+     unsigned int    shadow:1;
+     unsigned int    prevents_app_activation:1;
++    unsigned int    virtual_screen:1;   /* covers the virtual desktop: a title bar of the Mac's around the whole of it */
+ };
+ 
+ struct macdrv_window_state {
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index cc6958d85a..b0b7682759 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -81,17 +81,98 @@ static struct macdrv_window_features get_window_features_for_style(DWORD style,
+     return wf;
+ }
+ 
++/***********************************************************************
++ *              update_virtual_screen
++ *
++ * On a virtual desktop the program's screen is a window on the Mac. Its place is kept in a section that the programs on
++ * that desktop share, for as long as one of them runs. Called without the lock of the window data.
++ */
++static LONG virtual_width, virtual_height;  /* 0: not on a virtual desktop */
++
++static void update_virtual_screen(BOOL look)
++{
++    static const char prefix[] = "\\BaseNamedObjects\\__wine_mac_virtual_screen_";
++    LONG width, height;
++
++    if (!virtual_width)
++    {
++        HDESK desktop = NtUserGetThreadDesktop(GetCurrentThreadId());
++        WCHAR name[ARRAY_SIZE(prefix) + 64], *p = name + ARRAY_SIZE(prefix) - 1;
++        LARGE_INTEGER size = {.QuadPart = 4096};
++        OBJECT_ATTRIBUTES attr;
++        USEROBJECTFLAGS flags;
++        UNICODE_STRING str;
++        SIZE_T view = 0;
++        void *screen = NULL;
++        char ascii[64];
++        HANDLE section;
++        NTSTATUS status;
++        int i;
++
++        if (!look) return;
++        if (!NtUserGetObjectInformation(desktop, UOI_FLAGS, &flags, sizeof(flags), NULL) ||
++            !(flags.dwFlags & DF_WINE_VIRTUAL_DESKTOP)) return;
++
++        asciiz_to_unicode(name, prefix);
++        if (!NtUserGetObjectInformation(desktop, UOI_NAME, p, 64 * sizeof(WCHAR), NULL)) return;
++        for (i = 0; p[i] && i < ARRAY_SIZE(ascii) - 1; i++) ascii[i] = p[i] < 128 ? p[i] : '?';
++        ascii[i] = 0;
++
++        RtlInitUnicodeString(&str, name);
++        InitializeObjectAttributes(&attr, &str, OBJ_CASE_INSENSITIVE | OBJ_OPENIF, 0, NULL);
++        if ((status = NtCreateSection(&section, SECTION_MAP_READ | SECTION_MAP_WRITE, &attr, &size, PAGE_READWRITE, SEC_COMMIT, 0)) < 0 ||
++            (status = NtMapViewOfSection(section, NtCurrentProcess(), &screen, 0, 0, NULL, &view, ViewUnmap, 0, PAGE_READWRITE)) < 0)
++        {
++            WARN("no shared place for the virtual screen, status %#x\n", status);
++            return;
++        }
++        TRACE("on the virtual desktop %s\n", debugstr_w(p));
++        macdrv_use_virtual_screen(screen, ascii);
++    }
++
++    width = NtUserGetSystemMetrics(SM_CXSCREEN);
++    height = NtUserGetSystemMetrics(SM_CYSCREEN);
++    if (width == virtual_width && height == virtual_height) return;
++    virtual_height = height;
++    virtual_width = width;
++    macdrv_set_virtual_screen_size(CGSizeMake(width, height));
++}
++
++
++/***********************************************************************
++ *              covers_virtual_screen
++ *
++ * A program's full-screen window on a virtual desktop, not an overlay above one.
++ */
++static BOOL covers_virtual_screen(const struct macdrv_win_data *data, DWORD style, DWORD ex_style)
++{
++    const RECT *rect = &data->rects.visible;
++
++    return virtual_width && !data->shaped && !(ex_style & (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) &&
++           (!(ex_style & WS_EX_TOOLWINDOW) || (ex_style & WS_EX_APPWINDOW)) &&
++           rect->left <= 0 && rect->top <= 0 && rect->right >= virtual_width && rect->bottom >= virtual_height;
++}
++
++
+ /***********************************************************************
+  *              get_cocoa_window_features
+  */
+ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win_data *data, DWORD style, DWORD ex_style)
+ {
+     struct macdrv_window_features wf = {0};
++    BOOL covers = covers_virtual_screen(data, style, ex_style);
+ 
+     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
+-    if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
++    if (EqualRect(&data->rects.window, &data->rects.visible))
++    {
++        /* the title bar is the Mac's alone: the program's window has none and keeps its size */
++        if (covers) wf.title_bar = wf.close_button = wf.shadow = wf.virtual_screen = TRUE;
++        return wf;
++    }
+ 
+-    return get_window_features_for_style(style, ex_style, data->shaped);
++    wf = get_window_features_for_style(style, ex_style, data->shaped);
++    wf.virtual_screen = covers;
++    return wf;
+ }
+ 
+ 
+@@ -579,6 +660,7 @@ static struct macdrv_win_data *macdrv_create_win_data(HWND hwnd, const struct wi
+         return NULL;
+     }
+ 
++    update_virtual_screen(TRUE);
+     if (!(data = alloc_win_data(hwnd))) return NULL;
+     data->rects = *rects;
+ 
+@@ -1774,6 +1856,7 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+     unsigned int new_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+     struct window_rects old_rects;
+ 
++    update_virtual_screen(FALSE);
+     if (!(data = get_win_data(hwnd))) return;
+ 
+     thread_data = macdrv_thread_data();
+@@ -2126,6 +2209,13 @@ void macdrv_window_drag_begin(HWND hwnd, const macdrv_event *event)
+     }
+ 
+     NtUserClipCursor(NULL);
++    if (virtual_width)
++    {
++        /* The virtual screen moves, the program's window stays where it is on it: the program is not told, and goes on
++           drawing meanwhile. */
++        if ((data = get_win_data(hwnd))) data->drag_event = NULL;
++        goto done;
++    }
+     send_message(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+     NtUserReleaseCapture();
+ 

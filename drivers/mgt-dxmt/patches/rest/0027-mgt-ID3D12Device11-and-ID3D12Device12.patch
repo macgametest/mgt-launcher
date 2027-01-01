@@ -1,0 +1,113 @@
+ID3D12Device11 (CreateSampler2) and ID3D12Device12 (GetResourceAllocationInfo3). A program that finds ID3D12Device10 may use them without a look at the answer (Flight Simulator 2024 at one of its challenges). For every game.
+
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -353,7 +353,7 @@ public:
+         riid == __uuidof(ID3D12Device1) || riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) ||
+         riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) || riid == __uuidof(ID3D12Device6) ||
+         riid == __uuidof(ID3D12Device7) || riid == __uuidof(ID3D12Device8) || riid == __uuidof(ID3D12Device9) ||
+-        riid == __uuidof(ID3D12Device10)) {
++        riid == __uuidof(ID3D12Device10) || riid == MGT_ID3D12Device11::iid || riid == MGT_ID3D12Device12::iid) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -2141,6 +2141,53 @@ public:
+     );
+   }
+ 
++  void STDMETHODCALLTYPE
++  CreateSampler2(const MGT_D3D12_SAMPLER_DESC2 *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
++    if (!pDesc)
++      return CreateSampler(nullptr, Descriptor);
++    if (pDesc->Flags) {
++      static std::atomic<unsigned> warned = {0};
++      if (warned.fetch_add(1, std::memory_order_relaxed) < 4)
++        WARN("CreateSampler2: flags ", pDesc->Flags, " not supported, made without them");
++    }
++    D3D12_SAMPLER_DESC desc = {pDesc->Filter, pDesc->AddressU, pDesc->AddressV, pDesc->AddressW, pDesc->MipLODBias,
++                               pDesc->MaxAnisotropy, pDesc->ComparisonFunc, {}, pDesc->MinLOD, pDesc->MaxLOD};
++    if (!(pDesc->Flags & 1))
++      memcpy(desc.BorderColor, pDesc->FloatBorderColor, sizeof(desc.BorderColor));
++    else
++      for (unsigned i = 0; i < 4; i++)
++        desc.BorderColor[i] = FLOAT(pDesc->UintBorderColor[i]);
++    CreateSampler(&desc, Descriptor);
++  }
++
++  D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
++  GetResourceAllocationInfo3(
++      D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT VisibleMask, UINT ResourceDescCount, const D3D12_RESOURCE_DESC1 *pDescs,
++      const UINT32 *pNumCastableFormats, const DXGI_FORMAT *const *ppCastableFormats,
++      D3D12_RESOURCE_ALLOCATION_INFO1 *pAllocationInfos
++  ) {
++    // A list keeps a texture's format views, without which Metal may want more room for it: each is asked about by
++    // itself, as it will be made.
++    __ret->SizeInBytes = 0;
++    __ret->Alignment = 1;
++    for (UINT i = 0; i < ResourceDescCount; i++) {
++      CastableFormatsScope castable(pNumCastableFormats && pNumCastableFormats[i]);
++      D3D12_RESOURCE_ALLOCATION_INFO one;
++      GetResourceAllocationInfo2(&one, VisibleMask, 1, &pDescs[i], nullptr);
++      if (one.SizeInBytes == ~0ull) { // not a valid description
++        *__ret = one;
++        return __ret;
++      }
++      const UINT64 offset = align(__ret->SizeInBytes, one.Alignment);
++      if (pAllocationInfos)
++        pAllocationInfos[i] = {offset, one.Alignment, one.SizeInBytes};
++      __ret->SizeInBytes = offset + one.SizeInBytes;
++      __ret->Alignment = std::max(__ret->Alignment, one.Alignment);
++    }
++    __ret->SizeInBytes = align(__ret->SizeInBytes, __ret->Alignment);
++    return __ret;
++  }
++
+   HRESULT STDMETHODCALLTYPE
+   CreateReservedResource2(
+       const D3D12_RESOURCE_DESC *pDesc, D3D12_BARRIER_LAYOUT InitialLayout, const D3D12_CLEAR_VALUE *OptimizedClearValue,
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -329,7 +329,42 @@ SupportedSampleCount(WMT::Device device, uint32_t asked) {
+   return count ? count : 1;
+ }
+ 
+-class MTLD3D12Device : public ID3D12Device10 {
++// MGT: the two interfaces after ID3D12Device10, which the mingw header ends with. Written from Microsoft's documents: each
++// adds one function at the end of the one before. A game that found ID3D12Device10 may call GetResourceAllocationInfo3
++// without a look at whether ID3D12Device12 was given (Flight Simulator 2024 does, for a texture with castable formats).
++struct MGT_D3D12_SAMPLER_DESC2 {
++  D3D12_FILTER Filter;
++  D3D12_TEXTURE_ADDRESS_MODE AddressU;
++  D3D12_TEXTURE_ADDRESS_MODE AddressV;
++  D3D12_TEXTURE_ADDRESS_MODE AddressW;
++  FLOAT MipLODBias;
++  UINT MaxAnisotropy;
++  D3D12_COMPARISON_FUNC ComparisonFunc;
++  union {
++    FLOAT FloatBorderColor[4];
++    UINT UintBorderColor[4];
++  };
++  FLOAT MinLOD;
++  FLOAT MaxLOD;
++  UINT Flags; // 1: the border color is of integers, 2: coordinates in texels
++};
++
++struct MGT_ID3D12Device11 : public ID3D12Device10 {
++  static constexpr GUID iid = {0x5405c344, 0xd457, 0x444e, {0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39}};
++  virtual void STDMETHODCALLTYPE
++  CreateSampler2(const MGT_D3D12_SAMPLER_DESC2 *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) = 0;
++};
++
++struct MGT_ID3D12Device12 : public MGT_ID3D12Device11 {
++  static constexpr GUID iid = {0x5af5c532, 0x4c91, 0x4cd0, {0xb5, 0x41, 0x15, 0xa4, 0x05, 0x39, 0x5f, 0xc5}};
++  virtual D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo3(
++      D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT VisibleMask, UINT ResourceDescCount, const D3D12_RESOURCE_DESC1 *pDescs,
++      const UINT32 *pNumCastableFormats, const DXGI_FORMAT *const *ppCastableFormats,
++      D3D12_RESOURCE_ALLOCATION_INFO1 *pAllocationInfos
++  ) = 0;
++};
++
++class MTLD3D12Device : public MGT_ID3D12Device12 {
+ public:
+   virtual WMT::Device GetMTLDevice() = 0;
+ 

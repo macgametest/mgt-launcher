@@ -1,0 +1,57 @@
+{
+  "id": "flight-simulator-2020",
+  "name": "Microsoft Flight Simulator (2020)",
+  "order": 43,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9NRRJLLXM68V"
+    }
+  ],
+  "exeNames": [
+    "FlightSimulator.exe"
+  ],
+  "folderNames": [
+    "Microsoft Flight Simulator 2020"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "-FastLaunch",
+  "extras": [],
+  "saveHints": [],
+  "status": "tested",
+  "note": "64-bit Direct3D 12, from the Xbox store, with DLSS, on D3DMetal; MGT DXMT is the alternative.",
+  "shortNote": "Direct3D 12, with DLSS. MGT DXMT is the alternative.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "FEX_DISABLEL2CACHE",
+      "value": "0"
+    },
+    {
+      "name": "MGT_FEX_L2_MB",
+      "value": "512"
+    },
+    {
+      "name": "MGT_FEX_WRITABLE_MAXINST",
+      "value": "120"
+    },
+    {
+      "name": "MGT_DLL_LAYERS",
+      "value": "d3d12.dll=volumes"
+    }
+  ],
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
+    },
+    {
+      "backend": "mgt-dxmt",
+      "result": "Tested"
+    }
+  ]
+}

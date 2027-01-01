@@ -1,0 +1,82 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: no frame is shown while the layer's view is far smaller than the drawable
+
+A window gets its size before its view does: the layer's drawable takes the swap chain's size at once, the view is
+moved on the Mac's main thread a moment later. A program that sizes its window right before its first frame (a 1x1
+window made 2560x1440, 17 ms before the frame) so handed the system a 2560 wide frame for a view 1 point wide. Nothing
+of it could be seen, and the Metal performance HUD, which sizes its panel by drawable over view and limits nothing, asked
+for a texture 896000 wide and aborted the process (shown without Wine: a layer in a view 1 point wide with a 2560
+drawable, one frame presented, MTL_HUD_ENABLED=1).
+
+A frame takes no drawable while the view, in pixels, is under 1/16 of the drawable in width or height: the path of a
+layer that has no drawable to give. The next frame is asked again. MULLION_PRESENT_ANY_VIEW=1 shows every frame as
+before. Upstream's main of 2026-12-01 (2f023cc) sets the two sizes the same way.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+diff --git a/src/mullion/mullion_presenter.cpp b/src/mullion/mullion_presenter.cpp
+index 1ff7f33..5bb5823 100644
+--- a/src/mullion/mullion_presenter.cpp
++++ b/src/mullion/mullion_presenter.cpp
+@@ -41,6 +41,31 @@ Presenter::upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32
+   return true;
+ }
+ 
++// MGT: a window gets its size before its view does (the view is the Mac's main thread's to move), so a program that
++// sizes its window right before a frame hands the system a frame for a view still as small as the window was. Nothing
++// of it could be seen; and what the system draws over a frame is scaled by drawable over view: the Metal performance
++// HUD then asks for a texture wider than Metal allows and aborts the process (view 1 point, drawable 2560 pixels: width
++// 896000). Such a frame takes no drawable, as when the layer has none to give. 1/16 is far from any use: a small swap
++// chain in a small window is 1/1. MULLION_PRESENT_ANY_VIEW=1 shows every frame as before.
++bool
++Presenter::viewShows(double width, double height) {
++  static const bool any_view = env::getEnvVar("MULLION_PRESENT_ANY_VIEW") == "1";
++  if (any_view || !layer_)
++    return true;
++  WMTLayerProps props{};
++  layer_.getProps(props);
++  double scale = native_contents_scale_ > 0 ? native_contents_scale_ : 1.0;
++  bool shows = props.bounds_width * scale * 16 >= width && props.bounds_height * scale * 16 >= height;
++  if (shows != !view_too_small_) {
++    view_too_small_ = !shows;
++    Logger::info(str::format(
++        shows ? "frames are shown again: the view is " : "no frame is shown while the view is ", props.bounds_width, "x",
++        props.bounds_height, " points and the drawable ", width, "x", height
++    ));
++  }
++  return shows;
++}
++
+ double
+ Presenter::screenRefreshRate(bool primary) {
+   WMTDisplayDescription desc{};
+@@ -191,7 +216,7 @@ Presenter::encodeCommands(
+   layer_.setProps(state.layer_props);
+   layer_.setColorSpace(state.colorspace);
+ 
+-  auto drawable = layer_ ? layer_.nextDrawable() : WMT::MetalDrawable{};
++  auto drawable = layer_ && viewShows(width, height) ? layer_.nextDrawable() : WMT::MetalDrawable{};
+   auto number = ++frames_;
+   if (drawable)
+     drawable.countPresent(statistics_, number);
+diff --git a/src/mullion/mullion_presenter.hpp b/src/mullion/mullion_presenter.hpp
+index 5044e06..f459769 100644
+--- a/src/mullion/mullion_presenter.hpp
++++ b/src/mullion/mullion_presenter.hpp
+@@ -90,6 +90,8 @@ public:
+   // display's (in fullscreen) or the window's resolution. false while the layer has no size, or one smaller than the
+   // input (the caller upscales by its factor then)
+   bool upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32_t &width, uint32_t &height);
++  // MGT: whether a frame of this size can be shown: not while the layer's view is under 1/16 of it in width or height
++  bool viewShows(double width, double height);
+ 
+   // the refresh rate of the primary display or the other one (WMTGetDisplayDescription); 0 where unknown
+   static double screenRefreshRate(bool primary);
+@@ -157,6 +159,7 @@ private:
+   WMT::Reference<WMT::PresentStatistics> statistics_ = WMT::MakePresentStatistics();
+   // the frames encoded
+   uint64_t frames_ = 0;
++  bool view_too_small_ = false; // MGT: the last frame was held back for it (viewShows)
+   std::deque<WindowFrame> window_frames_;
+   std::chrono::steady_clock::time_point window_last_draw_;
+   mullion::mutex window_mutex_;

@@ -1,0 +1,440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Thu, 17 Dec 2026 23:55:00 +0300
+Subject: [PATCH] mgt ntdll, server: msync hands an event's signal to the waiting thread
+
+On top of 0118. On Windows SetEvent releases the waiting thread itself: a ResetEvent or another SetEvent right after takes
+nothing back. msync only marked the event and woke the thread, which then looked at the mark. When the mark was gone by
+then, the thread slept on. So SetEvent + ResetEvent and PulseEvent missed nearly every waiting thread, a single one too,
+and two SetEvents in a row released one thread instead of two. A game whose main loop sets and resets one event in every
+pass, while a loading thread waits on it, stood still for 10 to 20 seconds.
+
+- A wait on one event lists the thread's wait slot at it, as a wait on several objects does. SetEvent writes "released by
+  this event" into the slot in one atomic step and wakes the thread. An auto-reset event that released a thread is not
+  signaled afterwards; a manual-reset event releases all of them. (Linux' ntsync does it in the same way.)
+- The slot word holds the number of the wait, so a late SetEvent never reaches the thread's next wait. A thread claims its
+  slot before it takes an object itself: never two objects for one wait.
+- The wineserver does the same for events it sets, so PulseEvent, which goes through it, is right as well. A thread that
+  ends after it was released passes an auto-reset event on.
+- A wait with an event in it that finds an object's list full (63 threads) is the wineserver's altogether.
+- The shared memory has a new size: with a wineserver from before this patch msync is not used.
+
+Limits: a wait for all of several objects still misses a pulse; a wait with a mutex in it goes to the wineserver after
+10 ms and can miss a pulse in that moment.
+
+---
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -97,12 +97,24 @@
+ #define MSYNC_MAP_GRANULE       0x10000
+ #define MSYNC_WAITERS_OFFSET    0x1000000
+ #define MSYNC_SLOT_OBJS_OFFSET  0x11000000
+-#define MSYNC_SHM_SIZE          0x12000000
++#define MSYNC_SHM_SIZE          0x12010000  /* also tells an older wineserver from this one */
+ #define MSYNC_MAX_STATES        (MSYNC_WAITERS_OFFSET / 16)
+ #define MSYNC_LIST_SLOTS        63  /* many: all worker threads of a game often wait on one common event as well */
+ #define MSYNC_LISTED            1u        /* in msync_waiters.counts: one listed thread */
+ #define MSYNC_SLEEPER           0x10000u  /* in msync_waiters.counts: one thread asleep on the state */
+ 
++/* What a wait slot's low says; also in server/msync.c. A wait for one of several objects, or for one event, takes a
++ * signal that an event hands to it: on Windows SetEvent releases the waiting thread itself, so a ResetEvent or another
++ * SetEvent right after does not matter to that thread. The number of the wait is in the word, so a signal never reaches
++ * the thread's next wait. The thread claims its slot before it takes an object itself: never two for one wait. */
++#define MSYNC_SLOT_LOOK         1u        /* the whole word: asleep, looks at its objects when it is woken */
++#define MSYNC_SLOT_ARMED        2u        /* waits, maybe asleep */
++#define MSYNC_SLOT_WOKEN        3u        /* waits, was woken to look at its objects */
++#define MSYNC_SLOT_CLAIMED      4u        /* takes an object itself right now */
++#define MSYNC_SLOT_HANDED       5u        /* released by the event whose shm_idx is in the word */
++#define MSYNC_SLOT_KIND( word ) ((word) & 0xf)
++#define MSYNC_SLOT_WORD( number, kind ) (((unsigned int)(number) << 4) | (kind))
++
+ struct msync_waiters
+ {
+     unsigned int   counts;
+@@ -143,6 +155,7 @@
+ static __thread unsigned int msync_wait_slot_idx;
+ static __thread struct msync_shared_state *msync_wait_slot;
+ static __thread unsigned int *msync_wait_slot_objs;
++static __thread unsigned int msync_wait_number;
+ 
+ /* A thread that is ended or suspended while it holds a lock would hold up all the others, so that waits until it has
+  * let go: signals stay blocked in between. */
+@@ -726,12 +739,58 @@
+ static BOOL msync_wake_slot( unsigned int slot_idx )
+ {
+     struct msync_shared_state *slot = map_msync_state( slot_idx, msync_shared_fd );
++    unsigned int word, woken;
+ 
+-    if (!slot || !msync_atomic_compare_exchange( &slot->low, 1, 0 )) return FALSE;
++    if (!slot) return FALSE;
++    word = msync_atomic_load( &slot->low );
++    if (word == MSYNC_SLOT_LOOK) woken = 0;
++    else if (MSYNC_SLOT_KIND( word ) == MSYNC_SLOT_ARMED) woken = word - MSYNC_SLOT_ARMED + MSYNC_SLOT_WOKEN;
++    else return FALSE;
++    if (!msync_atomic_compare_exchange( &slot->low, word, woken )) return FALSE;
+     msync_wake_address( &slot->low, FALSE );
+     return TRUE;
+ }
+ 
++/* Releases the thread at this place of an event's list, if it waits. The word is read before the place is checked: so
++ * it is of the wait that is listed here, or the exchange fails. */
++static BOOL msync_hand_to( struct msync_waiters *waiters, unsigned int place, unsigned int shm_idx )
++{
++    struct msync_shared_state *slot;
++    unsigned int word, slot_idx, tries = 0;
++
++    for (;;)
++    {
++        if (!(slot_idx = __atomic_load_n( &waiters->slots[place], __ATOMIC_SEQ_CST ))) return FALSE;
++        if (!(slot = map_msync_state( slot_idx, msync_shared_fd ))) return FALSE;
++        word = msync_atomic_load( &slot->low );
++        if (__atomic_load_n( &waiters->slots[place], __ATOMIC_SEQ_CST ) != slot_idx) continue;
++        switch (MSYNC_SLOT_KIND( word ))
++        {
++        case MSYNC_SLOT_ARMED:
++        case MSYNC_SLOT_WOKEN:
++            if (!msync_atomic_compare_exchange( &slot->low, word, MSYNC_SLOT_WORD( shm_idx, MSYNC_SLOT_HANDED ))) break;
++            if (MSYNC_SLOT_KIND( word ) == MSYNC_SLOT_ARMED) msync_wake_address( &slot->low, FALSE );
++            return TRUE;
++        case MSYNC_SLOT_CLAIMED:  /* a few instructions long, unless the thread is suspended just there */
++            if (++tries > 2000) return FALSE;
++            if (!(tries % 64)) sched_yield();
++            break;
++        default:
++            return FALSE;
++        }
++    }
++}
++
++/* Releases up to count of the threads that wait on an event now; how many it were. */
++static unsigned int msync_hand_over( struct msync_waiters *waiters, unsigned int shm_idx, unsigned int count )
++{
++    unsigned int i, done = 0;
++
++    if (!(__atomic_load_n( &waiters->counts, __ATOMIC_SEQ_CST ) % MSYNC_SLEEPER)) return 0;
++    for (i = 0; i < MSYNC_LIST_SLOTS && done < count; i++) if (msync_hand_to( waiters, i, shm_idx )) done++;
++    return done;
++}
++
+ /* Wakes up to count threads listed at an object. A thread that is awake already does not count: it looks at all of its
+  * objects once more before it sleeps, and when it leaves it passes on what it did not take (msync_unlist). */
+ static void msync_wake_listed( struct msync_waiters *waiters, unsigned int count )
+@@ -760,12 +819,14 @@
+ NTSTATUS msync_set_event( HANDLE handle, LONG *prev_state )
+ {
+     struct msync_fast_state fast;
++    struct msync_waiters *waiters;
+     union msync_snapshot old, new;
+     NTSTATUS ret;
+ 
+     if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
+     if (!msync_handle_kind_matches( handle, MSYNC_KIND_EVENT )) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = msync_get_state( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &fast ))) return ret;
++    if (!(waiters = get_msync_waiters( fast.shm_idx ))) return STATUS_NOT_IMPLEMENTED;
+     do
+     {
+         if (!msync_read( fast.ptr, INPROC_SYNC_EVENT, MSYNC_SERVER_WAITERS | MSYNC_MULTI_WAITERS, &old ) ||
+@@ -774,12 +835,21 @@
+             TRACE( "fallback event set handle %p stale or server-owned state\n", handle );
+             return STATUS_NOT_IMPLEMENTED;
+         }
++        /* an auto-reset event that releases a waiting thread is not signaled afterwards */
++        if (!old.state.high && msync_hand_over( waiters, fast.shm_idx, 1 ))
++        {
++            if (prev_state) *prev_state = old.state.low;
++            return STATUS_SUCCESS;
++        }
+         new = old;
+         new.state.low = 1;
+     } while (!msync_change( fast.ptr, &old, &new ));
+ 
+     if (prev_state) *prev_state = old.state.low;
+-    if (!old.state.low) msync_wake( &fast, old.state.high ? UINT_MAX : 1 );
++    if (old.state.low) return STATUS_SUCCESS;
++    if (old.state.high) msync_hand_over( waiters, fast.shm_idx, UINT_MAX );
++    /* those that wait for all of several objects, and one that came to an auto-reset event in between */
++    msync_wake( &fast, old.state.high ? UINT_MAX : 1 );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -1101,6 +1171,9 @@
+     return TRUE;
+ }
+ 
++static NTSTATUS msync_wait_event_listed( HANDLE handle, const struct msync_fast_state *fast,
++                                         unsigned long long deadline );
++
+ /* one wait on one object of this type; every way to sleep on an object's own state is in here */
+ static NTSTATUS msync_wait_single( HANDLE handle, int type, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+@@ -1127,7 +1200,12 @@
+     {
+         if (timeout && !timeout->QuadPart) return STATUS_TIMEOUT;
+         if (timeout) deadline = msync_deadline( timeout );
+-        msync_spin( &state, &types, 1, tid );
++        if (msync_spin( &state, &types, 1, tid ) && (ret = consume_state( state, type, tid )) != STATUS_TIMEOUT)
++        {
++            if (ret == STATUS_ABANDONED) msync_refresh_cache_generation( handle, state );
++            return ret;
++        }
++        if (type == INPROC_SYNC_EVENT) return msync_wait_event_listed( handle, &fast, deadline );
+ 
+         if (!(waiters = get_msync_waiters( fast.shm_idx ))) return STATUS_NOT_IMPLEMENTED;
+         __atomic_add_fetch( &waiters->counts, MSYNC_SLEEPER, __ATOMIC_SEQ_CST );
+@@ -1456,8 +1534,13 @@
+                                        const unsigned int *shm_idxs, const unsigned int *generations,
+                                        const unsigned short *types, DWORD count, unsigned long long deadline )
+ {
++    const unsigned int number = ++msync_wait_number & 0x7ffffff;  /* the word stays positive: it is compared as an int */
++    const unsigned int armed = MSYNC_SLOT_WORD( number, MSYNC_SLOT_ARMED );
++    const unsigned int claimed = MSYNC_SLOT_WORD( number, MSYNC_SLOT_CLAIMED );
++    int *low = &msync_wait_slot->low, tid = GetCurrentThreadId();
+     struct timespec sleep;
+-    BOOL mutex = FALSE;
++    BOOL mutex = FALSE, listed;
++    unsigned int word;
+     NTSTATUS ret;
+     DWORD i;
+ 
+@@ -1467,30 +1550,74 @@
+         if (msync_has_server_waiters( states[i] )) return STATUS_NOT_IMPLEMENTED;
+     }
+ 
+-    __atomic_store_n( &msync_wait_slot->low, 1, __ATOMIC_SEQ_CST );
+-    if (!msync_list( shm_idxs, states, types, count )) return STATUS_NOT_IMPLEMENTED;
+-    for (;;)
++    __atomic_store_n( low, armed, __ATOMIC_SEQ_CST );
++    ret = STATUS_NOT_IMPLEMENTED;
++    if ((listed = msync_list( shm_idxs, states, types, count ))) for (;;)
+     {
+-        if ((ret = consume_waitany_states( handles, states, generations, types, count )) != STATUS_TIMEOUT) break;
++        word = msync_atomic_load( low );
++        if (MSYNC_SLOT_KIND( word ) == MSYNC_SLOT_HANDED) break;
++        if (word != armed && !msync_atomic_compare_exchange( low, word, armed )) continue;
++
++        for (i = 0; i < count; i++)
++        {
++            if (__atomic_load_n( &states[i]->generation, __ATOMIC_SEQ_CST ) != generations[i] ||
++                msync_state_type( states[i] ) != types[i])
++            {
++                TRACE( "fallback multiple wait stale state index %u\n", (unsigned int)i );
++                ret = STATUS_NOT_IMPLEMENTED;
++                goto done;
++            }
++            if (msync_state_ready( states[i], types[i], tid )) break;
++        }
++        if (i < count)
++        {
++            if (!msync_atomic_compare_exchange( low, armed, claimed )) continue;
++            /* a manual-reset event that was signaled while this thread waits has released it, reset by now or not */
++            if (types[i] == INPROC_SYNC_EVENT && __atomic_load_n( &states[i]->high, __ATOMIC_SEQ_CST ))
++            {
++                ret = STATUS_WAIT_0 + i;
++                break;
++            }
++            ret = consume_waitany_states( &handles[i], &states[i], &generations[i], &types[i], 1 );
++            if (ret == STATUS_WAIT_0 || ret == STATUS_ABANDONED_WAIT_0) ret += i;
++            if (ret != STATUS_TIMEOUT) break;
++            __atomic_store_n( low, armed, __ATOMIC_SEQ_CST );  /* another thread was faster */
++            continue;
++        }
++
++        ret = STATUS_TIMEOUT;
+         if (!msync_sleep_time( deadline, &sleep )) break;
+-        if ((ret = msync_wait_address( &msync_wait_slot->low, 1, &sleep )) == STATUS_NOT_IMPLEMENTED) break;
++        if ((ret = msync_wait_address( low, armed, &sleep )) == STATUS_NOT_IMPLEMENTED) break;
+         if (ret == STATUS_TIMEOUT && mutex && !deadline)  /* see msync_wait_single */
+         {
+             ret = STATUS_NOT_IMPLEMENTED;
+             break;
+         }
+-        for (i = 0; i < count; i++) if (msync_has_server_waiters( states[i] )) break;
+-        if (i < count)
++        ret = STATUS_NOT_IMPLEMENTED;
++    }
++done:
++    /* the end of this wait: from here on no event can release it any more, and one that did counts */
++    word = __atomic_exchange_n( low, 0, __ATOMIC_SEQ_CST );
++    if (MSYNC_SLOT_KIND( word ) == MSYNC_SLOT_HANDED)
++        for (i = 0; i < count; i++) if (shm_idxs[i] == word >> 4)
+         {
+-            ret = STATUS_NOT_IMPLEMENTED;
++            ret = STATUS_WAIT_0 + i;
+             break;
+         }
+-        __atomic_store_n( &msync_wait_slot->low, 1, __ATOMIC_SEQ_CST );
+-    }
+-    msync_unlist( shm_idxs, states, types, count );
++    if (listed) msync_unlist( shm_idxs, states, types, count );
+     return ret;
+ }
+ 
++static NTSTATUS msync_wait_event_listed( HANDLE handle, const struct msync_fast_state *fast,
++                                         unsigned long long deadline )
++{
++    struct msync_shared_state *state = fast->ptr;
++    unsigned short type = INPROC_SYNC_EVENT;
++
++    if (get_msync_wait_slot() || !msync_wait_slot_objs) return STATUS_NOT_IMPLEMENTED;
++    return msync_wait_any_listed( &handle, &state, &fast->shm_idx, &fast->generation, &type, 1, deadline );
++}
++
+ /* Waits for all of the objects at once. While one of them is not signaled nothing can be taken, so the thread sleeps at
+  * that one only and then looks at all of them again: not a wake for every object, and never one that takes nothing. */
+ static NTSTATUS msync_wait_all_listed( struct msync_shared_state **states, const unsigned int *shm_idxs,
+@@ -1760,11 +1887,14 @@
+     if (timeout) deadline = msync_deadline( timeout );
+     if (msync_wait_slot_objs)
+     {
+-        msync_spin( states, types, count, GetCurrentThreadId() );
++        if (msync_spin( states, types, count, GetCurrentThreadId() ) &&
++            (ret = consume_waitany_states( handles, states, generations, types, count )) != STATUS_TIMEOUT) return ret;
+         ret = msync_wait_any_listed( handles, states, shm_idxs, generations, types, count, deadline );
+         if (ret != STATUS_NOT_IMPLEMENTED) return ret;
+     }
+-    /* a full list or a changed object: the server's own list */
++    /* a full list or a changed object: the server's own list, which only wakes. An event releases threads itself, so a
++     * wait with one in it is the server's altogether. */
++    for (i = 0; i < count; i++) if (types[i] == INPROC_SYNC_EVENT) return STATUS_NOT_IMPLEMENTED;
+ 
+     for (;;)
+     {
+diff --git a/server/msync.c b/server/msync.c
+--- a/server/msync.c
++++ b/server/msync.c
+@@ -69,12 +69,20 @@
+ #define MSYNC_MAP_GRANULE       0x10000
+ #define MSYNC_WAITERS_OFFSET    0x1000000  /* 1M states of 16 bytes before it */
+ #define MSYNC_SLOT_OBJS_OFFSET  0x11000000
+-#define MSYNC_SHM_SIZE          0x12000000
++#define MSYNC_SHM_SIZE          0x12010000
+ #define MSYNC_MAX_STATES        (MSYNC_WAITERS_OFFSET / 16)
+ #define MSYNC_MAX_WAIT_SLOTS    ((MSYNC_SHM_SIZE - MSYNC_SLOT_OBJS_OFFSET) / 256)
+ #define MSYNC_LIST_SLOTS        63
+ #define MSYNC_LISTED            1u
+ #define MSYNC_SLEEPER           0x10000u
++/* what a wait slot's low says, see the client */
++#define MSYNC_SLOT_LOOK         1u
++#define MSYNC_SLOT_ARMED        2u
++#define MSYNC_SLOT_WOKEN        3u
++#define MSYNC_SLOT_CLAIMED      4u
++#define MSYNC_SLOT_HANDED       5u
++#define MSYNC_SLOT_KIND( word ) ((word) & 0xf)
++#define MSYNC_SLOT_WORD( number, kind ) (((unsigned int)(number) << 4) | (kind))
+ 
+ struct msync_state
+ {
+@@ -205,16 +213,58 @@
+     if (!waiters || !(__atomic_load_n( &waiters->counts, __ATOMIC_SEQ_CST ) % MSYNC_SLEEPER)) return;
+     for (i = 0; i < MSYNC_LIST_SLOTS && count; i++)
+     {
+-        int asleep = 1;
++        int word, woken;
+ 
+         if (!(slot_idx = __atomic_load_n( &waiters->slots[i], __ATOMIC_SEQ_CST ))) continue;
+         if (!(slot = get_state( slot_idx ))) continue;
+-        if (!__atomic_compare_exchange_n( &slot->low, &asleep, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) continue;
++        word = __atomic_load_n( &slot->low, __ATOMIC_SEQ_CST );
++        if (word == MSYNC_SLOT_LOOK) woken = 0;
++        else if (MSYNC_SLOT_KIND( word ) == MSYNC_SLOT_ARMED) woken = word - MSYNC_SLOT_ARMED + MSYNC_SLOT_WOKEN;
++        else continue;
++        if (!__atomic_compare_exchange_n( &slot->low, &word, woken, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) continue;
+         wake_address( &slot->low, 0 );
+         count--;
+     }
+ }
+ 
++/* releases up to count of the threads that wait on an event now; how many it were (see the client) */
++static unsigned int hand_over( unsigned int shm_idx, unsigned int count )
++{
++    struct msync_waiters *waiters = get_waiters( shm_idx );
++    struct msync_state *slot;
++    unsigned int i, slot_idx, done = 0, tries = 0;
++
++    if (!waiters || !(__atomic_load_n( &waiters->counts, __ATOMIC_SEQ_CST ) % MSYNC_SLEEPER)) return 0;
++    for (i = 0; i < MSYNC_LIST_SLOTS && done < count; )
++    {
++        int word;
++
++        if (!(slot_idx = __atomic_load_n( &waiters->slots[i], __ATOMIC_SEQ_CST )) || !(slot = get_state( slot_idx )))
++        {
++            i++;
++            continue;
++        }
++        word = __atomic_load_n( &slot->low, __ATOMIC_SEQ_CST );
++        if (__atomic_load_n( &waiters->slots[i], __ATOMIC_SEQ_CST ) != slot_idx) continue;
++        switch (MSYNC_SLOT_KIND( word ))
++        {
++        case MSYNC_SLOT_ARMED:
++        case MSYNC_SLOT_WOKEN:
++            if (!__atomic_compare_exchange_n( &slot->low, &word, MSYNC_SLOT_WORD( shm_idx, MSYNC_SLOT_HANDED ), 0,
++                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) continue;
++            wake_address( &slot->low, 0 );
++            done++;
++            break;
++        case MSYNC_SLOT_CLAIMED:  /* not for long; all such waits of one call together are limited */
++            if (++tries > 2000) break;
++            if (!(tries % 64)) sched_yield();
++            continue;
++        }
++        i++;
++    }
++    return done;
++}
++
+ /* takes one wait slot (0: every one) off an object's list */
+ static void unlist( unsigned int shm_idx, unsigned int slot_idx )
+ {
+@@ -594,16 +644,33 @@
+  * not used again yet, it may still run for a moment. */
+ void msync_clear_wait_slot( unsigned int slot_idx )
+ {
+-    struct msync_state *slot;
+-    unsigned int i, *objs;
++    struct msync_state *slot, *state;
++    unsigned int i, word, event = 0, *objs;
+ 
+     if (!slot_idx || !(slot = get_state( slot_idx ))) return;
+     remove_waiter( slot_idx );
+     if (!slot->high || !(objs = get_slot_objs( slot->high ))) return;
++    word = __atomic_exchange_n( &slot->low, 0, __ATOMIC_SEQ_CST );
++    if (MSYNC_SLOT_KIND( word ) == MSYNC_SLOT_HANDED) event = word >> 4;
+     for (i = 0; i < 64; i++) if (objs[i]) unlist( objs[i], slot_idx );
+     for (i = 0; i < 64; i++)
+     {
+-        if (objs[i] && msync_state_signaled( objs[i] )) wake_listed( objs[i], 1 );
++        if (objs[i] && objs[i] == event)
++        {
++            /* an auto-reset event released this thread, which no longer needs it */
++            event = 0;
++            if ((state = get_state( objs[i] )) && get_state_type( state ) == INPROC_SYNC_EVENT && !state->high &&
++                !hand_over( objs[i], 1 ) && lock_state( state, INPROC_SYNC_EVENT ))
++            {
++                __atomic_store_n( &state->low, 1, __ATOMIC_SEQ_CST );
++                unlock_state( state );
++            }
++        }
++        if (objs[i] && msync_state_signaled( objs[i] ))
++        {
++            wake_listed( objs[i], 1 );
++            wake_waiters_for_object( objs[i] );
++        }
+         objs[i] = 0;
+     }
+ }
+@@ -733,9 +800,13 @@
+ 
+     if (!sync || !(state = get_state( sync->shm_idx ))) return;
+     type = get_state_type( state );
+-    if ((type != INPROC_SYNC_EVENT && type != INPROC_SYNC_INTERNAL) || !lock_state( state, type )) return;
++    if (type != INPROC_SYNC_EVENT && type != INPROC_SYNC_INTERNAL) return;
++    /* an auto-reset event that releases a waiting thread is not signaled afterwards */
++    if (!state->high && hand_over( sync->shm_idx, 1 )) return;
++    if (!lock_state( state, type )) return;
+     previous = __atomic_exchange_n( &state->low, 1, __ATOMIC_SEQ_CST );
+     unlock_state( state );
++    if (!previous && state->high) hand_over( sync->shm_idx, UINT_MAX );
+     if (!previous) wake_address( &state->low, state->high );
+     if (!previous) wake_listed( sync->shm_idx, state->high ? UINT_MAX : 1 );
+     wake_waiters_for_object( sync->shm_idx );

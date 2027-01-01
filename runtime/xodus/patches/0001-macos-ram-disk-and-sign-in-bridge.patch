@@ -1,0 +1,126 @@
+Xodus (https://github.com/icex/xodus, revision a4f9d5c), GPL-3.0 like Xodus. Applied by MGT Launcher's Xbox pack build.
+- crates/xodus-cli/src/commands/run.rs: macOS RAM-disk fix from MetalHorizon-FH6-Mac-Launcher (xodus-cli 0001).
+- crates/xodus-cli/src/webview.rs: MGT Launcher's sign-in bridge change (accepts Microsoft's own domains, prints the sender).
+
+diff --git a/crates/xodus-cli/src/commands/run.rs b/crates/xodus-cli/src/commands/run.rs
+index 53567c6..36b8a68 100644
+--- a/crates/xodus-cli/src/commands/run.rs
++++ b/crates/xodus-cli/src/commands/run.rs
+@@ -10,8 +10,10 @@ use nix::unistd::Pid;
+ #[cfg(target_os = "linux")]
+ use rustix::fs::{MemfdFlags, memfd_create};
+ use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+-#[cfg(not(target_os = "linux"))]
+-use tempfile::{tempdir, tempfile, tempfile_in};
++#[cfg(target_os = "macos")]
++use tempfile::{Builder, tempdir, tempfile};
++#[cfg(not(any(target_os = "linux", target_os = "macos")))]
++use tempfile::{tempfile, tempfile_in};
+ use tokio::fs::{File, OpenOptions};
+ use tokio::process::Command;
+ use xodus::tokens::TokenManager;
+@@ -49,7 +51,34 @@ fn make_temp_file(_folder: &str, name: &str) -> std::io::Result<std::fs::File> {
+     Ok(std::fs::File::from(fd))
+ }
+ 
+-#[cfg(not(target_os = "linux"))]
++/// On macOS the decrypted image goes to a file on the private RAM disk that
++/// `prepare` mounts, and that file keeps its name until the disk is detached.
++///
++/// macOS has no memfd and no /proc. Wine gives every handle a title opens on
++/// its own image a file position of its own by reopening the descriptor, and
++/// without /proc the only way to do that is through the file's name
++/// (fcntl(F_GETPATH), see the Wine half of this change). An anonymous
++/// tempfile has no name to reopen, so every handle shared one position: a
++/// title that reads its own executable to the end and opens it again reads
++/// nothing the second time, and one that hashes it stops itself.
++///
++/// The plaintext still never reaches a persistent disk: the RAM disk is
++/// mounted nobrowse in a private temporary directory and force-detached when
++/// the game exits, which removes the file with it.
++#[cfg(target_os = "macos")]
++fn make_temp_file(folder: &str, _name: &str) -> std::io::Result<std::fs::File> {
++    if folder.is_empty() {
++        return tempfile();
++    }
++    let (file, _path) = Builder::new()
++        .prefix("xodus-image-")
++        .tempfile_in(folder)?
++        .keep()
++        .map_err(|e| e.error)?;
++    Ok(file)
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+ fn make_temp_file(folder: &str, _name: &str) -> std::io::Result<std::fs::File> {
+     if folder.is_empty() {
+         tempfile()
+diff --git a/crates/xodus-cli/src/webview.rs b/crates/xodus-cli/src/webview.rs
+index ef91aa9..a8d2995 100644
+--- a/crates/xodus-cli/src/webview.rs
++++ b/crates/xodus-cli/src/webview.rs
+@@ -189,9 +189,19 @@ fn https_host(url: &str) -> Option<String> {
+ 
+ /// Whether a bridge message came from a Microsoft sign-in page.
+ fn trusted_ipc_origin(url: &str) -> bool {
+-    https_host(url).is_some_and(|host| IPC_ORIGINS.contains(&host.as_str()))
++    https_host(url).is_some_and(|host| {
++        IPC_ORIGINS.contains(&host.as_str())
++            // MGT trial (macOS): Microsoft's own account domains too. WebKit on macOS labels a message with the
++            // URL of the frame that sent it, and the sign-in's verification steps run on other Microsoft hosts.
++            || MGT_IPC_DOMAINS.iter().any(|domain| {
++                host == *domain || host.strip_suffix(domain).is_some_and(|rest| rest.ends_with('.'))
++            })
++    })
+ }
+ 
++/// MGT trial: Microsoft-owned domains whose pages may also reach the bridge (never the challenge provider).
++const MGT_IPC_DOMAINS: [&str; 3] = ["live.com", "microsoftonline.com", "microsoft.com"];
++
+ /// Whether the sign-in window may load `url`.
+ fn allowed_navigation(url: &str) -> bool {
+     if matches!(url, "about:blank" | "about:srcdoc") {
+@@ -426,9 +436,23 @@ fn create_session<T: SessionHandler>(
+             })
+             .with_ipc_handler(move |request| {
+                 if !trusted_ipc_origin(&request.uri().to_string()) {
+-                    eprintln!("Ignoring a sign-in bridge message from outside Microsoft sign-in");
++                    // MGT trial diagnostic: where the message came from (scheme, host, path; never the query).
++                    let uri = request.uri();
++                    eprintln!(
++                        "Ignoring a sign-in bridge message from outside Microsoft sign-in ({}://{}{})",
++                        uri.scheme_str().unwrap_or("?"),
++                        uri.authority().map(|a| a.as_str()).unwrap_or("?"),
++                        uri.path()
++                    );
+                     return;
+                 }
++                {
++                    let uri = request.uri();
++                    let host = uri.host().unwrap_or("");
++                    if !IPC_ORIGINS.contains(&host) {
++                        eprintln!("MGT: sign-in bridge message from {}{}", host, uri.path());
++                    }
++                }
+                 let body = request.body();
+                 let payload = serde_json::from_str::<DAProperty>(body);
+                 if let Ok(data) = payload {
+@@ -500,12 +524,16 @@ mod tests {
+         assert!(trusted_ipc_origin(
+             "https://LOGIN.microsoftonline.com/common"
+         ));
++        // MGT trial: Microsoft's account pages may reach the bridge too.
++        assert!(trusted_ipc_origin("https://account.live.com/proofs/Verify"));
++        assert!(trusted_ipc_origin("https://login.microsoft.com/"));
+         for url in [
+             "http://login.live.com/",
+             "https://login.live.com.example.test/",
+             "https://login.live.com@example.test/",
+-            "https://evil-login.live.com/",
+-            "https://account.live.com/",
++            "https://evil-live.com/",
++            "https://live.com.example.test/",
++            "https://client-api.arkoselabs.com/",
+             "https://login.live.com:8443/",
+             "file:///login.live.com",
+             "",

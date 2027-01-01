@@ -1,0 +1,67 @@
+From da6c46f587ff744d66f2f85121d05c21c1cbe7be Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:37:12 +0300
+Subject: [PATCH 56/80] main Wine
+ 1082-mgt-ntdll-stable-volume-serials-in-the-program-process
+
+Carried unchanged from our earlier Wine series, patch 1082-mgt-ntdll-stable-volume-serials-in-the-program-process.patch.
+---
+ dlls/ntdll/unix/file.c | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 18b9aaf1..fd4ee4d5 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2087,6 +2087,22 @@ static int find_dos_device( const char *path )
+     return -1;
+ }
+ 
++/* MGT Launcher (to-do 132): with WINE_MGT_VOLUME_SEED set (hex), a volume's serial is a hash of the seed and the
++ * folder it is mounted at (/ for Z:, /Volumes/<name> for a drive), the same on every Mac. Done here, in the program's
++ * own process, where the launcher's environment is (mountmgr runs as a service without it, patch 1081). */
++static DWORD mgt_stable_serial( const struct mountmgr_unix_drive *drive, ULONG size )
++{
++    const char *seed = getenv( "WINE_MGT_VOLUME_SEED" ), *mount, *end;
++    DWORD hash;
++
++    if (!seed || !*seed || !drive->mount_point_offset || drive->mount_point_offset >= size) return drive->serial;
++    mount = (const char *)drive + drive->mount_point_offset;
++    end = (const char *)drive + size;
++    hash = strtoul( seed, NULL, 16 ) ^ 2166136261u;
++    for (; mount < end && *mount; mount++) hash = (hash ^ (unsigned char)*mount) * 16777619u;
++    return hash ? hash : 1;
++}
++
+ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_unix_drive *drive, ULONG size )
+ {
+     OBJECT_ATTRIBUTES attr;
+@@ -4850,12 +4866,13 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+             status = errno_to_status( errno );
+         else
+         {
+-            struct mountmgr_unix_drive drive;
++            ULONGLONG data[64];
++            struct mountmgr_unix_drive *drive = (struct mountmgr_unix_drive *)data;
+             FILE_ID_INFORMATION *info = ptr;
+ 
+             info->VolumeSerialNumber = 0;
+-            if (!get_mountmgr_fs_info( handle, fd, &drive, sizeof(drive) ))
+-                info->VolumeSerialNumber = drive.serial;
++            if (!get_mountmgr_fs_info( handle, fd, drive, sizeof(data) ))
++                info->VolumeSerialNumber = mgt_stable_serial( drive, sizeof(data) );
+             memset( &info->FileId, 0, sizeof(info->FileId) );
+             *(ULONGLONG *)&info->FileId = st.st_ino;
+         }
+@@ -7491,7 +7508,7 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
+         {
+             const WCHAR *label = (WCHAR *)((char *)drive + drive->label_offset);
+             info->VolumeCreationTime.QuadPart = 0; /* FIXME */
+-            info->VolumeSerialNumber = drive->serial;
++            info->VolumeSerialNumber = mgt_stable_serial( drive, sizeof(data) );
+             info->VolumeLabelLength = min( wcslen( label ) * sizeof(WCHAR),
+                                            length - offsetof( FILE_FS_VOLUME_INFORMATION, VolumeLabel ) );
+             info->SupportsObjects = (drive->fs_type == MOUNTMGR_FS_TYPE_NTFS);
+-- 
+2.54.0 (Apple Git-157)
+

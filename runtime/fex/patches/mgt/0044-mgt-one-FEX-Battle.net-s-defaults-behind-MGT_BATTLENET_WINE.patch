@@ -1,0 +1,136 @@
+Subject: mgt: one FEX: Battle.net's defaults behind MGT_BATTLENET_WINE=1
+
+The patches before this one (0028, 0030, 0043, 0026) made a FEX whose defaults were right for Battle.net's games only,
+so the app carried two FEX files. The defaults are now chosen when a program starts: a 64-bit program in Battle.net's
+setup (MGT_BATTLENET_WINE=1, which Wine's side reads too) gets them, every other program the ones it had. A variable set
+for a program wins in both. MGT_FEX_DEBUG_REGISTERS=0 is new: no breakpoint armed, for any program.
+---
+--- a/FEXCore/Source/Interface/Config/Config.json.in	2026-12-17 12:17:16
++++ b/FEXCore/Source/Interface/Config/Config.json.in	2026-12-17 12:17:16
+@@ -12,7 +12,7 @@
+       },
+       "MaxInst": {
+         "Type": "int32",
+-        "Default": "250",
++        "Default": "5000",
+         "AffectsCodeGen": "true",
+         "Desc": [
+           "Maximum number of instruction to store in a block"
+@@ -663,7 +663,7 @@
+       },
+       "StrictInProcessSplitLocks": {
+         "Type": "bool",
+-        "Default": "true",
++        "Default": "false",
+         "AffectsCodeGen": "false",
+         "Desc": [
+           "Strict global lock when handling an unaligned atomic that crosses a 16-byte or cacheline granularity",
+--- a/FEXCore/include/FEXCore/Utils/MGTEnv.h	2026-12-17 12:17:16
++++ b/FEXCore/include/FEXCore/Utils/MGTEnv.h	2026-12-17 12:17:16
+@@ -4,21 +4,41 @@
+ #include <cstring>
+ 
+ namespace FEXCore {
++// MGT_BATTLENET_WINE=1: a 64-bit program in Battle.net's setup (MGT Launcher sets it for every Wine start there; Wine's
++// ntdll, kernelbase and wineserver read the same variable). Blizzard's loader does not start with the protected-code
++// settings on, and its games run nearly all their code from section views that are mapped twice. For such a program, and
++// only when its own variable is not set:
++//   - the protected-code settings are off, and the code buffers stay MAP_JIT all the same (ProtectedCodeOn, MGTEnv)
++//   - code in shared section views gets one check per block (SharedViewsMode)
++//   - debug register values are kept and read back, and no breakpoint is armed (DebugRegistersArmed)
++//   - a block has at most 250 instructions, and strict split locks are on (ProcessInit, Source/Windows/ARM64EC)
++// Never true in the 32-bit module: Battle.net itself is a 32-bit program and runs with the settings of every other one.
++inline bool BattleNetProgram() {
++#ifdef ARCHITECTURE_arm64ec
++  static const bool Value = [] {
++    const char* Text = std::getenv("MGT_BATTLENET_WINE");
++    return Text && Text[0] == '1' && Text[1] == 0;
++  }();
++  return Value;
++#else
++  return false;
++#endif
++}
++
+ // Settings for programs that rewrite their own code (copy protections and packers): the values the switches of these
+ // mechanisms had for the games that need them, now built in. One switch turns them all off: MGT_FEX_PROTECTED_CODE=0
+ // (FEX's own behaviour). No other variable is read. A name keeps the spelling of the code it came from (HB_...).
+ //
+-// This FEX is the one for Battle.net's Wine: there the switch is off unless MGT_FEX_PROTECTED_CODE is set to something
+-// other than 0. Blizzard's loader does not start with these mechanisms on, and its games need none of them.
++// In Battle.net's setup the switch is off for 64-bit programs when the variable is not set (BattleNetProgram above).
+ inline bool ProtectedCodeOn() {
+   const char* Value = std::getenv("MGT_FEX_PROTECTED_CODE");
+-  return Value && !(Value[0] == '0' && Value[1] == 0);
++  return Value ? !(Value[0] == '0' && Value[1] == 0) : !BattleNetProgram();
+ }
+ 
+ // Code that runs from a view of a section which has another view mapped (a protector maps its code twice: one view
+ // to run it, one to write it). Write protection of the page the code runs from sees nothing of a write through the
+ // other view, so such code needs its own way to stay in step with its bytes. MGT_FEX_SHARED_VIEWS picks it:
+-//   check  every instruction's bytes are compared before it runs (the behaviour before; the default)
++//   check  every instruction's bytes are compared before it runs (the default)
+ //   block  the bytes of a block are compared once, where the block starts
+ //   track  the same pages of the section's other views are write-protected while translations of them exist; a write
+ //          there throws those translations away. Pages that cannot be tracked, or are written again and again, are
+@@ -53,22 +73,22 @@
+     if (Value && std::strcmp(Value, "check") == 0) {
+       return SharedViews::Check;
+     }
+-    // Battle.net's FEX: one check per block is the default (two games' code is nearly all in such views, and a check
+-    // before every instruction held their main thread at a full core); "check" is the way back.
+-    return SharedViews::Block;
++    // In Battle.net's setup one check per block is the default (two games' code is nearly all in such views, and a
++    // check before every instruction held their main thread at a full core); "check" is the way back.
++    return BattleNetProgram() ? SharedViews::Block : SharedViews::Check;
+   }();
+   return Mode;
+ }
+ 
+-// x86 debug registers (DR0-DR3, DR7) in Battle.net's FEX: the values a program sets are kept and read back, and no
+-// breakpoint is armed, unless MGT_FEX_DEBUG_REGISTERS=1. Arming them clears the thread's translations at each change
++// x86 debug registers (DR0-DR3, DR7): breakpoints a program sets are armed. In Battle.net's setup the values are kept and
++// read back and no breakpoint is armed. MGT_FEX_DEBUG_REGISTERS=1 arms them there too, 0 arms none anywhere. Arming them clears the thread's translations at each change
+ // and, with a data breakpoint, makes one-instruction blocks; a copy protection that sets them only to see them
+ // again pays that for nothing. The Rosetta-based Wines on the Mac behave the same way (values kept, never armed).
+ inline bool DebugRegistersArmed() {
+   static int Armed = -1;
+   if (Armed < 0) {
+     const char* Value = std::getenv("MGT_FEX_DEBUG_REGISTERS");
+-    Armed = Value && Value[0] == '1' && Value[1] == 0;
++    Armed = Value && (Value[0] == '0' || Value[0] == '1') && Value[1] == 0 ? Value[0] == '1' : !BattleNetProgram();
+   }
+   return Armed != 0;
+ }
+@@ -99,8 +119,9 @@
+   };
+   if (!ProtectedCodeOn()) {
+     // The code buffers' MAP_JIT is how the emulator keeps its own code on macOS, not a code check: without it every
+-    // page it writes code into faults twice (write-xor-execute). It stays on; the ntdll side does the same.
+-    if (std::strcmp(Name, "HB_FEX_MAPJIT") == 0) {
++    // page it writes code into faults twice (write-xor-execute). In Battle.net's setup it stays on; the ntdll side does
++    // the same there and only there, and the two must agree.
++    if (BattleNetProgram() && std::strcmp(Name, "HB_FEX_MAPJIT") == 0) {
+       return "1";
+     }
+     return nullptr;
+--- a/Source/Windows/ARM64EC/Module.cpp	2026-12-17 12:17:16
++++ b/Source/Windows/ARM64EC/Module.cpp	2026-12-17 12:17:16
+@@ -929,6 +929,17 @@
+   AppConfigName = FEX::Windows::BaseName(ExecutablePath);
+   FEX::Config::LoadConfig(AppConfigName, _environ, FEX::ReadPortabilityInformation());
+   FEXCore::Config::ReloadMetaLayer();
++  // Battle.net's setup (MGTEnv.h): blocks of at most 250 instructions (with 5000 a multiblock unit of checked code is
++  // about 28 KB and the code store overflows every few thousand units), and the process-wide lock for a locked operation
++  // across a 16-byte boundary, so that it never loses a count. A value set for the program wins.
++  if (FEXCore::BattleNetProgram()) {
++    if (!FEXCore::Config::Exists(FEXCore::Config::CONFIG_MAXINST)) {
++      FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "250");
++    }
++    if (!FEXCore::Config::Exists(FEXCore::Config::CONFIG_STRICTINPROCESSSPLITLOCKS)) {
++      FEXCore::Config::Set(FEXCore::Config::CONFIG_STRICTINPROCESSSPLITLOCKS, "1");
++    }
++  }
+   FEX::Windows::Logging::Init();
+   FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_FILENAME, ExecutablePath);
+   FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_CONFIG_NAME, AppConfigName);

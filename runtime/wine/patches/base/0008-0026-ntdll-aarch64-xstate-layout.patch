@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MGT <mgt@localhost>
+Date: Tue, 24 Nov 2026 01:00:14 +0300
+Subject: [PATCH 08/43] 0026-ntdll-aarch64-xstate-layout
+
+---
+ dlls/ntdll/unix/system.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 362e474059f9431a43ca3946aeb9de0f24d4ee25..7fc4723918b6948332aa050e6b38bbdbf09c4203 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -759,6 +759,25 @@ static ULONGLONG get_cpu_features(void)
+     return 0;  /* FIXME */
+ }
+ 
++#ifdef __aarch64__
++/* The XSAVE layout x64 code sees under emulation (ARM64EC): x87, SSE and AVX, standard form, which is what
++ * the emulator's CPUID leaf 0xD and XGETBV report. Contexts carry the AVX upper halves (CONTEXT_EX). */
++static void init_xstate_features( XSTATE_CONFIGURATION *xstate )
++{
++    xstate->EnabledFeatures = (1 << XSTATE_LEGACY_FLOATING_POINT) | (1 << XSTATE_LEGACY_SSE) | (1 << XSTATE_AVX);
++    xstate->EnabledVolatileFeatures = xstate->EnabledFeatures;
++    xstate->AllFeatureSize = 0x340;
++    xstate->OptimizedSave = 0;
++    xstate->CompactionEnabled = 0;
++    xstate->Features[0].Size = xstate->AllFeatures[0] = offsetof(XSAVE_FORMAT, XmmRegisters);
++    xstate->Features[1].Size = xstate->AllFeatures[1] = sizeof(M128A) * 16;
++    xstate->Features[1].Offset = xstate->Features[0].Size;
++    xstate->Features[2].Offset = 0x240;
++    xstate->Features[2].Size = xstate->AllFeatures[2] = 0x100;
++    xstate->Size = 0x340;
++}
++#endif
++
+ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
+ {
+     BOOLEAN *features = data->ProcessorFeatures, have_x86 = FALSE;
+@@ -811,6 +830,7 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
+             break;
+         }
+     }
++    init_xstate_features( &data->XState );
+ #endif
+ 
+     if (have_x86)

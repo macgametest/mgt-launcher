@@ -1,0 +1,95 @@
+Subject: mgt 0019: the decoded-byte copy finds its bytes through an index
+
+0019 makes each code check from the bytes the decoder read (CopyDecodedBytes). That walked every instruction decoded
+for the block, once per check: a block with a check per instruction (code in pages the program writes, as a copy
+protection's) took quadratic time to compile; a protected game's start spent most of its time there. The decoded
+instructions are now indexed by address once per decode, and a check reads only the few that reach its bytes. The
+result is the same (the instruction decoded first gives a byte where two overlap), checked against the old code on
+random instruction lists.
+---
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index b386dcd..7f9c730 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1842,29 +1842,49 @@ bool Decoder::CopyDecodedBytes(uint64_t Address, uint64_t Length, uint8_t* Out)
+   if (Length > 256) {
+     return false;
+   }
+-  std::array<bool, 256> Filled {};
+-  uint64_t Count = 0;
++  if (DecodedIndex.size() != DecodedCode.size()) {
++    DecodedIndex.clear();
++    DecodedIndex.reserve(DecodedCode.size());
++    uint32_t ByteOffset = 0;
++    for (uint32_t Order = 0; Order < DecodedCode.size(); ++Order) {
++      const auto& [Code, Size] = DecodedCode[Order];
++      DecodedIndex.push_back({reinterpret_cast<uint64_t>(Code), Order, ByteOffset, Size});
++      ByteOffset += Size;
++    }
++    std::sort(DecodedIndex.begin(), DecodedIndex.end(),
++              [](const DecodedIndexEntry& a, const DecodedIndexEntry& b) { return a.Start < b.Start; });
++  }
++  // An instruction is at most MAX_INST_SIZE bytes, so only one that starts that close before Address can reach it.
++  // Where decoded instructions overlap, the one decoded first gives the byte, as before.
++  const uint64_t From = Address > MAX_INST_SIZE ? Address - MAX_INST_SIZE : 0;
++  auto It = std::lower_bound(DecodedIndex.begin(), DecodedIndex.end(), From,
++                             [](const DecodedIndexEntry& Entry, uint64_t Value) { return Entry.Start < Value; });
++  std::array<uint32_t, 256> FilledBy;
++  FilledBy.fill(UINT32_MAX);
+   const uint8_t* Bytes = DecodedCodeBytes.data();
+-  for (const auto& [Code, Size] : DecodedCode) {
+-    const uint64_t Start = reinterpret_cast<uint64_t>(Code);
+-    const uint64_t Begin = std::max(Start, Address);
+-    const uint64_t End = std::min(Start + Size, Address + Length);
++  for (; It != DecodedIndex.end() && It->Start < Address + Length; ++It) {
++    const uint64_t Begin = std::max(It->Start, Address);
++    const uint64_t End = std::min(It->Start + It->Size, Address + Length);
+     for (uint64_t At = Begin; At < End; ++At) {
+-      if (!Filled[At - Address]) {
+-        Filled[At - Address] = true;
+-        Out[At - Address] = Bytes[At - Start];
+-        ++Count;
++      if (It->Order < FilledBy[At - Address]) {
++        FilledBy[At - Address] = It->Order;
++        Out[At - Address] = Bytes[It->ByteOffset + (At - It->Start)];
+       }
+     }
+-    Bytes += Size;
+   }
+-  return Count == Length;
++  for (uint64_t i = 0; i < Length; ++i) {
++    if (FilledBy[i] == UINT32_MAX) {
++      return false;
++    }
++  }
++  return true;
+ }
+ 
+ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
+   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+   DecodedCode.clear();
+   DecodedCodeBytes.clear();
++  DecodedIndex.clear();
+   BlockInfo.TotalInstructionCount = 0;
+   BlockInfo.Blocks.clear();
+   VisitedBlocks.clear();
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 9237a8f..1347dcc 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -213,6 +213,15 @@ private:
+   // Where each decoded instruction was read from and its bytes as they were read, in decode order
+   fextl::vector<std::pair<const uint8_t*, uint8_t>> DecodedCode;
+   fextl::vector<uint8_t> DecodedCodeBytes;
++  // DecodedCode by address, for CopyDecodedBytes: made on first use after the list grew, emptied with it. A copy that
++  // walked the whole list for each code check made blocks with a check per instruction quadratic to compile.
++  struct DecodedIndexEntry {
++    uint64_t Start;
++    uint32_t Order;
++    uint32_t ByteOffset;
++    uint8_t Size;
++  };
++  mutable fextl::vector<DecodedIndexEntry> DecodedIndex;
+   uint8_t LastEscapePrefix {};
+   FEXCore::X86Tables::DecodedInst* DecodeInst;
+ 

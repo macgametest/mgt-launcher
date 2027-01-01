@@ -1,0 +1,33 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: winemetal: MULLION_METAL_CACHE_ROOT keeps Metal's cache on the startup disk
+
+Metal packs a pipeline archive in its shader cache folder. When that folder is not on the startup disk it can't write
+its own file there ("Failed to generate machO: cannot pack ... cannot write ...", macOS 27.2.1), so no archive is saved. A
+small native program shows the same. The archive itself can be on another disk. MULLION_CACHE_ROOT (0018) moved
+Metal's folder along. MULLION_METAL_CACHE_ROOT is the root of Metal's folder alone ("mullion/<exe>/com.apple.metal").
+Without it nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index e0e9b7a42374d3854cbccdffd8c14e3cd064a9e0..5656e71b71f1c9bdede2f7b85e1a89a2c3321451 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -713,6 +713,17 @@ int
+ _WMTSetMetalShaderCachePath(void *obj) {
+   struct unixcall_setmetalcachepath *params = obj;
+   NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
++  // MGT: MULLION_METAL_CACHE_ROOT, an absolute folder, is this folder's root alone. Metal packs a pipeline archive in
++  // its cache folder, and can't when that is not on the startup disk (macOS 27.2.1); the archive's file can be anywhere
++  const char *metal_root = getenv("MULLION_METAL_CACHE_ROOT");
++  if (metal_root && metal_root[0] == '/' && ![path hasPrefix:@"/"]) {
++    NSString *root = [NSString stringWithUTF8String:metal_root];
++    if (root) {
++      NSString *whole = [[root stringByAppendingPathComponent:path] retain];
++      [path release];
++      path = whole;
++    }
++  }
+   NSString *resolved_path = resolve_cache_dir(path, false);
+   MTLSetShaderCachePath(resolved_path);
+   params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];

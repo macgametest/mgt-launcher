@@ -1,0 +1,40 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] ntdll: the wait queue's lock spins on a read and is released with one store
+
+RtlWaitOnAddress and RtlWakeAddress* take a small spin lock per queue. A waiter ran an interlocked compare-exchange
+in a loop and the holder released with an interlocked exchange. On ARM64 both are load-exclusive loops: many waiters
+keep claiming the lock word, and the holder's releasing exchange can fail and retry while they do. A game whose
+worker threads hand work round through WaitOnAddress then burns CPU on a dozen threads inside this lock.
+
+A waiter now reads the lock word and tries the exchange only when it reads free; the release is a single store
+(WriteRelease), which cannot lose against the waiters. Same lock, same callers. Wine's main branch has the old form.
+---
+ dlls/ntdll/sync.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -841,15 +841,21 @@
+     return &futex_queues[(val >> 4) % ARRAY_SIZE(futex_queues)];
+ }
+ 
++/* A waiter spins on a plain read and tries the exchange only when the lock looks free; the release is one store.
++ * With the exchange in the loop every waiter keeps claiming the lock word, and where the exchanges are
++ * load-exclusive loops (ARM64) the holder's releasing exchange can lose against the waiters again and again. */
+ static void spin_lock( LONG *lock )
+ {
+-    while (InterlockedCompareExchange( lock, -1, 0 ))
++    for (;;)
++    {
++        if (!ReadNoFence( lock ) && !InterlockedCompareExchange( lock, -1, 0 )) return;
+         YieldProcessor();
++    }
+ }
+ 
+ static void spin_unlock( LONG *lock )
+ {
+-    InterlockedExchange( lock, 0 );
++    WriteRelease( lock, 0 );
+ }
+ 
+ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )

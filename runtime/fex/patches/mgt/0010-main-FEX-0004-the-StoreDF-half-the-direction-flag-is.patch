@@ -1,0 +1,26 @@
+Subject: 0010-main-FEX-0004-the-StoreDF-half-the-direction-flag-is.patch
+
+0010-main-FEX-0004-the-StoreDF-half-the-direction-flag-is.patch
+
+Decision: reworked (main's register cache tracks more per write; StoreDF stores through and then uses StoreContext's bookkeeping without the written mark)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index aadf9394229b3333fa49750b6c897156d80b188f..b5a92c94f68748fd564f2d01d7d1eb623c25616d 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -2321,7 +2321,13 @@ private:
+   }
+ 
+   void StoreDF(Ref Value) {
++    // main FEX 0004 (MetalSharp), the StoreDF half: write DF through immediately. Cached context values are only
++    // flushed at block exits, so a fault later in the block (e.g. std; movs to a bad address) would otherwise see and
++    // resume with a stale direction flag. STD/CLD are rare, the store is cheap. The cache keeps the value as
++    // StoreContext does, without the written mark: the flush has nothing left to store.
++    _StoreContextGPR(OpSize::i8Bit, Value, offsetof(Core::CPUState, flags[X86State::RFLAG_DF_RAW_LOC]));
+     StoreContext(DFIndex, Value);
++    RegCache.Written &= ~(1ull << DFIndex);
+   }
+ 
+   Ref GetRFLAG(unsigned BitOffset, bool Invert = false) {

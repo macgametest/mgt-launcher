@@ -1,0 +1,624 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Sat, 26 Dec 2026 21:30:00 +0300
+Subject: [PATCH] mgt ntdll: a thread stopped in x64 code keeps its registers with CrossArchitecture
+
+With an x64 emulator other than our FEX, the signal that stops a thread reports only part of its x64 state: no upper
+halves of ymm8-15, the carry flag inverted, no parity and auxiliary flag; and a context the thread goes on with never
+brings the upper halves back. After an indirect call to code that is not translated yet, it also names the called
+function as pc while the return address is not on the stack. .NET stops threads all the time and lets them go on with the
+context it read: Kitten Space Agency crashed while loading.
+
+A stopped thread now reports its state itself, with a small piece of x64 code that ends in NtContinue, and goes on from
+a context through another one that loads the whole state. Where a thread cannot be moved from (the emulator's own x64
+code, its page and the unused pages of ntdll it fills, and code yet to be translated) it is left running, and the server
+signals it again, 0.2 ms later at first. That also ends the endless wait for a thread whose signal the emulator held back.
+
+Our FEX is not changed: nothing of it is set up there (GuestProtection). MGT_X64_STOP_STATE=0 turns the x64 code off.
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -48,6 +48,8 @@
+ C_ASSERT( sizeof(struct xcontext) == 0x670 );
+ 
+ static void init_xcontext_flags( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx, ULONG flags );
++static void init_x64_stubs(void);
++static void set_x64_capture(void);
+ 
+ /* xtajit64.dll functions */
+ static void     (WINAPI *pBTCpu64FlushInstructionCache)(const void*,SIZE_T);
+@@ -276,6 +278,7 @@
+     __os_arm64x_check_call = arm64x_check_call;
+     __os_arm64x_check_icall = arm64x_check_call;
+     __os_arm64x_check_icall_cfg = arm64x_check_call;
++    if (!status) init_x64_stubs();
+     return status;
+ }
+ 
+@@ -290,6 +293,7 @@
+     enter_syscall_callback();
+     if (pThreadInit) status = pThreadInit();
+     leave_syscall_callback();
++    set_x64_capture();
+     return status;
+ }
+ 
+@@ -1620,6 +1624,307 @@
+ }
+ 
+ 
++/* MGT: a stopped thread's x64 state with an emulator other than our FEX (Apple's CrossArchitecture; seen by its missing
++ * GuestProtection). A signal that stops a thread in x64 code reports only part of that code's state there: the carry
++ * flag inverted, no parity and auxiliary flag, no upper halves of ymm8-15; and a context the thread goes on with never
++ * brings the upper halves back. .NET stops threads all the time and goes on with the contexts it read, so its code
++ * went on with wrong registers (Kitten Space Agency crashed while loading). The registers are right for x64 code in
++ * the thread, so two small pieces of x64 code do both: a stopped thread goes to x64_capture (unix/signal_arm64.c),
++ * which makes an x64 context of what it finds and calls NtContinue with it, where the thread waits as one of FEX's
++ * does; and a context with upper halves is entered through x64_restore, which loads them. */
++/* The bytes below, assembled for x86-64 from this (GNU syntax; .text of the object file):
++.text
++capture:
++ lea -0x880(%rsp),%rsp
++ push %rax
++ pushfq
++ lea 0x890(%rsp),%rax
++ and $-64,%rsp
++ sub $0x800,%rsp
++ mov %rcx,0xc0(%rsp)
++ mov %rdx,0xc8(%rsp)
++ mov %rbx,0xd0(%rsp)
++ mov %rax,0xd8(%rsp)
++ mov %rbp,0xe0(%rsp)
++ mov %rsi,0xe8(%rsp)
++ mov %rdi,0xf0(%rsp)
++ mov %r8,0xf8(%rsp)
++ mov %r9,0x100(%rsp)
++ mov %r10,0x108(%rsp)
++ mov %r11,0x110(%rsp)
++ mov %r12,0x118(%rsp)
++ mov %r13,0x120(%rsp)
++ mov %r14,0x128(%rsp)
++ mov %r15,0x130(%rsp)
++ mov -0x888(%rax),%rcx
++ mov %rcx,0xb8(%rsp)
++ mov -0x890(%rax),%rcx
++ mov %ecx,0x84(%rsp)
++ mov %gs:0x328,%rcx
++ mov %rcx,0x138(%rsp)
++ movl $0x10004f,0x70(%rsp)
++ movl $0x002b0033,0x78(%rsp)
++ movl $0x0053002b,0x7c(%rsp)
++ movl $0x002b002b,0x80(%rsp)
++ stmxcsr 0x74(%rsp)
++ fxsave 0x140(%rsp)
++ lea 0x40(%rsp),%rcx
++ xor %edx,%edx
++ movl $-0x4d0,0x510(%rsp)
++ movl $0x670,0x514(%rsp)
++ movl $-0x4d0,0x518(%rsp)
++ movl $0x4d0,0x51c(%rsp)
++ movl $0x30,0x520(%rsp)
++ movl $0x140,0x524(%rsp)
++ mov %rdx,0x548(%rsp)
++ mov %rdx,0x550(%rsp)
++ mov %rdx,0x558(%rsp)
++ mov %rdx,0x560(%rsp)
++ mov %rdx,0x568(%rsp)
++ mov %rdx,0x570(%rsp)
++ mov %rdx,0x578(%rsp)
++ movq $4,0x540(%rsp)
++.irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
++ vextractf128 $1,%ymm\i,0x580+\i*16(%rsp)
++.endr
++ cld
++ call *target(%rip)
++ int3
++ .balign 8
++target: .quad 0
++ .balign 16
++restart:
++ fxrstor 0x100(%rsp)
++ mov 0x300(%rsp),%rax
++ mov 0x308(%rsp),%rcx
++ mov 0x310(%rsp),%rdx
++ mov 0x318(%rsp),%rbx
++ mov 0x320(%rsp),%rbp
++ mov 0x328(%rsp),%rsi
++ mov 0x330(%rsp),%rdi
++ mov 0x338(%rsp),%r8
++ mov 0x340(%rsp),%r9
++ mov 0x348(%rsp),%r10
++ mov 0x350(%rsp),%r11
++ mov 0x358(%rsp),%r12
++ mov 0x360(%rsp),%r13
++ mov 0x368(%rsp),%r14
++ mov 0x370(%rsp),%r15
++ .balign 16
++restore:
++ movq $0,%gs:0x340
++ testl $1,0x380(%rsp)
++ jz 1f
++.irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
++ vinsertf128 $1,\i*16(%rsp),%ymm\i,%ymm\i
++.endr
++1: mov 0x378(%rsp),%rsp
++ popfq
++ ret
++ .balign 16
++save_high:
++.irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
++ vextractf128 $1,%ymm\i,\i*16(%rcx)
++.endr
++ ret
++end:
++*/
++static const BYTE x64_stubs[] =
++{
++    0x48, 0x8d, 0xa4, 0x24, 0x80, 0xf7, 0xff, 0xff, 0x50, 0x9c, 0x48, 0x8d, 0x84, 0x24, 0x90, 0x08,
++    0x00, 0x00, 0x48, 0x83, 0xe4, 0xc0, 0x48, 0x81, 0xec, 0x00, 0x08, 0x00, 0x00, 0x48, 0x89, 0x8c,
++    0x24, 0xc0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24, 0xc8, 0x00, 0x00, 0x00, 0x48, 0x89, 0x9c,
++    0x24, 0xd0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x84, 0x24, 0xd8, 0x00, 0x00, 0x00, 0x48, 0x89, 0xac,
++    0x24, 0xe0, 0x00, 0x00, 0x00, 0x48, 0x89, 0xb4, 0x24, 0xe8, 0x00, 0x00, 0x00, 0x48, 0x89, 0xbc,
++    0x24, 0xf0, 0x00, 0x00, 0x00, 0x4c, 0x89, 0x84, 0x24, 0xf8, 0x00, 0x00, 0x00, 0x4c, 0x89, 0x8c,
++    0x24, 0x00, 0x01, 0x00, 0x00, 0x4c, 0x89, 0x94, 0x24, 0x08, 0x01, 0x00, 0x00, 0x4c, 0x89, 0x9c,
++    0x24, 0x10, 0x01, 0x00, 0x00, 0x4c, 0x89, 0xa4, 0x24, 0x18, 0x01, 0x00, 0x00, 0x4c, 0x89, 0xac,
++    0x24, 0x20, 0x01, 0x00, 0x00, 0x4c, 0x89, 0xb4, 0x24, 0x28, 0x01, 0x00, 0x00, 0x4c, 0x89, 0xbc,
++    0x24, 0x30, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x88, 0x78, 0xf7, 0xff, 0xff, 0x48, 0x89, 0x8c, 0x24,
++    0xb8, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x88, 0x70, 0xf7, 0xff, 0xff, 0x89, 0x8c, 0x24, 0x84, 0x00,
++    0x00, 0x00, 0x65, 0x48, 0x8b, 0x0c, 0x25, 0x28, 0x03, 0x00, 0x00, 0x48, 0x89, 0x8c, 0x24, 0x38,
++    0x01, 0x00, 0x00, 0xc7, 0x44, 0x24, 0x70, 0x4f, 0x00, 0x10, 0x00, 0xc7, 0x44, 0x24, 0x78, 0x33,
++    0x00, 0x2b, 0x00, 0xc7, 0x44, 0x24, 0x7c, 0x2b, 0x00, 0x53, 0x00, 0xc7, 0x84, 0x24, 0x80, 0x00,
++    0x00, 0x00, 0x2b, 0x00, 0x2b, 0x00, 0x0f, 0xae, 0x5c, 0x24, 0x74, 0x0f, 0xae, 0x84, 0x24, 0x40,
++    0x01, 0x00, 0x00, 0x48, 0x8d, 0x4c, 0x24, 0x40, 0x31, 0xd2, 0xc7, 0x84, 0x24, 0x10, 0x05, 0x00,
++    0x00, 0x30, 0xfb, 0xff, 0xff, 0xc7, 0x84, 0x24, 0x14, 0x05, 0x00, 0x00, 0x70, 0x06, 0x00, 0x00,
++    0xc7, 0x84, 0x24, 0x18, 0x05, 0x00, 0x00, 0x30, 0xfb, 0xff, 0xff, 0xc7, 0x84, 0x24, 0x1c, 0x05,
++    0x00, 0x00, 0xd0, 0x04, 0x00, 0x00, 0xc7, 0x84, 0x24, 0x20, 0x05, 0x00, 0x00, 0x30, 0x00, 0x00,
++    0x00, 0xc7, 0x84, 0x24, 0x24, 0x05, 0x00, 0x00, 0x40, 0x01, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24,
++    0x48, 0x05, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24, 0x50, 0x05, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24,
++    0x58, 0x05, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24, 0x60, 0x05, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24,
++    0x68, 0x05, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24, 0x70, 0x05, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24,
++    0x78, 0x05, 0x00, 0x00, 0x48, 0xc7, 0x84, 0x24, 0x40, 0x05, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
++    0xc4, 0xe3, 0x7d, 0x19, 0x84, 0x24, 0x80, 0x05, 0x00, 0x00, 0x01, 0xc4, 0xe3, 0x7d, 0x19, 0x8c,
++    0x24, 0x90, 0x05, 0x00, 0x00, 0x01, 0xc4, 0xe3, 0x7d, 0x19, 0x94, 0x24, 0xa0, 0x05, 0x00, 0x00,
++    0x01, 0xc4, 0xe3, 0x7d, 0x19, 0x9c, 0x24, 0xb0, 0x05, 0x00, 0x00, 0x01, 0xc4, 0xe3, 0x7d, 0x19,
++    0xa4, 0x24, 0xc0, 0x05, 0x00, 0x00, 0x01, 0xc4, 0xe3, 0x7d, 0x19, 0xac, 0x24, 0xd0, 0x05, 0x00,
++    0x00, 0x01, 0xc4, 0xe3, 0x7d, 0x19, 0xb4, 0x24, 0xe0, 0x05, 0x00, 0x00, 0x01, 0xc4, 0xe3, 0x7d,
++    0x19, 0xbc, 0x24, 0xf0, 0x05, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0x84, 0x24, 0x00, 0x06,
++    0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0x8c, 0x24, 0x10, 0x06, 0x00, 0x00, 0x01, 0xc4, 0x63,
++    0x7d, 0x19, 0x94, 0x24, 0x20, 0x06, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0x9c, 0x24, 0x30,
++    0x06, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0xa4, 0x24, 0x40, 0x06, 0x00, 0x00, 0x01, 0xc4,
++    0x63, 0x7d, 0x19, 0xac, 0x24, 0x50, 0x06, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0xb4, 0x24,
++    0x60, 0x06, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0xbc, 0x24, 0x70, 0x06, 0x00, 0x00, 0x01,
++    0xfc, 0xff, 0x15, 0x01, 0x00, 0x00, 0x00, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x0f, 0xae, 0x8c, 0x24, 0x00, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x84, 0x24, 0x00, 0x03, 0x00, 0x00,
++    0x48, 0x8b, 0x8c, 0x24, 0x08, 0x03, 0x00, 0x00, 0x48, 0x8b, 0x94, 0x24, 0x10, 0x03, 0x00, 0x00,
++    0x48, 0x8b, 0x9c, 0x24, 0x18, 0x03, 0x00, 0x00, 0x48, 0x8b, 0xac, 0x24, 0x20, 0x03, 0x00, 0x00,
++    0x48, 0x8b, 0xb4, 0x24, 0x28, 0x03, 0x00, 0x00, 0x48, 0x8b, 0xbc, 0x24, 0x30, 0x03, 0x00, 0x00,
++    0x4c, 0x8b, 0x84, 0x24, 0x38, 0x03, 0x00, 0x00, 0x4c, 0x8b, 0x8c, 0x24, 0x40, 0x03, 0x00, 0x00,
++    0x4c, 0x8b, 0x94, 0x24, 0x48, 0x03, 0x00, 0x00, 0x4c, 0x8b, 0x9c, 0x24, 0x50, 0x03, 0x00, 0x00,
++    0x4c, 0x8b, 0xa4, 0x24, 0x58, 0x03, 0x00, 0x00, 0x4c, 0x8b, 0xac, 0x24, 0x60, 0x03, 0x00, 0x00,
++    0x4c, 0x8b, 0xb4, 0x24, 0x68, 0x03, 0x00, 0x00, 0x4c, 0x8b, 0xbc, 0x24, 0x70, 0x03, 0x00, 0x00,
++    0x65, 0x48, 0xc7, 0x04, 0x25, 0x40, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf7, 0x84, 0x24,
++    0x80, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x84, 0x97, 0x00, 0x00, 0x00, 0xc4, 0xe3,
++    0x7d, 0x18, 0x04, 0x24, 0x01, 0xc4, 0xe3, 0x75, 0x18, 0x4c, 0x24, 0x10, 0x01, 0xc4, 0xe3, 0x6d,
++    0x18, 0x54, 0x24, 0x20, 0x01, 0xc4, 0xe3, 0x65, 0x18, 0x5c, 0x24, 0x30, 0x01, 0xc4, 0xe3, 0x5d,
++    0x18, 0x64, 0x24, 0x40, 0x01, 0xc4, 0xe3, 0x55, 0x18, 0x6c, 0x24, 0x50, 0x01, 0xc4, 0xe3, 0x4d,
++    0x18, 0x74, 0x24, 0x60, 0x01, 0xc4, 0xe3, 0x45, 0x18, 0x7c, 0x24, 0x70, 0x01, 0xc4, 0x63, 0x3d,
++    0x18, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x35, 0x18, 0x8c, 0x24, 0x90, 0x00,
++    0x00, 0x00, 0x01, 0xc4, 0x63, 0x2d, 0x18, 0x94, 0x24, 0xa0, 0x00, 0x00, 0x00, 0x01, 0xc4, 0x63,
++    0x25, 0x18, 0x9c, 0x24, 0xb0, 0x00, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x1d, 0x18, 0xa4, 0x24, 0xc0,
++    0x00, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x15, 0x18, 0xac, 0x24, 0xd0, 0x00, 0x00, 0x00, 0x01, 0xc4,
++    0x63, 0x0d, 0x18, 0xb4, 0x24, 0xe0, 0x00, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x05, 0x18, 0xbc, 0x24,
++    0xf0, 0x00, 0x00, 0x00, 0x01, 0x48, 0x8b, 0xa4, 0x24, 0x78, 0x03, 0x00, 0x00, 0x9d, 0xc3, 0x90,
++    0xc4, 0xe3, 0x7d, 0x19, 0x01, 0x01, 0xc4, 0xe3, 0x7d, 0x19, 0x49, 0x10, 0x01, 0xc4, 0xe3, 0x7d,
++    0x19, 0x51, 0x20, 0x01, 0xc4, 0xe3, 0x7d, 0x19, 0x59, 0x30, 0x01, 0xc4, 0xe3, 0x7d, 0x19, 0x61,
++    0x40, 0x01, 0xc4, 0xe3, 0x7d, 0x19, 0x69, 0x50, 0x01, 0xc4, 0xe3, 0x7d, 0x19, 0x71, 0x60, 0x01,
++    0xc4, 0xe3, 0x7d, 0x19, 0x79, 0x70, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0x81, 0x80, 0x00, 0x00, 0x00,
++    0x01, 0xc4, 0x63, 0x7d, 0x19, 0x89, 0x90, 0x00, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0x91,
++    0xa0, 0x00, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0x99, 0xb0, 0x00, 0x00, 0x00, 0x01, 0xc4,
++    0x63, 0x7d, 0x19, 0xa1, 0xc0, 0x00, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0xa9, 0xd0, 0x00,
++    0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d, 0x19, 0xb1, 0xe0, 0x00, 0x00, 0x00, 0x01, 0xc4, 0x63, 0x7d,
++    0x19, 0xb9, 0xf0, 0x00, 0x00, 0x00, 0x01, 0xc3
++};
++#define X64_CAPTURE_TARGET 0x238
++#define X64_RESTART        0x240
++#define X64_RESTORE        0x2c0
++#define X64_SAVE_HIGH      0x380
++#define X64_CAPTURE_AVX    0x180
++#define X64_CAPTURE_AVX_END 0x230
++static BYTE *x64_stub_page;
++
++/* What x64_restore finds at rsp. A thread that is stopped again while the emulator is on its way to x64_restore cannot
++ * go on from there (it returned twice): it starts again at x64_restart, which loads the whole state. TEB 0x340
++ * (x64_entry in unix/signal_arm64.c) is the frame until x64_restore runs. */
++struct x64_restore_frame
++{
++    M128A            high[16];
++    XMM_SAVE_AREA32  flt;       /* 100 */
++    ULONG64          regs[15];  /* 300 rax, rcx, rdx, rbx, rbp, rsi, rdi, r8-r15 */
++    ULONG64          rsp;       /* 378 of eflags and rip, right below the thread's own stack pointer */
++    ULONG64          has_high;  /* 380 */
++    ULONG64          pad;
++};
++C_ASSERT( sizeof(struct x64_restore_frame) == 0x390 );
++C_ASSERT( offsetof( struct x64_restore_frame, rsp ) == 0x378 );
++
++/* the emulator's own x64 code, which threads pass on their way between x64 and native code. A thread stopped there is
++ * not at a place it could be sent back to with a context (it returned twice), so it is not captured there but goes on
++ * as it was. The emulator says nothing of it, but when it has just started, before any other code ran, it is the only
++ * executable x64 memory that belongs to no image. It also puts functions of its own into ntdll, where the pages behind
++ * the end of a code section are unused: emulator_ntdll has those, for each code section. */
++static ULONG64 emulator_code_start, emulator_code_end;
++static ULONG64 emulator_ntdll[2][2];
++
++static void find_emulator_code( HMODULE ntdll )
++{
++    MEMORY_BASIC_INFORMATION info;
++    char *addr = (char *)0x10000;  /* the first an allocation can have */
++    const IMAGE_NT_HEADERS *nt = RtlImageNtHeader( ntdll );
++    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION( nt );
++    unsigned int i, count = 0;
++
++    for (i = 0; i + 1 < nt->FileHeader.NumberOfSections && count < ARRAY_SIZE(emulator_ntdll); i++)
++    {
++        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
++        emulator_ntdll[count][0] = (ULONG64)ntdll + ((sec[i].VirtualAddress + sec[i].Misc.VirtualSize + 0xfff) & ~0xfff);
++        emulator_ntdll[count][1] = (ULONG64)ntdll + sec[i + 1].VirtualAddress;
++        count++;
++    }
++
++    while (!NtQueryVirtualMemory( GetCurrentProcess(), addr, MemoryBasicInformation, &info, sizeof(info), NULL ) &&
++           (char *)info.BaseAddress + info.RegionSize > addr)
++    {
++        addr = (char *)info.BaseAddress + info.RegionSize;
++        if (info.State != MEM_COMMIT || info.Type != MEM_PRIVATE) continue;
++        if (!(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) continue;
++        if (RtlIsEcCode( (ULONG_PTR)info.BaseAddress )) continue;
++        if (!emulator_code_start) emulator_code_start = (ULONG64)info.BaseAddress;
++        emulator_code_end = (ULONG64)addr;
++    }
++}
++
++static void set_x64_capture(void)
++{
++    ((ULONG64 *)((char *)NtCurrentTeb() + 0x330))[0] = emulator_code_start;  /* x64_emulator_start, x64_emulator_end */
++    ((ULONG64 *)((char *)NtCurrentTeb() + 0x330))[1] = emulator_code_end;
++    memcpy( (char *)NtCurrentTeb() + 0x350, emulator_ntdll, sizeof(emulator_ntdll) );
++    /* struct arm64_thread_data in unix/signal_arm64.c: x64_capture; x64_capture_pc follows, which the code reads as gs:0x328 */
++    if (x64_stub_page) *(void **)((char *)NtCurrentTeb() + 0x320) = x64_stub_page;
++    *(void **)((char *)NtCurrentTeb() + 0x348) = x64_stub_page ? x64_stub_page + X64_RESTART : NULL;
++}
++
++static void init_x64_stubs(void)
++{
++    static const UNICODE_STRING name = RTL_CONSTANT_STRING( L"ntdll.dll" );
++    HMODULE ntdll;
++    void *addr = NULL, *target;
++    SIZE_T size = sizeof(x64_stubs);
++    WCHAR value[4];
++    SIZE_T len = 0;
++    ULONG old;
++
++    if (pGuestProtection || LdrGetDllHandle( NULL, 0, &name, &ntdll )) return;
++    if (!RtlQueryEnvironmentVariable( NULL, L"MGT_X64_STOP_STATE", 18, value, 3, &len ) && len && value[0] == '0') return;
++    if (!(target = RtlFindExportedRoutineByName( ntdll, "NtContinue" ))) return;
++    find_emulator_code( ntdll );
++    if (NtAllocateVirtualMemory( GetCurrentProcess(), &addr, 0, &size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE )) return;
++    memcpy( addr, x64_stubs, sizeof(x64_stubs) );
++    memcpy( (BYTE *)addr + X64_CAPTURE_TARGET, &target, sizeof(target) );
++    if (!RtlGetEnabledExtendedFeatures( XSTATE_MASK_AVX ))
++        memset( (BYTE *)addr + X64_CAPTURE_AVX, 0x90, X64_CAPTURE_AVX_END - X64_CAPTURE_AVX );
++    if (NtProtectVirtualMemory( GetCurrentProcess(), &addr, &size, PAGE_EXECUTE_READ, &old )) return;
++    x64_stub_page = addr;
++    set_x64_capture();
++}
++
++/* The emulator is entered with this context, through x64_restore. Below the thread's stack pointer is where the ARM64
++ * context it was made from stands, which is not needed any more. */
++static void enter_x64_restore( struct xcontext *context, const ARM64_NT_CONTEXT *arm_ctx )
++{
++    ULONG64 *entry = (ULONG64 *)((char *)NtCurrentTeb() + 0x340), *ret;
++    CONTEXT *ctx = &context->c.AMD64_Context;
++    struct x64_restore_frame *frame;
++    const M128A *high = NULL;
++
++    *entry = 0;
++    if (!x64_stub_page) return;
++    if (ctx->EFlags & 0x100) return;  /* a single step is for the thread's own code */
++    if (RtlIsEcCode( ctx->Rip )) return;  /* x64 code cannot return there */
++    if (arm64ec_x64_state( arm_ctx, ARM64EC_X64_STATE_YMM )) high = arm64ec_ymm_high( &context->c );
++    ret = (ULONG64 *)ctx->Rsp - 2;
++    frame = (struct x64_restore_frame *)((ULONG_PTR)ret & ~(ULONG_PTR)15) - 1;
++    if (high) memcpy( frame->high, high, sizeof(frame->high) );
++    frame->flt      = ctx->FltSave;
++    frame->regs[0]  = ctx->Rax;
++    frame->regs[1]  = ctx->Rcx;
++    frame->regs[2]  = ctx->Rdx;
++    frame->regs[3]  = ctx->Rbx;
++    frame->regs[4]  = ctx->Rbp;
++    frame->regs[5]  = ctx->Rsi;
++    frame->regs[6]  = ctx->Rdi;
++    memcpy( &frame->regs[7], &ctx->R8, 8 * sizeof(ULONG64) );
++    frame->rsp      = (ULONG64)ret;
++    frame->has_high = !!high;
++    ret[0] = ctx->EFlags;
++    ret[1] = ctx->Rip;
++    ctx->Rip = (ULONG64)(x64_stub_page + X64_RESTORE);
++    ctx->Rsp = (ULONG64)frame;
++    *entry = (ULONG64)frame;
++}
++
+ /*******************************************************************
+  *		KiUserEmulationDispatcher (NTDLL.@)
+  */
+@@ -1628,6 +1933,7 @@
+     struct xcontext *context = (void *)get_arm64ec_cpu_area()->ContextAmd64;
+ 
+     init_xcontext( context, arm_ctx );
++    enter_x64_restore( context, arm_ctx );
+     pBeginSimulation();
+ }
+ __ASM_GLOBAL_FUNC( "#KiUserEmulationDispatcher",
+@@ -2069,6 +2375,13 @@
+         rec->ExceptionCode = STATUS_GUARD_PAGE_VIOLATION;
+ 
+     if (RtlIsEcCode( context->Rip )) return;  /* native code: the context is Wine's own */
++
++    /* the signal has no upper halves of ymm8-15, the thread's registers still do */
++    if (x64_stub_page)
++    {
++        M128A *high = (M128A *)arm64ec_ymm_high( (ARM64EC_NT_CONTEXT *)context );
++        if (high) ((void (*)(M128A *))(x64_stub_page + X64_SAVE_HIGH))( high );
++    }
+ 
+     context->SegCs = 0x33;
+     context->SegSs = 0x2b;
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -72,7 +72,20 @@
+     BOOL    suspend_pending;
+     BOOL    x64_debug_pending;  /* x64_debug changed from elsewhere, the emulator has yet to get it */
+     ULONG64 x64_debug[5];       /* an ARM64EC thread's x64 Dr0-Dr3 and Dr7 */
++    /* set by signal_arm64ec.c, whose x64 code reads x64_capture_pc */
++    ULONG64 x64_capture;        /* TEB 0320 x64 code that reports a stopped thread's x64 state, 0 if not needed */
++    ULONG64 x64_capture_pc;     /* TEB 0328 where the thread was stopped */
++    ULONG64 x64_emulator_start; /* TEB 0330 the emulator's own x64 code, where a thread is not sent there */
++    ULONG64 x64_emulator_end;   /* TEB 0338 */
++    ULONG64 x64_entry;          /* TEB 0340 what the thread is entering x64 code with, 0 when it has: see x64_restore_frame */
++    ULONG64 x64_restart;        /* TEB 0348 x64 code to start that again with */
++    ULONG64 x64_emulator_ntdll[2][2]; /* TEB 0350 start and end of the emulator's own x64 code in ntdll */
+ };
++C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct arm64_thread_data, x64_capture ) == 0x320 );
++C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct arm64_thread_data, x64_capture_pc ) == 0x328 );
++C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct arm64_thread_data, x64_entry ) == 0x340 );
++C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct arm64_thread_data, x64_restart ) == 0x348 );
++C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct arm64_thread_data, x64_emulator_ntdll ) == 0x350 );
+ 
+ C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
+ 
+@@ -1665,6 +1678,58 @@
+ 
+     REGn_sig( 11, sigcontext ) = frame->sp;
+     SP_sig(sigcontext) = (ULONG_PTR)frame;
++}
++
++
++/* whether a pc is in the x64 code that belongs to the emulator */
++static BOOL is_emulator_x64_code( const struct arm64_thread_data *data, ULONG_PTR pc )
++{
++    return (pc >= data->x64_emulator_start && pc < data->x64_emulator_end) ||
++           (pc >= data->x64_emulator_ntdll[0][0] && pc < data->x64_emulator_ntdll[0][1]) ||
++           (pc >= data->x64_emulator_ntdll[1][0] && pc < data->x64_emulator_ntdll[1][1]);
++}
++
++/* a thread stopped in x64 code whose emulator does not report the whole x64 state here: it goes to the x64 code that
++ * does (see signal_arm64ec.c), and waits in signal_set_full_context */
++static BOOL capture_x64_state( struct thread_data *data, const siginfo_t *siginfo, ucontext_t *sigcontext )
++{
++    struct arm64_thread_data *arm64_data = arm64_thread_data( data );
++    const ULONG_PTR pc = PC_sig(sigcontext);
++    CONTEXT context;
++
++    if (!arm64_data->x64_capture || !is_emulated_code( pc ) || !virtual_is_committed_page( (void *)pc )) return FALSE;
++    if (is_emulator_x64_code( arm64_data, pc ) && arm64_data->x64_entry &&
++        (SP_sig(sigcontext) == arm64_data->x64_entry || SP_sig(sigcontext) == arm64_data->x64_entry - sizeof(ULONG_PTR)))
++    {
++        /* on its way into x64 code: the emulator does the last return to it twice when a signal comes there, so start again */
++        save_context( &context, sigcontext );
++        context.Pc = arm64_data->x64_restart;
++        context.Sp = arm64_data->x64_entry;
++        context.X28 = 0;
++        restore_context( data, &context, sigcontext );
++        return TRUE;
++    }
++    if (is_emulator_x64_code( arm64_data, pc ) ||
++        ((ULONG_PTR)siginfo->si_addr >= emulator_library_start && (ULONG_PTR)siginfo->si_addr < emulator_library_end))
++    {
++        /* Between x64 and native code, or at x64 code that is yet to be translated: after an indirect call the emulator
++         * gives the called function as pc there before the return address is on the stack, and started from that state
++         * the function returns to whatever its caller has there. The server sends another signal. */
++        leave_handler( data, sigcontext );
++        return TRUE;
++    }
++    if (!arm64_data->suspend_pending &&
++        server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_COOPERATIVE_SUSPEND, 0, NULL, NULL ) == STATUS_THREAD_WAS_SUSPENDED)
++    {
++        arm64_data->suspend_pending = TRUE;
++        arm64_data->x64_capture_pc = pc;
++        save_context( &context, sigcontext );
++        context.Pc = arm64_data->x64_capture;
++        context.X28 = 0;  /* no x64 state of an earlier context */
++        restore_context( data, &context, sigcontext );
++    }
++    else leave_handler( data, sigcontext );  /* not stopped, or on its way to x64_capture already */
++    return TRUE;
+ }
+ 
+ 
+@@ -1717,7 +1782,7 @@
+         server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
+     }
+     else if ((chpe = data->teb->ChpeV2CpuAreaInfo) && chpe->SuspendDoorbell &&
+-             (chpe->InSimulation || chpe->InSyscallCallback))
++             ((chpe->InSimulation && !arm64_thread_data( data )->x64_capture) || chpe->InSyscallCallback))
+     {
+         NTSTATUS status = server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_COOPERATIVE_SUSPEND,
+                                          0, NULL, NULL );
+@@ -1737,6 +1802,7 @@
+         x64_debug_strip( &context );
+         NtSetContextThread( GetCurrentThread(), &context );
+     }
++    else if (capture_x64_state( data, siginfo, sigcontext )) return;
+     else
+     {
+         save_context( &context, sigcontext );
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -367,6 +367,8 @@
+ #endif
+ extern NTSTATUS set_builtin_unixlib_name( void *module, const char *name );
+ extern BOOL is_emulated_code( ULONG_PTR ptr );
++extern BOOL virtual_is_committed_page( const void *addr );
++extern ULONG_PTR emulator_library_start, emulator_library_end;
+ extern BOOL mgt_protected_code_enabled(void);
+ 
+ extern NTSTATUS get_thread_ldt_entry( HANDLE handle, THREAD_DESCRIPTOR_INFORMATION *info, ULONG len );
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -60,6 +60,9 @@
+ #endif
+ #include <unistd.h>
+ #include <dlfcn.h>
++#ifdef __APPLE__
++# include <mach-o/loader.h>
++#endif
+ #ifdef HAVE_VALGRIND_VALGRIND_H
+ # include <valgrind/valgrind.h>
+ #endif
+@@ -834,6 +837,36 @@
+     *funcs = dlsym( so_handle, wow ? "__wine_unix_call_wow64_funcs" : "__wine_unix_call_funcs" );
+     if (!*funcs) *entry = dlsym( so_handle, "__wine_unix_lib_init" );
+     return *funcs || *entry ? STATUS_SUCCESS : STATUS_ENTRYPOINT_NOT_FOUND;
++}
++
++
++/* where the code of the x64 emulator's library is: a thread that a signal finds there runs x64 code that is yet to be
++ * translated (see capture_x64_state in signal_arm64.c) */
++ULONG_PTR emulator_library_start, emulator_library_end;
++
++static void set_emulator_library( const struct builtin_module *builtin )
++{
++#ifdef __APPLE__
++    const char *name = strrchr( builtin->unix_path, '/' );
++    const struct mach_header_64 *header;
++    const struct load_command *cmd;
++    unsigned int i;
++    Dl_info info;
++    void *addr;
++
++    if (!is_arm64ec() || !name || (strcmp( name, "/xtajit64.so" ) && strcmp( name, "/libarm64ecfex.so" ))) return;
++    if (!(addr = dlsym( builtin->unix_handle, "__wine_unix_call_funcs" )) || !dladdr( addr, &info )) return;
++    header = info.dli_fbase;
++    if (!header || header->magic != MH_MAGIC_64) return;
++    for (i = 0, cmd = (const void *)(header + 1); i < header->ncmds; i++, cmd = (const void *)((const char *)cmd + cmd->cmdsize))
++    {
++        const struct segment_command_64 *seg = (const void *)cmd;
++        if (cmd->cmd != LC_SEGMENT_64 || strcmp( seg->segname, SEG_TEXT )) continue;
++        emulator_library_start = (ULONG_PTR)header;
++        emulator_library_end   = (ULONG_PTR)header + seg->vmsize;
++        return;
++    }
++#endif
+ }
+ 
+ 
+@@ -855,6 +888,7 @@
+             builtin->unix_handle = dlopen( builtin->unix_path, RTLD_NOW );
+             if (!builtin->unix_handle)
+                 WARN_(module)( "failed to load %s: %s\n", debugstr_a(builtin->unix_path), dlerror() );
++            else set_emulator_library( builtin );
+         }
+         if (builtin->unix_handle) status = get_unixlib_funcs( builtin->unix_handle, wow, funcs, &entry );
+     }
+@@ -2818,6 +2852,16 @@
+ #ifdef __aarch64__
+ 
+ /***********************************************************************
++ *           virtual_is_committed_page
++ *
++ * Whether the address is in memory of the Windows side, not a macOS library's. No lock: used in signal handlers.
++ */
++BOOL virtual_is_committed_page( const void *addr )
++{
++    return (get_page_vprot( addr ) & VPROT_COMMITTED) != 0;
++}
++
++/***********************************************************************
+  *           is_emulated_code
+  */
+ BOOL is_emulated_code( ULONG_PTR ptr )
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -358,6 +358,8 @@
+     thread->unix_pid        = -1;  /* not known yet */
+     thread->unix_tid        = -1;  /* not known yet */
+     thread->context         = NULL;
++    thread->stop_timeout    = NULL;
++    thread->stop_delay      = 0;
+     thread->teb             = 0;
+     thread->entry_point     = 0;
+     thread->system_regs     = 0;
+@@ -569,6 +571,8 @@
+     int i;
+ 
+     cleanup_thread_completion( thread );
++    if (thread->stop_timeout) remove_timeout_user( thread->stop_timeout );
++    thread->stop_timeout = NULL;
+ #ifdef __APPLE__
+     msync_clear_wait_slot( thread->msync_wait_slot );
+ #endif
+@@ -928,6 +932,19 @@
+             thread->desc_len = 0;
+         }
+     }
++}
++
++/* a thread in x64 code may not stop at the first signal: its emulator can hold the signal back, or be where the x64 state
++ * is not known (see ntdll's capture_x64_state). Another one is sent until the thread has stopped. */
++static void stop_thread_again( void *arg )
++{
++    struct thread *thread = arg;
++
++    thread->stop_timeout = NULL;
++    if (!thread->context || thread->context->status != STATUS_PENDING || thread->context->cooperative) return;
++    if (!send_thread_signal( thread, SIGUSR1 )) return;
++    if (thread->stop_delay < TICKS_PER_SEC / 1000) thread->stop_delay *= 2;
++    thread->stop_timeout = add_timeout_user( -thread->stop_delay, stop_thread_again, thread );
+ }
+ 
+ /* stop a thread (at the Unix level) */
+@@ -936,7 +953,12 @@
+     if (thread->context) return;  /* already suspended, no need for a signal */
+     if (!(thread->context = create_thread_context( thread ))) return;
+     /* can't stop a thread while initialisation is in progress */
+-    if (is_process_init_done(thread->process)) send_thread_signal( thread, SIGUSR1 );
++    if (!is_process_init_done(thread->process)) return;
++    if (!send_thread_signal( thread, SIGUSR1 )) return;
++    if (native_machine != IMAGE_FILE_MACHINE_ARM64 || thread->process->machine != IMAGE_FILE_MACHINE_AMD64) return;
++    if (thread->stop_timeout) remove_timeout_user( thread->stop_timeout );
++    thread->stop_delay = TICKS_PER_SEC / 5000;
++    thread->stop_timeout = add_timeout_user( -thread->stop_delay, stop_thread_again, thread );
+ }
+ 
+ /* suspend a thread */
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -81,6 +81,8 @@
+     int                    unix_pid;      /* Unix pid of client */
+     int                    unix_tid;      /* Unix tid of client */
+     struct context        *context;       /* current context */
++    struct timeout_user   *stop_timeout;  /* signals the thread again when it has not stopped */
++    timeout_t              stop_delay;    /* time until then */
+     client_ptr_t           suspend_cookie;/* wait cookie of suspending select */
+     client_ptr_t           teb;           /* TEB address (in client address space) */
+     client_ptr_t           entry_point;   /* entry point (in client address space) */

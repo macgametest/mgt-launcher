@@ -1,0 +1,47 @@
+From 9343351b0a500d4b39f0c838635682356c6644c0 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 30 Nov 2026 20:10:38 +0300
+Subject: [PATCH] mgt: win32u: with one GPU, every Vulkan driver's device has
+ its LUID
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/win32u/d3dkmt.c    |  3 +++
+ dlls/win32u/sysparams.c | 10 ++++++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/dlls/win32u/d3dkmt.c b/dlls/win32u/d3dkmt.c
+index b68618a..372cc99 100644
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -743,6 +743,9 @@ static struct vulkan_physical_device *get_vulkan_physical_device( struct vulkan_
+         if (IsEqualGUID( &uuid, id.deviceUUID )) return physical_device;
+     }
+ 
++    /* MGT: the LUID was found, so with one Vulkan device it is this GPU, see get_gpu_info_from_uuid() */
++    if (instance->physical_device_count == 1) return instance->physical_devices;
++
+     return NULL;
+ }
+ 
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 27eb79b..7dd068d 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -8544,6 +8544,16 @@ BOOL get_gpu_info_from_uuid( const GUID *uuid, LUID *luid, UINT32 *node_mask, ch
+         break;
+     }
+ 
++    /* MGT: the list has the UUID of the Vulkan driver of the program that wrote it, and each program can have
++     * another Vulkan driver. With one GPU it is the same GPU, and it must have the same LUID. */
++    if (!found && list_count( &gpus ) == 1)
++    {
++        gpu = LIST_ENTRY( list_head( &gpus ), struct gpu, entry );
++        *luid = gpu->luid;
++        *node_mask = 1;
++        found = TRUE;
++    }
++
+     unlock_display_devices();
+     return found;
+ }

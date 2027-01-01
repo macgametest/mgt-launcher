@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt xgameruntime: a provider gets the process's default queue
+
+XAsyncBegin with a block that names no queue called the provider with that empty queue. The GDK names the process's
+default one, and libHttpClient ends the program without it. The provider gets a copy of the block that names it; the
+caller's block stays as it was.
+---
+--- a/dlls/xgameruntime/xthreading.c
++++ b/dlls/xgameruntime/xthreading.c
+@@ -101,6 +101,7 @@ struct x_completion_route
+ 
+ static void capture_completion_route( const XAsyncBlock *async, struct x_completion_route *route );
+ static void deliver_completion( const struct x_completion_route *route, struct x_async_op *keep_alive );
++static struct x_task_queue *default_task_queue( void );
+ 
+ /* Somewhere to block until an operation finishes or a terminated queue goes
+  * quiet. One condition variable serves every waiter: waits are rare and each
+@@ -251,6 +252,11 @@ struct x_async_op
+     BOOL cleanup_on_release; /* the last one to let go runs the provider's Cleanup */
+     BOOL canceling;         /* XAsyncCancel has asked the provider */
+     XAsyncBlock cleanup_async; /* the completion may free the caller's block */
++    /* What the provider sees when the caller's block names no queue: a copy
++     * that names the process's default one. The GDK always gives a provider a
++     * queue, and libHttpClient asserts on it (ARC Raiders). The caller's own
++     * block keeps its null, so its completion is delivered as before. */
++    XAsyncBlock provider_async;
+     struct x_completion_route route; /* taken when it began */
+ };
+ 
+@@ -280,7 +286,7 @@ static struct x_async_op *find_async_op( const XAsyncBlock *async )
+     struct x_async_op *op;
+ 
+     LIST_FOR_EACH_ENTRY_REV( op, &async_ops, struct x_async_op, entry )
+-        if (op->async == async) return op;
++        if (op->async == async || (op->provider_async.queue && &op->provider_async == async)) return op;
+     return NULL;
+ }
+ 
+@@ -320,6 +326,13 @@ static void release_async_op( struct x_async_op *op )
+ static void store_async_result( XAsyncBlock *async, HRESULT hr, void *payload, SIZE_T result_size );
+ static void fill_async_result( XAsyncBlock *async, HRESULT hr, void *payload, SIZE_T result_size );
+ 
++/* The provider's own copy shows the outcome too. Before the caller's block
++ * does: after that the operation may be gone. */
++static void fill_provider_result( struct x_async_op *op, HRESULT hr, void *payload, SIZE_T result_size )
++{
++    if (op->provider_async.queue) store_async_result( &op->provider_async, hr, payload, result_size );
++}
++
+ /* A terminal outcome without a payload needs no GetResult. Its caller
+  * may only read GetStatus and never call GetResult, so retain the provider
+  * through Begin/work and the callback, then clean it up without a result read.
+@@ -337,7 +350,9 @@ static void complete_without_result( struct x_async_op *op, HRESULT hr )
+         op->deliver_pending = TRUE;
+         /* Copy the block before publishing: afterwards it is the caller's. */
+         op->cleanup_async = *op->async;
++        if (op->provider_async.queue) op->cleanup_async.queue = op->provider_async.queue;
+         fill_async_result( &op->cleanup_async, hr, (void *)&no_result_marker, 0 );
++        fill_provider_result( op, hr, (void *)&no_result_marker, 0 );
+         store_async_result( op->async, hr, (void *)&no_result_marker, 0 );
+         op->cleanup_on_release = op->provider != NULL;
+         list_remove( &op->entry );
+@@ -408,6 +423,8 @@ static void x_threading_XAsyncComplete_helper( XAsyncBlock *async, HRESULT resul
+         op->completed = TRUE;
+         op->result = result;
+         op->required_size = required_size;
++        fill_provider_result( op, result, NULL, required_size );
++        async = op->async;      /* the provider may have named its own copy */
+         /* A provider is allowed to finish the operation from inside its own
+          * Begin -- libHttpClient's websocket send does, because Wine's
+          * WinHttpWebSocketSend completes a send that does not block there and
+@@ -687,6 +704,11 @@ static HRESULT WINAPI x_threading_XAsyncBegin( IXThreadingImpl *iface, XAsyncBlo
+     capture_completion_route( asyncBlock, &op->route );
+     op->route.source = __builtin_return_address( 0 );
+     memset( asyncBlock->internal, 0, sizeof(asyncBlock->internal) );
++    if (!asyncBlock->queue)
++    {
++        op->provider_async = *asyncBlock;
++        if ((op->provider_async.queue = (XTaskQueueHandle)default_task_queue())) op->data.async = &op->provider_async;
++    }
+ 
+     EnterCriticalSection( &async_ops_cs );
+     list_add_tail( &async_ops, &op->entry );
+@@ -888,6 +910,7 @@ static HRESULT WINAPI x_threading_XAsyncGetResult( IXThreadingImpl *iface, XAsyn
+      * that completed it from inside. The last one runs it, by then without the
+      * caller's block, which may be gone. */
+     op->cleanup_async = *asyncBlock;
++    if (op->provider_async.queue) op->cleanup_async.queue = op->provider_async.queue;
+     op->cleanup_on_release = op->provider != NULL;
+     LeaveCriticalSection( &async_ops_cs );
+     TRACE( "operation %p withdrawn: its result is being taken from block %p.\n", op, asyncBlock );

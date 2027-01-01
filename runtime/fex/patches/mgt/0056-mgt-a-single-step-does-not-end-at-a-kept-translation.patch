@@ -1,0 +1,121 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: a single step ends after its own instruction
+
+A program that sets EFLAGS.TF gets #DB after one instruction. A translation made with TF ended in the usual jump to the
+next block, and that one could be kept from a run without TF: it has no single step check, so the program ran on and
+the exception came late or never. A block made with TF now leaves through the dispatcher, which looks the next one up.
+
+Shown by a test program that steps over calls, returns and jumps it ran before.
+---
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -220,35 +220,49 @@ DEF_OP(ExitFunction) {
+     if (Op->Hint == IR::BranchHint::Return) {
+       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
+       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, CallRetEntrySize);
+-      sub(TMP1, TMP1, RipReg.X());
+-      ARMEmitter::ForwardLabel LookupReturnTarget;
+-      if (UseCallRetEpoch) {
+-        (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LookupReturnTarget);
+-        ldur(TMP1, REG_CALLRET_SP, -0x10);
+-        LoadConstant(ARMEmitter::Size::i64Bit, TMP3, offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch));
+-        add(TMP3, STATE, TMP3);
+-        ldar(TMP3, TMP3);
+-        sub(TMP1, TMP1, TMP3);
+-      }
+-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+-      if (UseCallRetEpoch) {
+-        (void)Bind(&LookupReturnTarget);
++      // MGT: a block kept from a run without EFLAGS.TF has no single step check, so a stepped block never goes to one.
++      if (!TrapFlagBlock) {
++        sub(TMP1, TMP1, RipReg.X());
++        ARMEmitter::ForwardLabel LookupReturnTarget;
++        if (UseCallRetEpoch) {
++          (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LookupReturnTarget);
++          ldur(TMP1, REG_CALLRET_SP, -0x10);
++          LoadConstant(ARMEmitter::Size::i64Bit, TMP3, offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch));
++          add(TMP3, STATE, TMP3);
++          ldar(TMP3, TMP3);
++          sub(TMP1, TMP1, TMP3);
++        }
++        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++        if (UseCallRetEpoch) {
++          (void)Bind(&LookupReturnTarget);
++        }
+       }
++    } else if (Op->Hint == IR::BranchHint::CheckTF && !TrapFlagBlock) {
++      // MGT: IRET may just have set EFLAGS.TF: the same holds for the block it goes to.
++      ARMEmitter::ForwardLabel TFUnset;
++      ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
++      (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &TFUnset);
++      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
++      str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
++      br(TMP2);
++      (void)Bind(&TFUnset);
+     }
+ 
+-    // L1 Cache
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++    if (!TrapFlagBlock) {
++      // L1 Cache
++      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+-    // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+-    add(TMP1, TMP1, TMP2);
++      // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++      // L1Mask is pre-shifted.
++      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++      add(TMP1, TMP1, TMP2);
+ 
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++      ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+ 
+-    // Note: sub+cbnz used over cmp+br to preserve flags.
+-    sub(TMP1, TMP1, RipReg.X());
+-    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++      // Note: sub+cbnz used over cmp+br to preserve flags.
++      sub(TMP1, TMP1, RipReg.X());
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++    }
+     ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+     str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -909,6 +909,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   this->DebugData = DebugData;
+   this->IR = IR;
+   RequiresFarARM64Jumps = false;
++  TrapFlagBlock = CheckTF;
+   DebugWatchActive = ThreadState->DebugBreakpoints.NumWatch != 0;
+   SSANodeMultiplier = 24;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -702,6 +702,9 @@ private:
+ 
+   void EmitSuspendInterruptCheck();
+ 
++  // MGT: the block being made is a single stepped one (EFLAGS.TF is set)
++  bool TrapFlagBlock {};
++
+   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
+ 
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -165,7 +165,7 @@ void OpDispatchBuilder::IRETOp(OpcodeArgs) {
+     StoreGPRRegister(X86State::REG_RSP, SP);
+   }
+ 
+-  ExitFunction(NewRIP);
++  ExitFunction(NewRIP, BranchHint::CheckTF);
+   BlockSetRIP = true;
+ }
+ 

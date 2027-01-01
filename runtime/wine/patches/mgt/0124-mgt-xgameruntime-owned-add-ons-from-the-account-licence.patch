@@ -1,0 +1,599 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Sat, 19 Dec 2026 04:00:00 +0300
+Subject: [PATCH] mgt xgameruntime: owned add-ons from the account licence
+
+Every answer about add-ons (Durables) was "none": XStoreQueryEntitledProducts with the Durable kind listed no
+add-on, XStoreQueryAddOnLicenses gave no licence, XStoreAcquireLicenseForDurables was a stub. Windows answers from
+the Store account's licences. Microsoft Flight Simulator (2020) takes a copy without its free "Digital Ownership"
+add-on (9NHNCH1HDGG5, licensed by PC Game Pass and the full editions) for a disc copy and asks for the disc.
+
+The title's add-ons are the ones the Store catalog lists for sale under its StoreId (the query
+XStoreQueryAssociatedProducts makes), a short list of hidden add-ons a title is known to check (Digital Ownership is
+not for sale, and the game's own catalog entry does not name it), and the ids in XGR_STORE_ADDONS. One licence-token
+request through the credential service asks Microsoft for the account's licence; a product counts as owned only when
+the token's licensableProducts names it with an end date ahead. No service, no network or any error: none, as
+before. Kept for the process until the earliest end date. XGR_STORE_DURABLES=0 gives the old answers.
+
+catalog_begin is split so the same catalog request can be sent synchronously (catalog_prepare). The licence-token
+request traces its product ids (never the token).
+---
+--- a/dlls/xgameruntime/xstore.c
++++ b/dlls/xgameruntime/xstore.c
+@@ -306,16 +306,15 @@
+         if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z'))) return FALSE;
+     return TRUE;
+ }
+-static HRESULT catalog_begin( const char *parent, XStoreProductKind kinds, BOOL associated,
+-                              UINT32 page_size, const char **ids, SIZE_T count,
+-                              const char **actions, SIZE_T action_count, XAsyncBlock *async )
++static HRESULT catalog_prepare( const char *parent, XStoreProductKind kinds, BOOL associated, UINT32 page_size,
++                                const char **ids, SIZE_T count, const char **actions, SIZE_T action_count,
++                                struct catalog_operation **result )
+ {
+     struct catalog_operation *op;
+     WCHAR locale_w[LOCALE_NAME_MAX_LENGTH], market_w[8];
+     char locale[32] = "en-US", market[8] = "US";
+     SIZE_T i;
+-    HRESULT hr;
+-    if (!async || !catalog_valid_id(parent) || !kinds || (kinds & ~31) || !page_size || count > 256 ||
++    if (!catalog_valid_id(parent) || !kinds || (kinds & ~31) || !page_size || count > 256 ||
+         action_count > 8 || (count && !ids) || (action_count && !actions) || (!associated && !count)) return E_INVALIDARG;
+     for (i = 0; i < count; i++) if (!catalog_valid_id(ids[i])) return E_INVALIDARG;
+     for (i = 0; i < action_count; i++) if (!actions[i]) return E_INVALIDARG;
+@@ -336,11 +335,22 @@
+     catalog_write_u32(op,action_count);
+     for (i = 0; i < action_count; i++) if (!catalog_write_text(op,actions[i])) goto invalid;
+     if (!(op->ipc.response = malloc(XGR_CATALOG_MAX))) { catalog_operation_free(op); return E_OUTOFMEMORY; }
++    *result = op;
++    return S_OK;
++invalid:
++    catalog_operation_free(op); return E_INVALIDARG;
++}
++static HRESULT catalog_begin( const char *parent, XStoreProductKind kinds, BOOL associated,
++                              UINT32 page_size, const char **ids, SIZE_T count,
++                              const char **actions, SIZE_T action_count, XAsyncBlock *async )
++{
++    struct catalog_operation *op;
++    HRESULT hr;
++    if (!async) return E_INVALIDARG;
++    if (FAILED(hr = catalog_prepare( parent, kinds, associated, page_size, ids, count, actions, action_count, &op ))) return hr;
+     hr = IXThreadingImpl_XAsyncBegin( x_threading_impl, async, op, &store_catalog_identity, "StoreCatalog", catalog_provider );
+     if (FAILED(hr)) catalog_operation_free(op);
+     return hr;
+-invalid:
+-    catalog_operation_free(op); return E_INVALIDARG;
+ }
+ 
+ /* In profile mode every ownership result comes from the Store account's
+@@ -474,9 +484,452 @@
+     if (SUCCEEDED(hr) && (SIZE_T)async->internal[3] == sizeof(*out))
+         return IXThreadingImpl_XAsyncGetResult( x_threading_impl, async, &store_catalog_identity, sizeof(*out), out, NULL );
+     *out = SUCCEEDED( hr ) ? payload : NULL;
++    return hr;
++}
++
++/* Add-ons the account owns (Durables), for XStoreQueryEntitledProducts, XStoreQueryAddOnLicenses and
++ * XStoreAcquireLicenseForDurables. Windows answers these from the Store account's licences; before this every
++ * answer was "none", and Microsoft Flight Simulator (2020) took that for a disc copy and asked for the disc.
++ *
++ * The title's add-ons are: the ones the Store catalog lists for sale under its StoreId (the query
++ * XStoreQueryAssociatedProducts makes), the hidden add-ons below that a title is known to check, and the ids in
++ * XGR_STORE_ADDONS (for one title, without a rebuild). One licence-token request through the credential service
++ * asks Microsoft for the account's licence for them; a product counts as owned only when the token's
++ * licensableProducts names it with an end date ahead. No service, no network, any error: none, as before. The
++ * answer is kept for the process until the earliest end date. XGR_STORE_DURABLES=0 keeps the old answer.
++ *
++ * The token is never logged. Its signature is not checked: it comes from the credential service over a socket only
++ * this user can open, which fetched it from Microsoft over TLS. */
++static const struct { const char *parent, *addon; } hidden_addons[] =
++{
++    /* Microsoft Flight Simulator (2020): "Digital Ownership", free, licensed by PC Game Pass and the full editions.
++     * Without it the game asks for the disc. Not in the catalog's add-ons for sale (no Purchase action), and the
++     * game's own catalog entry does not name it; only the add-on's entry names the game (addOnParent). */
++    { "9NRRJLLXM68V", "9NHNCH1HDGG5" },
++};
++
++#define OWNED_MAX 128
++struct owned_addon
++{
++    char id[13], sku[8], title[256], description[512], language[16], offer[64];
++    time_t end;
++};
++
++static SRWLOCK owned_lock = SRWLOCK_INIT;
++static struct owned_addon *owned_cache;
++static UINT32 owned_count;
++static BOOL owned_known;
++static time_t owned_until;
++static const char owned_license_identity, owned_addon_licenses_identity;
++
++static BOOL owned_enabled(void)
++{
++    char value[8];
++    return !GetEnvironmentVariableA( "XGR_STORE_DURABLES", value, sizeof(value) ) || strcmp( value, "0" );
++}
++
++static time_t owned_now(void)
++{
++    FILETIME ft;
++    GetSystemTimeAsFileTime( &ft );
++    return (time_t)((((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000000 - 11644473600ULL);
++}
++
++static BOOL owned_valid_id( const char *s )
++{
++    SIZE_T i;
++    for (i = 0; i < 12; i++)
++        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z'))) return FALSE;
++    return TRUE;
++}
++
++static int owned_b64( const char *in, SIZE_T len, unsigned char *out, SIZE_T cap )
++{
++    unsigned int acc = 0, bits = 0;
++    SIZE_T i, n = 0;
++    for (i = 0; i < len; i++)
++    {
++        char c = in[i];
++        int v;
++        if (c >= 'A' && c <= 'Z') v = c - 'A';
++        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
++        else if (c >= '0' && c <= '9') v = c - '0' + 52;
++        else if (c == '+' || c == '-') v = 62;
++        else if (c == '/' || c == '_') v = 63;
++        else if (c == '=') break;
++        else return -1;
++        acc = (acc << 6) | v; bits += 6;
++        if (bits >= 8) { bits -= 8; if (n >= cap) return -1; out[n++] = (acc >> bits) & 0xff; }
++    }
++    return n;
++}
++
++/* After the JSON key "name" in [p, end): the start of its string value, or NULL. */
++static const char *owned_json_string( const char *p, const char *end, const char *name )
++{
++    SIZE_T len = strlen( name );
++    for (; p && p + len + 2 < end; p++)
++    {
++        const char *v;
++        if (*p != '"' || strncmp( p + 1, name, len ) || p[len + 1] != '"') continue;
++        for (v = p + len + 2; v < end && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n'); v++) ;
++        if (v >= end || *v != ':') continue;
++        for (v++; v < end && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n'); v++) ;
++        if (v < end && *v == '"') return v + 1;
++    }
++    return NULL;
++}
++
++/* The "endDate" in [from, to) as Unix time: none or a year past 9000 is permanent (9999-12-31); unreadable is 0. */
++static time_t owned_end( const char *from, const char *to )
++{
++    const char *e;
++    SYSTEMTIME st = {0};
++    FILETIME ft;
++    unsigned int y, mo, d, h, mi, sec;
++    if (!(e = owned_json_string( from, to, "endDate" ))) return 253402300799;
++    if (sscanf( e, "%4u-%2u-%2uT%2u:%2u:%2u", &y, &mo, &d, &h, &mi, &sec ) != 6) return 0;
++    if (y > 9000) return 253402300799;
++    st.wYear = y; st.wMonth = mo; st.wDay = d; st.wHour = h; st.wMinute = mi; st.wSecond = sec;
++    if (!SystemTimeToFileTime( &st, &ft )) return 0;
++    return (time_t)((((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000000 - 11644473600ULL);
++}
++
++/* Ask for the account's licence token for ids[0..count) and mark each one the token names with an end date ahead
++ * (end and SKU filled in). Returns FALSE when there was no answer at all. */
++static BOOL owned_check( struct owned_addon *addons, UINT32 count )
++{
++    struct license_token_params *params;
++    unsigned char *claims = NULL, *licence = NULL;
++    const char **ids, *dot1, *dot2, *p, *q, *obj, *end, *lic_end, *sku;
++    time_t now = owned_now(), until;
++    int n, m;
++    BOOL answered = FALSE;
++    NTSTATUS status;
++    UINT32 i;
++
++    if (!count) return TRUE;
++    if (!(params = calloc( 1, sizeof(*params) )) || !(ids = calloc( count, sizeof(*ids) ))) { free( params ); return FALSE; }
++    for (i = 0; i < count; i++) ids[i] = addons[i].id;
++    if (!xgr_config_element( "StoreId", params->store_id, sizeof(params->store_id) ) || !params->store_id[0]) goto done;
++    xgr_title_identity( params->title_id, sizeof(params->title_id), params->title_client_id, sizeof(params->title_client_id) );
++    params->custom = "mgt-owned-add-ons"; params->ids = ids; params->count = count;
++    status = XGR_UNIX_CALL( license_token, params );
++    if (status || !(dot1 = strchr( params->token, '.' )) || !(dot2 = strchr( dot1 + 1, '.' )))
++    { TRACE( "owned add-ons: no licence token (status %#lx).\n", (ULONG)status ); goto done; }
++    if (!(claims = malloc( dot2 - dot1 + 1 )) || (n = owned_b64( dot1 + 1, dot2 - dot1 - 1, claims, dot2 - dot1 )) < 0) goto done;
++    claims[n] = 0;
++    if (!(p = owned_json_string( (char *)claims, (char *)claims + n, "LicenseTokenClaim" ))) goto done;
++    if (!(q = strchr( p, '"' )) || !(licence = malloc( q - p + 1 )) || (m = owned_b64( p, q - p, licence, q - p )) < 0) goto done;
++    licence[m] = 0;
++    for (n = 0; n < m; n++) if (!licence[n]) licence[n] = ' ';
++    lic_end = (char *)licence + m;
++    if (!(p = strstr( (char *)licence, "\"licensableProducts\"" ))) goto done;
++    answered = TRUE;
++    for (q = owned_json_string( p, lic_end, "productId" ); q; q = owned_json_string( q, lic_end, "productId" ))
++    {
++        for (obj = q; obj > p && *obj != '{'; obj--) ;
++        if (!(end = strchr( q, '}' ))) end = lic_end;
++        if ((until = owned_end( obj, end )) <= now) continue;
++        for (i = 0; i < count; i++)
++        {
++            if (addons[i].end || _strnicmp( q, addons[i].id, 12 ) || q[12] != '"') continue;
++            addons[i].end = until;
++            if ((sku = owned_json_string( obj, end, "skuId" )))
++                for (n = 0; n < (int)sizeof(addons[i].sku) - 1 && sku[n] && sku[n] != '"'; n++) addons[i].sku[n] = sku[n];
++        }
++    }
++done:
++    free( claims ); free( licence ); free( ids ); free( params );
++    return answered;
++}
++
++static void owned_copy_text( char *out, SIZE_T cap, const char *text )
++{
++    lstrcpynA( out, text ? text : "", cap );
++}
++
++/* Catalog data for ids (or, with associated, the title's add-ons for sale), synchronously, through the same
++ * request XStoreQueryProducts and XStoreQueryAssociatedProducts send. */
++static HRESULT owned_catalog( const char *parent, BOOL associated, const char **ids, SIZE_T count,
++                              struct x_store_product_query **result )
++{
++    struct catalog_operation *op;
++    NTSTATUS status;
++    HRESULT hr;
++
++    *result = NULL;
++    if (FAILED(hr = catalog_prepare( parent, XStoreProductKind_Durable, associated, 256, ids, count, NULL, 0, &op ))) return hr;
++    status = XGR_UNIX_CALL( store_catalog, &op->ipc );
++    hr = status ? E_FAIL : catalog_decode( op->ipc.response, op->ipc.response_size, 256, result );
++    catalog_operation_free( op );
+     return hr;
+ }
+ 
++static void owned_from_product( struct owned_addon *a, const XStoreProduct *p )
++{
++    owned_copy_text( a->title, sizeof(a->title), p->title );
++    owned_copy_text( a->description, sizeof(a->description), p->description );
++    owned_copy_text( a->language, sizeof(a->language), p->language );
++    owned_copy_text( a->offer, sizeof(a->offer), p->inAppOfferToken );
++}
++
++/* Work out (once per process, until the earliest end date) which of the title's add-ons the account owns. */
++static void owned_refresh(void)
++{
++    struct x_store_product_query *sale = NULL, *more = NULL;
++    struct owned_addon *found, *cache;
++    const char *missing[OWNED_MAX];
++    char parent[64], extra[1024], *tok, *ctx;
++    UINT32 count = 0, granted = 0, i, j, k;
++    time_t now = owned_now(), until = 0;
++
++    AcquireSRWLockExclusive( &owned_lock );
++    if (owned_known && (!owned_until || owned_until > now)) { ReleaseSRWLockExclusive( &owned_lock ); return; }
++    ReleaseSRWLockExclusive( &owned_lock );
++
++    if (!xgr_config_element( "StoreId", parent, sizeof(parent) ) || strlen( parent ) != 12 || !owned_valid_id( parent )) return;
++    if (!(found = calloc( OWNED_MAX, sizeof(*found) ))) return;
++    if (SUCCEEDED(owned_catalog( parent, TRUE, NULL, 0, &sale )) && sale)
++        for (i = 0; i < sale->catalog->count && count < OWNED_MAX; i++)
++        {
++            const XStoreProduct *p = sale->catalog->products + i;
++            if (p->productKind != XStoreProductKind_Durable || !p->storeId || strlen( p->storeId ) < 12 || !owned_valid_id( p->storeId )) continue;
++            lstrcpynA( found[count].id, p->storeId, 13 );
++            owned_from_product( found + count++, p );
++        }
++    else TRACE( "owned add-ons: the catalog gave no add-ons for %s.\n", debugstr_a(parent) );
++    for (i = 0; i < ARRAY_SIZE(hidden_addons) && count < OWNED_MAX; i++)
++        if (!_stricmp( hidden_addons[i].parent, parent )) lstrcpynA( found[count++].id, hidden_addons[i].addon, 13 );
++    if (GetEnvironmentVariableA( "XGR_STORE_ADDONS", extra, sizeof(extra) ) && extra[0])
++        for (tok = strtok_s( extra, ", ;", &ctx ); tok && count < OWNED_MAX; tok = strtok_s( NULL, ", ;", &ctx ))
++            if (strlen( tok ) == 12 && owned_valid_id( tok )) lstrcpynA( found[count++].id, tok, 13 );
++    for (i = 0; i < count; i++)   /* one entry per id, the catalog's first */
++        for (j = i + 1; j < count; )
++            if (!_stricmp( found[i].id, found[j].id )) { memmove( found + j, found + j + 1, (count - j - 1) * sizeof(*found) ); count--; }
++            else j++;
++
++    if (!owned_check( found, count ))
++    {
++        TRACE( "owned add-ons: no answer for %u candidates.\n", count );
++        AcquireSRWLockExclusive( &owned_lock );   /* an answer that has run out is not kept */
++        if (owned_known && owned_until && owned_until <= now)
++        {
++            free( owned_cache ); owned_cache = NULL; owned_count = 0; owned_known = FALSE;
++        }
++        ReleaseSRWLockExclusive( &owned_lock );
++        if (sale) { store_catalog_release( sale->catalog ); free( sale ); }
++        free( found );
++        return;
++    }
++    for (i = k = 0; i < count; i++)
++    {
++        TRACE( "add-on %s: granted %u.\n", debugstr_a(found[i].id), !!found[i].end );
++        if (!found[i].end) continue;
++        if (!found[i].sku[0]) strcpy( found[i].sku, "0010" );
++        if (!found[i].title[0]) missing[k++] = found[i].id;
++        found[granted++] = found[i];
++        if (!until || found[i].end < until) until = found[i].end;
++    }
++    if (k && SUCCEEDED(owned_catalog( parent, FALSE, missing, k, &more )) && more)   /* names of hidden ones */
++        for (i = 0; i < more->catalog->count; i++)
++            for (j = 0; j < granted; j++)
++                if (!found[j].title[0] && more->catalog->products[i].storeId &&
++                    !_strnicmp( more->catalog->products[i].storeId, found[j].id, 12 ))
++                    owned_from_product( found + j, more->catalog->products + i );
++    for (j = 0; j < granted; j++) if (!found[j].title[0]) strcpy( found[j].title, found[j].id );
++    if (sale) { store_catalog_release( sale->catalog ); free( sale ); }
++    if (more) { store_catalog_release( more->catalog ); free( more ); }
++
++    AcquireSRWLockExclusive( &owned_lock );
++    cache = owned_cache;
++    owned_cache = found; owned_count = granted; owned_known = TRUE; owned_until = until;
++    ReleaseSRWLockExclusive( &owned_lock );
++    free( cache );
++}
++
++static char *owned_string( struct store_catalog_snapshot *s, const char *text )
++{
++    SIZE_T n = strlen( text ) + 1;
++    char *out = s->next_string;
++    if (n > (SIZE_T)(s->strings_end - s->next_string)) return q_empty;
++    memcpy( out, text, n ); s->next_string += n;
++    return out;
++}
++
++/* A query handle with the running game (when asked) and each owned add-on. */
++static HRESULT owned_snapshot( BOOL with_current, UINT32 page_size, struct x_store_product_query **result )
++{
++    struct x_store_product_query current, *q;
++    struct store_catalog_snapshot *s;
++    time_t now = owned_now();
++    SIZE_T size = 4096;
++    UINT32 i, n;
++
++    AcquireSRWLockShared( &owned_lock );
++    n = owned_count + !!with_current;
++    for (i = 0; i < owned_count; i++) size += sizeof(owned_cache[i]);
++    if (!(s = calloc( 1, sizeof(*s) )) || !(s->strings = calloc( 1, size )) ||
++        !(s->products = calloc( n ? n : 1, sizeof(*s->products) )))
++    {
++        ReleaseSRWLockShared( &owned_lock );
++        if (s) { free( s->strings ); free( s ); }
++        return E_OUTOFMEMORY;
++    }
++    s->ref = 1; s->next_string = s->strings; s->strings_end = s->strings + size;
++    if (with_current)
++    {
++        XStoreProduct *p = s->products + s->count++;
++        memset( &current, 0, sizeof(current) );
++        init_current_product( &current );
++        *p = current.product;
++        p->storeId = owned_string( s, current.store_id ); p->title = owned_string( s, current.title );
++        p->description = owned_string( s, current.description ); p->language = owned_string( s, current.language );
++        p->inAppOfferToken = q_empty; p->linkUri = q_empty; p->price.currencyCode = q_empty;
++    }
++    for (i = 0; i < owned_count; i++)
++    {
++        const struct owned_addon *a = owned_cache + i;
++        XStoreProduct *p = s->products + s->count;
++        XStoreSku *sku;
++        if (!(p->skus = calloc( 1, sizeof(*p->skus) ))) break;
++        s->count++;
++        p->storeId = owned_string( s, a->id ); p->title = owned_string( s, a->title );
++        p->description = owned_string( s, a->description ); p->language = owned_string( s, a->language[0] ? a->language : "en" );
++        p->inAppOfferToken = owned_string( s, a->offer ); p->linkUri = q_empty; p->price.currencyCode = q_empty;
++        p->productKind = XStoreProductKind_Durable;
++        p->hasDigitalDownload = TRUE; p->isInUserCollection = TRUE;
++        p->skusCount = 1;
++        sku = p->skus;
++        sku->skuId = owned_string( s, a->sku ); sku->title = p->title; sku->description = p->description;
++        sku->language = p->language; sku->price.currencyCode = q_empty;
++        sku->isInUserCollection = TRUE;
++        sku->collectionData.acquiredDate = now; sku->collectionData.startDate = now;
++        sku->collectionData.endDate = a->end;
++        sku->collectionData.quantity = 1;
++        sku->collectionData.campaignId = q_empty; sku->collectionData.developerOfferId = p->inAppOfferToken;
++        TRACE( "reporting owned add-on %s (sku %s).\n", debugstr_a(a->id), debugstr_a(a->sku) );
++    }
++    ReleaseSRWLockShared( &owned_lock );
++    if (!(q = calloc( 1, sizeof(*q) ))) { store_catalog_release( s ); return E_OUTOFMEMORY; }
++    q->catalog = s; q->page_size = page_size ? page_size : 25;
++    *result = q;
++    return S_OK;
++}
++
++static BOOL owned_lookup( const char *id, struct owned_addon *out )
++{
++    BOOL found = FALSE;
++    UINT32 i;
++    AcquireSRWLockShared( &owned_lock );
++    for (i = 0; i < owned_count && !found; i++)
++        if (!_stricmp( owned_cache[i].id, id )) { *out = owned_cache[i]; found = TRUE; }
++    ReleaseSRWLockShared( &owned_lock );
++    return found;
++}
++
++enum owned_kind { OWNED_PRODUCTS, OWNED_ACQUIRE, OWNED_ADDON_LICENSES };
++struct owned_operation
++{
++    enum owned_kind kind;
++    BOOL with_current;
++    UINT32 page_size;
++    char acquire_id[13];
++    struct x_store_product_query *result;
++    struct x_store_license *license;
++    XStoreAddonLicense *licenses;
++};
++
++static void owned_operation_free( struct owned_operation *op )
++{
++    if (op->result) { store_catalog_release( op->result->catalog ); free( op->result ); }
++    free( op->license ); free( op->licenses ); free( op );
++}
++
++static HRESULT owned_addon_licenses( struct owned_operation *op, SIZE_T *size )
++{
++    UINT32 i, n;
++    *size = 0;
++    AcquireSRWLockShared( &owned_lock );
++    n = owned_count;
++    if (n && !(op->licenses = calloc( n, sizeof(*op->licenses) ))) { ReleaseSRWLockShared( &owned_lock ); return E_OUTOFMEMORY; }
++    for (i = 0; i < n; i++)
++    {
++        snprintf( op->licenses[i].skuStoreId, sizeof(op->licenses[i].skuStoreId), "%s%s", owned_cache[i].id, owned_cache[i].sku );
++        lstrcpynA( op->licenses[i].inAppOfferToken, owned_cache[i].offer, sizeof(op->licenses[i].inAppOfferToken) );
++        op->licenses[i].isActive = TRUE;
++        op->licenses[i].expirationDate = owned_cache[i].end;
++    }
++    ReleaseSRWLockShared( &owned_lock );
++    *size = n * sizeof(*op->licenses);
++    return S_OK;
++}
++
++static HRESULT CALLBACK owned_provider( XAsyncOp operation, const XAsyncProviderData *data )
++{
++    struct owned_operation *op = data->context;
++    struct owned_addon one = {0};
++    SIZE_T size = 0;
++    HRESULT hr;
++
++    switch (operation)
++    {
++    case XAsyncOp_Begin:
++        return IXThreadingImpl_XAsyncSchedule( x_threading_impl, data->async, 0 );
++    case XAsyncOp_DoWork:
++        owned_refresh();
++        switch (op->kind)
++        {
++        case OWNED_PRODUCTS:
++            hr = owned_snapshot( op->with_current, op->page_size, &op->result );
++            size = SUCCEEDED(hr) ? sizeof(op->result) : 0;
++            break;
++        case OWNED_ACQUIRE:
++            if (!owned_lookup( op->acquire_id, &one ))
++            {
++                lstrcpynA( one.id, op->acquire_id, sizeof(one.id) );
++                owned_check( &one, 1 );
++            }
++            TRACE( "durable licence %s: granted %u.\n", debugstr_a(op->acquire_id), !!one.end );
++            if (!one.end) hr = HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
++            else if (!(op->license = calloc( 1, sizeof(*op->license) ))) hr = E_OUTOFMEMORY;
++            else { op->license->valid = TRUE; hr = S_OK; size = sizeof(op->license); }
++            break;
++        default:
++            hr = owned_addon_licenses( op, &size );
++            break;
++        }
++        IXThreadingImpl_XAsyncComplete( x_threading_impl, data->async, hr, size );
++        return E_PENDING;
++    case XAsyncOp_GetResult:
++        if (op->kind == OWNED_PRODUCTS) { memcpy( data->buffer, &op->result, sizeof(op->result) ); op->result = NULL; }
++        else if (op->kind == OWNED_ACQUIRE) { memcpy( data->buffer, &op->license, sizeof(op->license) ); op->license = NULL; }
++        else if (op->licenses) memcpy( data->buffer, op->licenses, data->bufferSize );
++        return S_OK;
++    case XAsyncOp_Cleanup:
++        owned_operation_free( op ); return S_OK;
++    default:
++        return S_OK;
++    }
++}
++
++static HRESULT owned_begin( XAsyncBlock *async, enum owned_kind kind, BOOL with_current, UINT32 page_size, const char *acquire_id )
++{
++    static const char *const names[] = { "StoreOwnedAddOns", "StoreDurableLicense", "StoreAddOnLicenses" };
++    const void *identity = kind == OWNED_PRODUCTS ? (const void *)&store_catalog_identity :
++                           kind == OWNED_ACQUIRE ? (const void *)&owned_license_identity : (const void *)&owned_addon_licenses_identity;
++    struct owned_operation *op;
++    HRESULT hr;
++
++    if (!async) return E_INVALIDARG;
++    if (!(op = calloc( 1, sizeof(*op) ))) return E_OUTOFMEMORY;
++    op->kind = kind; op->with_current = with_current; op->page_size = page_size;
++    if (acquire_id) lstrcpynA( op->acquire_id, acquire_id, sizeof(op->acquire_id) );
++    hr = IXThreadingImpl_XAsyncBegin( x_threading_impl, async, op, identity, names[kind], owned_provider );
++    if (FAILED(hr)) owned_operation_free( op );
++    return hr;
++}
++
+ struct x_store
+ {
+     IXStoreImpl6 IXStoreImpl6_iface;
+@@ -586,6 +1039,8 @@
+ static HRESULT WINAPI x_store_XStoreQueryEntitledProductsAsync( IXStoreImpl6 *iface, const XStoreContextHandle storeContextHandle, XStoreProductKind productKinds, UINT32 maxItemsToRetrievePerPage, XAsyncBlock *async )
+ {
+     TRACE( "iface %p, storeContextHandle %p, productKinds %#x, async %p.\n", iface, storeContextHandle, productKinds, async );
++    if ((productKinds & XStoreProductKind_Durable) && owned_enabled())
++        return owned_begin( async, OWNED_PRODUCTS, !!(productKinds & XStoreProductKind_Game), maxItemsToRetrievePerPage, NULL );
+     return complete_query( async, !!(productKinds & XStoreProductKind_Game) );
+ }
+ 
+@@ -821,6 +1276,7 @@
+ {
+     TRACE( "iface %p, storeContextHandle %p, async %p.\n", iface, storeContextHandle, async );
+     if (!async) return E_INVALIDARG;
++    if (owned_enabled()) return owned_begin( async, OWNED_ADDON_LICENSES, FALSE, 0, NULL );
+     xgr_async_complete( async, S_OK, NULL );
+     return S_OK;
+ }
+@@ -833,17 +1289,21 @@
+ 
+     if (!count) return E_INVALIDARG;
+     if (!xgr_async_completed( async, &hr, NULL )) return E_PENDING;
+-    *count = 0; /* no add-ons owned */
++    /* The result size is one XStoreAddonLicense per owned add-on; 0 without any (or with XGR_STORE_DURABLES=0). */
++    *count = SUCCEEDED(hr) ? (SIZE_T)async->internal[3] / sizeof(XStoreAddonLicense) : 0;
+     return hr;
+ }
+ 
+ static HRESULT WINAPI x_store_XStoreQueryAddOnLicensesResult( IXStoreImpl6 *iface, XAsyncBlock *async, UINT32 count, XStoreAddonLicense *addOnLicenses )
+ {
++    SIZE_T size;
+     HRESULT hr;
+ 
+     TRACE( "iface %p, async %p, count %u, addOnLicenses %p.\n", iface, async, count, addOnLicenses );
+     if (!xgr_async_completed( async, &hr, NULL )) return E_PENDING;
+-    return hr;
++    if (FAILED(hr) || !(size = (SIZE_T)async->internal[3])) return hr;
++    if (!addOnLicenses || count < size / sizeof(XStoreAddonLicense)) return E_INVALIDARG;
++    return IXThreadingImpl_XAsyncGetResult( x_threading_impl, async, &owned_addon_licenses_identity, size, addOnLicenses, NULL );
+ }
+ 
+ static HRESULT WINAPI x_store_XStoreQueryConsumableBalanceRemainingAsync( IXStoreImpl6 *iface, const XStoreContextHandle storeContextHandle, const char *storeProductId, XAsyncBlock *async )
+@@ -989,6 +1449,8 @@
+     HRESULT hr;
+ 
+     TRACE( "iface %p, context %p, count %Iu, async %p.\n", iface, storeContextHandle, productIdsCount, async );
++    for (i = 0; productIds && i < productIdsCount && i < 16; i++)
++        TRACE( "  product %Iu: %s\n", i, debugstr_a( productIds[i] ) );
+     if (!async || !storeContextHandle || !customDeveloperString || !customDeveloperString[0] ||
+         strnlen( customDeveloperString, 16385 ) > 16384 || productIdsCount > 256 ||
+         (productIdsCount && !productIds)) return E_INVALIDARG;
+@@ -1217,14 +1679,23 @@
+ 
+ static HRESULT WINAPI x_store_XStoreAcquireLicenseForDurablesAsync( IXStoreImpl6 *iface, const XStoreContextHandle storeContextHandle, const char *storeId, XAsyncBlock *async )
+ {
+-    FIXME( "iface %p, storeContextHandle %p, storeId %s, async %p stub!\n", iface, storeContextHandle, debugstr_a( storeId ), async );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, storeContextHandle %p, storeId %s, async %p.\n", iface, storeContextHandle, debugstr_a( storeId ), async );
++    if (!owned_enabled())
++    {
++        FIXME( "stub with XGR_STORE_DURABLES=0.\n" );
++        return E_NOTIMPL;
++    }
++    if (!storeId || strnlen( storeId, 13 ) != 12 || !owned_valid_id( storeId )) return E_INVALIDARG;
++    return owned_begin( async, OWNED_ACQUIRE, FALSE, 0, storeId );
+ }
+ 
+ static HRESULT WINAPI x_store_XStoreAcquireLicenseForDurablesResult( IXStoreImpl6 *iface, XAsyncBlock *async, XStoreLicenseHandle *storeLicenseHandle )
+ {
+-    FIXME( "iface %p, async %p, storeLicenseHandle %p stub!\n", iface, async, storeLicenseHandle );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, async %p, storeLicenseHandle %p.\n", iface, async, storeLicenseHandle );
++    if (!owned_enabled()) return E_NOTIMPL;
++    if (!storeLicenseHandle) return E_INVALIDARG;
++    return IXThreadingImpl_XAsyncGetResult( x_threading_impl, async, &owned_license_identity,
++                                            sizeof(*storeLicenseHandle), storeLicenseHandle, NULL );
+ }
+ 
+ static HRESULT WINAPI x_store_XStoreShowAssociatedProductsUIAsync( IXStoreImpl6 *iface, const XStoreContextHandle storeContextHandle, const char *storeId, XStoreProductKind productKinds, XAsyncBlock *async )

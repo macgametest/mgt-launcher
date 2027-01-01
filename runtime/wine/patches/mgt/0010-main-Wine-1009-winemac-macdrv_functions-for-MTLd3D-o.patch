@@ -1,0 +1,726 @@
+Subject: 0010-main-Wine-1009-winemac-macdrv_functions-for-MTLd3D-o.patch
+
+0010-main-Wine-1009-winemac-macdrv_functions-for-MTLd3D-o.patch
+
+Decision: reworked (context only: 11.23 removed the focus events beside our new event type; the old trial's refit arm64_1123/mgt-0010, read again: same added and removed lines, event names in enum order)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 6ecc66fedac7359332f36ff2992301c87a0b3c6b..e274ef25b6240323ceb180b5c69878ec017961d3 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -262,6 +262,17 @@ @interface WineContentView : WineBaseView <NSTextInput, NSViewLayerContentScaleD
+ 
+     WineMetalView *_metalView;
+     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
++
++    /* Whether a WineMetalView that is not hidden is among the subviews,
++       which also counts one moved in from another view. Written on the
++       main thread, read from any thread by macdrv_view_has_metal_view(). */
++    BOOL _hasMetalView;
++
++    /* The client surface whose cocoa view this is, for a surface created
++       through macdrv_functions. Read by WineMetalLayer, and by Metal layers
++       outside Wine (mtld3d) under this name, as on CrossOver. */
++@public
++    void *d3dmetal_client_surface;
+ }
+ 
+ @property (readonly, nonatomic) BOOL everHadGLContext;
+@@ -274,6 +285,8 @@ - (void) wine_getBackingSize:(int*)outBackingSize;
+     - (void) wine_setBackingSize:(const int*)newBackingSize;
+ 
+     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
++    - (BOOL) hasMetalView;
++    - (void) updateHasMetalViewExcluding:(NSView*)excluded;
+     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
+     - (void) removeCALayerHostView:(CAContextID)contextId;
+ 
+@@ -572,6 +585,11 @@ - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device
+         return _metalView;
+     }
+ 
++    - (BOOL) hasMetalView
++    {
++        return __atomic_load_n(&_hasMetalView, __ATOMIC_RELAXED);
++    }
++
+     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId
+     {
+         if (!_caLayerHosts)
+@@ -682,6 +700,13 @@ - (void) didAddSubview:(NSView*)subview
+             if (!view->_cachedHasGLDescendantValid || view->_cachedHasGLDescendant)
+                 [self invalidateHasGLDescendant];
+         }
++        if (macdrv_d3dmetal && [subview isKindOfClass:[WineMetalView class]])
++        {
++            /* A Metal view moved in from another view, as mtld3d does,
++               takes this window's retina mode. */
++            [(WineMetalView*)subview setRetinaMode:retina_on];
++            [self updateHasMetalViewExcluding:nil];
++        }
+         [super didAddSubview:subview];
+     }
+ 
+@@ -695,9 +720,28 @@ - (void) willRemoveSubview:(NSView*)subview
+         }
+         if (subview == _metalView)
+             _metalView = nil;
++        if (macdrv_d3dmetal && [subview isKindOfClass:[WineMetalView class]])
++            [self updateHasMetalViewExcluding:subview];
+         [super willRemoveSubview:subview];
+     }
+ 
++    /* Recount whether a WineMetalView that is not hidden is among the
++       subviews, leaving out one that is being removed. Main thread only. */
++    - (void) updateHasMetalViewExcluding:(NSView*)excluded
++    {
++        BOOL hasMetalView = NO;
++
++        for (NSView* view in [self subviews])
++        {
++            if (view != excluded && ![view isHidden] && [view isKindOfClass:[WineMetalView class]])
++            {
++                hasMetalView = YES;
++                break;
++            }
++        }
++        __atomic_store_n(&_hasMetalView, hasMetalView, __ATOMIC_RELAXED);
++    }
++
+     - (void) setLayer:(CALayer*)newLayer
+     {
+         [super setLayer:newLayer];
+@@ -816,6 +860,49 @@ - (NSInteger) windowLevel
+ @end
+ 
+ 
++@interface WineMetalLayer : CAMetalLayer
++@end
++
++
++@implementation WineMetalLayer
++
++    /* Extend [CAMetalLayer nextDrawable] so that a Metal layer outside Wine
++     * (DXMT) that draws into a client surface created through
++     * macdrv_functions has client_surface_present() called for it: that
++     * sizes the surface's cocoa view to the client rect and shows it.
++     * The layer's delegate is the WineMetalView backed by it, and that view's
++     * superview is the client surface's cocoa view.
++     */
++    - (id<CAMetalDrawable>) nextDrawable
++    {
++        if ([self.delegate isKindOfClass:[WineMetalView class]])
++        {
++            NSView* view = (NSView*)self.delegate;
++            NSView* superview = view.superview;
++            NSWindow* window = view.window;
++
++            if ([superview isKindOfClass:[WineContentView class]] &&
++                [window isKindOfClass:[WineWindow class]])
++            {
++                void *client_surface = ((WineContentView*)superview)->d3dmetal_client_surface;
++                if (client_surface)
++                {
++                    macdrv_event* event;
++
++                    event = macdrv_create_event(CLIENT_SURFACE_PRESENTED, (WineWindow*)window);
++                    event->client_surface_presented.client_surface = client_surface;
++                    [[(WineWindow*)window queue] postEvent:event];
++                    macdrv_release_event(event);
++                }
++            }
++        }
++
++        return [super nextDrawable];
++    }
++
++@end
++
++
+ @implementation WineMetalView
+ 
+     - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device
+@@ -842,9 +929,30 @@ - (void) setRetinaMode:(BOOL)mode
+         [super setRetinaMode:mode];
+     }
+ 
++    /* A consumer such as mtld3d may hide a Metal view it keeps for a later
++     * device; the client view it sits in then no longer counts as holding one. */
++    - (void) setHidden:(BOOL)hidden
++    {
++        [super setHidden:hidden];
++        if (!macdrv_d3dmetal)
++            return;
++        if ([NSThread isMainThread])
++        {
++            if ([self.superview isKindOfClass:[WineContentView class]])
++                [(WineContentView*)self.superview updateHasMetalViewExcluding:nil];
++        }
++        else
++        {
++            OnMainThreadAsync(^{
++                if ([self.superview isKindOfClass:[WineContentView class]])
++                    [(WineContentView*)self.superview updateHasMetalViewExcluding:nil];
++            });
++        }
++    }
++
+     - (CALayer*) makeBackingLayer
+     {
+-        CAMetalLayer *layer = [CAMetalLayer layer];
++        CAMetalLayer *layer = macdrv_d3dmetal ? [WineMetalLayer layer] : [CAMetalLayer layer];
+         layer.device = _device;
+         layer.framebufferOnly = YES;
+         layer.magnificationFilter = kCAFilterNearest;
+@@ -3824,6 +3932,36 @@ void macdrv_set_view_backing_size(WineContentView *view, const int backing_size[
+         [view wine_setBackingSize:backing_size];
+ }
+ 
++/***********************************************************************
++ *              macdrv_set_view_d3dmetal_client_surface
++ */
++void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface)
++{
++    if ([view isKindOfClass:[WineContentView class]])
++        view->d3dmetal_client_surface = client_surface;
++}
++
++/***********************************************************************
++ *              macdrv_view_has_metal_view
++ *
++ * Whether a view holds a Metal view. Can be called from any thread.
++ */
++bool macdrv_view_has_metal_view(WineContentView *view)
++{
++    return [view hasMetalView];
++}
++
++/***********************************************************************
++ *              macdrv_run_on_main_thread
++ *
++ * OnMainThread() for callers that see the block as a plain pointer, such as
++ * the macdrv_functions table.
++ */
++void macdrv_run_on_main_thread(void *block)
++{
++    OnMainThread((dispatch_block_t)block);
++}
++
+ /***********************************************************************
+  *              macdrv_window_background_color
+  *
+diff --git a/dlls/winemac.drv/event.c b/dlls/winemac.drv/event.c
+index 9a1b766ad5ff7e3903ad1a3e62d00340614eb11b..d63ba1b02cb7322cdcfb6628500c5d5d7c3cbbb8 100644
+--- a/dlls/winemac.drv/event.c
++++ b/dlls/winemac.drv/event.c
+@@ -36,6 +36,7 @@ static const char *dbgstr_event(int type)
+ {
+     static const char * const event_names[] = {
+         "APP_QUIT_REQUESTED",
++        "CLIENT_SURFACE_PRESENTED",
+         "DISPLAYS_CHANGED",
+         "HOTKEY_PRESS",
+         "KEY_PRESS",
+@@ -102,6 +103,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
+     if (mask & QS_POSTMESSAGE)
+     {
+         event_mask |= event_mask_for_type(APP_QUIT_REQUESTED);
++        event_mask |= event_mask_for_type(CLIENT_SURFACE_PRESENTED);
+         event_mask |= event_mask_for_type(DISPLAYS_CHANGED);
+         event_mask |= event_mask_for_type(LOST_PASTEBOARD_OWNERSHIP);
+         event_mask |= event_mask_for_type(STATUS_ITEM_MOUSE_BUTTON);
+@@ -309,6 +311,9 @@ void macdrv_handle_event(const macdrv_event *event)
+     case APP_QUIT_REQUESTED:
+         macdrv_app_quit_requested(event);
+         break;
++    case CLIENT_SURFACE_PRESENTED:
++        macdrv_client_surface_presented(event);
++        break;
+     case DISPLAYS_CHANGED:
+         macdrv_displays_changed(event);
+         break;
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index 1854d1cd33b71e52ff0f479d20020e1c6ee56fd1..d909222d9ddaa78d10b44b063bc1178f72d47887 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -243,6 +243,7 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+     unsigned int        per_pixel_alpha : 1;    /* is window using per-pixel alpha? */
+     unsigned int        minimized : 1;          /* is window minimized? */
+     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
++    CFMutableArrayRef   d3dmetal_client_surfaces; /* client surfaces created through macdrv_functions */
+ };
+ 
+ struct macdrv_client_surface
+@@ -250,6 +251,8 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+     struct client_surface   client;
+     WineContentView        *cocoa_view;
+     WineMetalSwapChain_id   metal_swapchain;
++    unsigned int            present_count;      /* number of presents, see macdrv_client_surface_present */
++    bool                    presented;          /* has presented a frame */
+ };
+ 
+ extern struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client);
+@@ -257,6 +260,7 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+ 
+ extern struct macdrv_win_data *get_win_data(HWND hwnd);
+ extern void release_win_data(struct macdrv_win_data *data);
++extern bool is_d3dmetal_client_view_presenting(struct macdrv_win_data *data);
+ extern void init_win_context(void);
+ extern WineWindow *macdrv_get_cocoa_window(HWND hwnd, bool require_on_screen);
+ extern RGNDATA *get_region_data(HRGN hrgn, HDC hdc_lptodp);
+@@ -269,6 +273,7 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+ extern bool macdrv_window_got_focus(HWND hwnd);
+ extern void macdrv_window_lost_focus(HWND hwnd);
+ extern void macdrv_app_quit_requested(const macdrv_event *event);
++extern void macdrv_client_surface_presented(const macdrv_event *event);
+ extern void macdrv_window_maximize_requested(HWND hwnd);
+ extern void macdrv_window_minimize_requested(HWND hwnd);
+ extern void macdrv_window_did_unminimize(HWND hwnd);
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 221b5fb71f30f9ba5b519966b68ad58d12d61247..a6d77a8b249573bcae5df060561636a5bd13fe8d 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -255,6 +255,7 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+ /* event */
+ enum {
+     APP_QUIT_REQUESTED,
++    CLIENT_SURFACE_PRESENTED,
+     DISPLAYS_CHANGED,
+     HOTKEY_PRESS,
+     KEY_PRESS,
+@@ -300,6 +301,9 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+         struct {
+             int reason;
+         }                                           app_quit_requested;
++        struct {
++            void           *client_surface;
++        }                                           client_surface_presented;
+         struct {
+             bool activating;
+         }                                           displays_changed;
+@@ -503,6 +507,12 @@ extern void macdrv_order_cocoa_window(WineWindow *window, WineWindow *prev,
+ extern void macdrv_release_remote_layer(void* hwnd, unsigned int context_id);
+ extern bool macdrv_get_view_backing_size(WineContentView *view, int backing_size[2]);
+ extern void macdrv_set_view_backing_size(WineContentView *view, const int backing_size[2]);
++/* MGT: the macdrv_functions table and everything around it are on only when MGT_MACDRV_FUNCTIONS=1 (MTLd3D
++ * launches). Without it, this driver behaves as before the table was added. */
++extern bool macdrv_d3dmetal;
++extern void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface);
++extern bool macdrv_view_has_metal_view(WineContentView *view);
++extern void macdrv_run_on_main_thread(void *block);
+ extern uint32_t macdrv_window_background_color(void);
+ extern bool macdrv_send_keydown_to_input_source(int keyc, unsigned int flags, int repeat, void *update);
+ extern void macdrv_clear_ime_text(void);
+diff --git a/dlls/winemac.drv/surface.c b/dlls/winemac.drv/surface.c
+index b688052f4f321c9833389100a8b23f66b32664d1..8cdfc04d9bc052a4a45da2ee52d0c6732b16ca64 100644
+--- a/dlls/winemac.drv/surface.c
++++ b/dlls/winemac.drv/surface.c
+@@ -175,11 +175,15 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
+ 
+     /* The window may have been previously drawn with client_surface, for example, when the window
+      * had been a target for a D3D swapchain. Hide the client_view so that it doesn't occlude the
+-     * content in the window_surface */
++     * content in the window_surface. Keep it shown while DXMT or mtld3d still present through it:
++     * they show it again only on their next present, so the window would flash. */
+     if ((data = get_win_data(window_surface->hwnd)))
+     {
+-        if (data->client_view)
++        if (macdrv_d3dmetal && is_d3dmetal_client_view_presenting(data))
++            TRACE("keeping client view %p of %p shown\n", data->client_view, window_surface->hwnd);
++        else if (data->client_view)
+         {
++            TRACE("hiding client view %p of %p\n", data->client_view, window_surface->hwnd);
+             macdrv_set_view_hidden(data->client_view, TRUE);
+             data->client_view = NULL;
+         }
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 1aeeea80973808e7a352128109f1fb533f0f38ea..ec7494d15fdda389f207ff68d812d0ec04f76020 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -26,6 +26,9 @@
+ #endif
+ 
+ #include "config.h"
++
++#include <dlfcn.h>
++#include <limits.h>
+ #include "macdrv.h"
+ 
+ #include <IOKit/pwr_mgt/IOPMLib.h>
+@@ -1106,6 +1109,8 @@ static void macdrv_client_surface_detach(struct client_surface *client)
+             release_win_data(data);
+         }
+ 
++        /* the surface is going away; WineMetalLayer and mtld3d read it from the view */
++        macdrv_set_view_d3dmetal_client_surface(surface->cocoa_view, NULL);
+         macdrv_dispose_view(surface->cocoa_view);
+     }
+ }
+@@ -1124,20 +1129,35 @@ static void macdrv_client_surface_update(struct client_surface *client)
+     release_win_data(data);
+ }
+ 
++/* Make the surface's cocoa view the one the window shows. Returns whether it
++ * was not already. The caller holds the window data. */
++static bool show_client_view(struct macdrv_client_surface *surface, struct macdrv_win_data *data)
++{
++    if (data->client_view == surface->cocoa_view) return false;
++    if (data->client_view) macdrv_set_view_hidden(data->client_view, TRUE);
++    macdrv_set_view_hidden(surface->cocoa_view, FALSE);
++    data->client_view = surface->cocoa_view;
++    return true;
++}
++
+ static void macdrv_client_surface_present(struct client_surface *client, HDC hdc)
+ {
+     struct macdrv_client_surface *surface = impl_from_client_surface(client);
+     struct macdrv_win_data *data;
++    bool shown;
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+ 
+     if (!(data = get_win_data(surface->client.hwnd))) return;
+-    if (data->client_view != surface->cocoa_view)
+-    {
+-        if (data->client_view) macdrv_set_view_hidden(data->client_view, TRUE);
+-        macdrv_set_view_hidden(surface->cocoa_view, FALSE);
+-        data->client_view = surface->cocoa_view;
+-    }
++    /* mtld3d presents its surface itself: once when a device attaches, which
++     * finds the view that creating the surface showed, and after that only
++     * once that surface's device has drawn a frame, to show the view again or
++     * to size it. So every present but the first comes with a frame, and the
++     * first one counts only if it had to show the view. DXMT marks its frames
++     * through CLIENT_SURFACE_PRESENTED instead. The window data lock guards
++     * present_count and presented. */
++    shown = show_client_view(surface, data);
++    if (surface->present_count++ || shown) surface->presented = true;
+     release_win_data(data);
+ }
+ 
+@@ -1161,16 +1181,24 @@ struct client_surface *macdrv_CreateClientSurface(HWND hwnd, int pixel_format, B
+     struct macdrv_client_surface *surface;
+ 
+     surface = client_surface_create(&macdrv_client_surface_funcs, hwnd, pixel_format, raw);
+-    surface->cocoa_view = macdrv_create_view(cgrect_from_rect(surface->client.monitor_rect));
+-    macdrv_set_view_hidden(surface->cocoa_view, TRUE);
+ 
+     if (surface)
+     {
++        struct macdrv_win_data *data;
++
++        surface->cocoa_view = macdrv_create_view(cgrect_from_rect(surface->client.monitor_rect));
++        macdrv_set_view_hidden(surface->cocoa_view, TRUE);
+         macdrv_client_surface_update(&surface->client);
+-        macdrv_client_surface_present(&surface->client, 0);
++        if (!macdrv_d3dmetal)
++            macdrv_client_surface_present(&surface->client, 0);
++        else if ((data = get_win_data(hwnd)))
++        {
++            show_client_view(surface, data);
++            release_win_data(data);
++        }
+     }
+ 
+-    return &surface->client;
++    return surface ? &surface->client : NULL;
+ }
+ 
+ bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface *surface)
+@@ -1275,6 +1303,7 @@ LRESULT macdrv_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ void macdrv_DestroyWindow(HWND hwnd)
+ {
+     struct macdrv_win_data *data;
++    CFMutableArrayRef d3dmetal_client_surfaces;
+ 
+     TRACE("%p\n", hwnd);
+ 
+@@ -1284,9 +1313,19 @@ void macdrv_DestroyWindow(HWND hwnd)
+ 
+     destroy_cocoa_window(data);
+ 
++    d3dmetal_client_surfaces = data->d3dmetal_client_surfaces;
++    data->d3dmetal_client_surfaces = NULL;
++
+     CFDictionaryRemoveValue(win_datas, hwnd);
+     release_win_data(data);
+     free(data);
++
++    /* Releasing a client surface takes win32u's surface lock, and the other
++     * holders of that lock (detach_client_surfaces, update_client_surfaces)
++     * call back into this driver for the window data, so it must not happen
++     * while the window data is held: two threads, one destroying its window
++     * and one creating, moving or destroying its own, would deadlock. */
++    if (d3dmetal_client_surfaces) CFRelease(d3dmetal_client_surfaces);
+ }
+ 
+ 
+@@ -2179,6 +2218,8 @@ bool query_min_max_info(HWND hwnd)
+ /***********************************************************************
+  *              init_win_context
+  */
++static void publish_macdrv_functions(void);
++
+ void init_win_context(void)
+ {
+     pthread_mutexattr_t attr;
+@@ -2187,4 +2228,257 @@ void init_win_context(void)
+     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+     pthread_mutex_init(&win_data_mutex, &attr);
+     pthread_mutexattr_destroy(&attr);
++
++    {
++        const char *value = getenv("MGT_MACDRV_FUNCTIONS");
++        if (value && !strcmp(value, "1")) publish_macdrv_functions();
++    }
++}
++
++
++/***********************************************************************
++ *              DXMT interface
++ *
++ * DXMT (https://github.com/3Shain/dxmt) and mtld3d (https://github.com/athei/mtld3d)
++ * attach a Metal view to a window's client view through a function table exported
++ * as "macdrv_functions", using the window data layout that CrossOver provides.
++ */
++struct dxmt_win_data
++{
++    HWND                    hwnd;
++    WineWindow             *cocoa_window;
++    WineContentView        *cocoa_view;         /* unused by the consumers, left NULL as on CrossOver */
++    WineContentView        *client_cocoa_view;
++    struct macdrv_win_data *data;               /* not part of the DXMT layout */
++};
++
++/* The consumers declare the first four fields and read them at these offsets. */
++C_ASSERT(offsetof(struct dxmt_win_data, hwnd) == 0);
++C_ASSERT(offsetof(struct dxmt_win_data, cocoa_window) == 1 * sizeof(void *));
++C_ASSERT(offsetof(struct dxmt_win_data, cocoa_view) == 2 * sizeof(void *));
++C_ASSERT(offsetof(struct dxmt_win_data, client_cocoa_view) == 3 * sizeof(void *));
++
++static void cf_client_surface_release(CFAllocatorRef allocator, const void *client_surface)
++{
++    client_surface_release((struct client_surface *)client_surface);
++}
++
++static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
++{
++    struct macdrv_client_surface *surface;
++    struct client_surface *client;
++    struct macdrv_win_data *data;
++    struct dxmt_win_data *ret;
++
++    TRACE("%p\n", hwnd);
++
++    /* Create a client surface on every call, as CrossOver does: the consumers
++     * call this only to attach a Metal view to the window, and the surface's
++     * cocoa view, which creating it makes the one the window shows, is where
++     * that view goes. Create it before taking the window data, which creating
++     * it takes as well. */
++    if (!(client = macdrv_CreateClientSurface(hwnd, 0, FALSE))) return NULL;
++    surface = impl_from_client_surface(client);
++
++    if (!(data = get_win_data(hwnd)))
++    {
++        client_surface_release(client);
++        return NULL;
++    }
++    if (!(ret = calloc(1, sizeof(*ret))))
++    {
++        release_win_data(data);
++        client_surface_release(client);
++        return NULL;
++    }
++
++    /* Let WineMetalLayer, and mtld3d, find the surface from its cocoa view. */
++    macdrv_set_view_d3dmetal_client_surface(surface->cocoa_view, client);
++
++    /* The window data keeps the reference until macdrv_DestroyWindow. */
++    if (!data->d3dmetal_client_surfaces)
++    {
++        static const CFArrayCallBacks callbacks = { .release = cf_client_surface_release };
++        data->d3dmetal_client_surfaces = CFArrayCreateMutable(NULL, 0, &callbacks);
++    }
++    CFArrayAppendValue(data->d3dmetal_client_surfaces, client);
++
++    ret->hwnd = data->hwnd;
++    ret->cocoa_window = data->cocoa_window;
++    ret->client_cocoa_view = surface->cocoa_view;
++    ret->data = data;
++    return ret;
++}
++
++/***********************************************************************
++ *              is_d3dmetal_client_view_presenting
++ *
++ * Whether the window's client view is the cocoa view of a client surface
++ * created through macdrv_functions that has presented a frame and still
++ * holds a Metal view, one that DXMT or mtld3d has not released. Until the
++ * first frame the Metal layer shows only its black background, which would
++ * cover what the window draws with GDI before. The caller holds the window
++ * data.
++ */
++bool is_d3dmetal_client_view_presenting(struct macdrv_win_data *data)
++{
++    CFIndex i, count;
++
++    if (!data->client_view || !data->d3dmetal_client_surfaces) return false;
++
++    count = CFArrayGetCount(data->d3dmetal_client_surfaces);
++    for (i = 0; i < count; i++)
++    {
++        struct client_surface *client = (struct client_surface *)CFArrayGetValueAtIndex(data->d3dmetal_client_surfaces, i);
++        struct macdrv_client_surface *surface = impl_from_client_surface(client);
++
++        if (surface->cocoa_view == data->client_view)
++            return surface->presented && macdrv_view_has_metal_view(data->client_view);
++    }
++    return false;
++}
++
++static void dxmt_release_win_data(struct dxmt_win_data *win_data)
++{
++    if (!win_data) return;
++    release_win_data(win_data->data);
++    free(win_data);
++}
++
++static WineWindow *dxmt_get_cocoa_window(HWND hwnd, BOOL require_on_screen)
++{
++    return macdrv_get_cocoa_window(hwnd, require_on_screen);
++}
++
++static void dxmt_init_display_devices(BOOL force)
++{
++    TRACE("%d - no-op\n", force);
++}
++
++struct find_client_surface_ctx
++{
++    const void *client;
++    BOOL        found;
++};
++
++static void find_client_surface(const void *key, const void *value, void *context)
++{
++    const struct macdrv_win_data *data = value;
++    struct find_client_surface_ctx *ctx = context;
++
++    if (!ctx->found && data->d3dmetal_client_surfaces &&
++        CFArrayContainsValue(data->d3dmetal_client_surfaces,
++                             CFRangeMake(0, CFArrayGetCount(data->d3dmetal_client_surfaces)), ctx->client))
++        ctx->found = TRUE;
++}
++
++/***********************************************************************
++ *              macdrv_client_surface_presented
++ *
++ * Handler for CLIENT_SURFACE_PRESENTED events, which WineMetalLayer posts
++ * when a Metal layer outside Wine takes a drawable from a client surface
++ * created through macdrv_functions.
++ */
++void macdrv_client_surface_presented(const macdrv_event *event)
++{
++    struct find_client_surface_ctx ctx = { event->client_surface_presented.client_surface, FALSE };
++    struct client_surface *client = event->client_surface_presented.client_surface;
++
++    TRACE("client_surface %p\n", client);
++
++    /* The event carries a bare pointer, and macdrv_DestroyWindow may have
++     * released the surface since it was posted. Only present a surface that
++     * the data of some window of this process still holds, which covers
++     * swapchains on child windows, and keep a reference on it across the
++     * present, which takes win32u's surface lock and then the window data,
++     * so the window data must not be held then. */
++    pthread_mutex_lock(&win_data_mutex);
++    if (win_datas) CFDictionaryApplyFunction(win_datas, find_client_surface, &ctx);
++    if (ctx.found)
++    {
++        client_surface_add_ref(client);
++        /* the event comes from a frame, see is_d3dmetal_client_view_presenting */
++        impl_from_client_surface(client)->presented = true;
++    }
++    pthread_mutex_unlock(&win_data_mutex);
++
++    if (!ctx.found)
++    {
++        TRACE("client_surface %p is gone\n", client);
++        return;
++    }
++    client_surface_present(client);
++    client_surface_release(client);
++}
++
++struct macdrv_functions_table
++{
++    void                   (*init_display_devices)(BOOL);
++    struct dxmt_win_data  *(*get_win_data)(HWND);
++    void                   (*release_win_data)(struct dxmt_win_data *);
++    WineWindow            *(*get_cocoa_window)(HWND, BOOL);
++    MTLDevice_id           (*create_metal_device)(void);
++    void                   (*release_metal_device)(MTLDevice_id);
++    WineMetalView         *(*view_create_metal_view)(WineContentView *, MTLDevice_id);
++    CAMetalLayer          *(*view_get_metal_layer)(WineMetalView *);
++    void                   (*view_release_metal_view)(WineMetalView *);
++    void                   (*on_main_thread)(void *);
++};
++
++/* The consumers declare these ten entries in this order and read nothing past
++ * them. CrossOver's table has more entries after on_main_thread, which only
++ * D3DMetal uses. */
++C_ASSERT(offsetof(struct macdrv_functions_table, get_win_data) == 1 * sizeof(void *));
++C_ASSERT(offsetof(struct macdrv_functions_table, on_main_thread) == 9 * sizeof(void *));
++C_ASSERT(sizeof(struct macdrv_functions_table) == 10 * sizeof(void *));
++
++/* MGT: not exported from this library. With MGT_MACDRV_FUNCTIONS=1, init_win_context() copies it into the
++ * "macdrv_functions" of mgt_macdrv_functions.so, loaded globally beside this driver, so that only those launches
++ * publish a table: Mullion's winemetal changes its path whenever one exists. */
++static const struct macdrv_functions_table macdrv_functions_impl =
++{
++    dxmt_init_display_devices,
++    dxmt_get_win_data,
++    dxmt_release_win_data,
++    dxmt_get_cocoa_window,
++    macdrv_create_metal_device,
++    macdrv_release_metal_device,
++    macdrv_view_create_metal_view,
++    macdrv_view_get_metal_layer,
++    macdrv_view_release_metal_view,
++    macdrv_run_on_main_thread,
++};
++
++
++bool macdrv_d3dmetal = false;
++
++/***********************************************************************
++ *              publish_macdrv_functions
++ *
++ * MGT: loads mgt_macdrv_functions.so from this library's folder and fills its
++ * exported table, for MTLd3D, which looks the table up by name.
++ */
++static void publish_macdrv_functions(void)
++{
++    Dl_info info;
++    char path[PATH_MAX], *slash;
++    void *library, *table;
++
++    if (!dladdr((void *)publish_macdrv_functions, &info) || !info.dli_fname) return;
++    snprintf(path, sizeof(path), "%s", info.dli_fname);
++    if (!(slash = strrchr(path, '/'))) return;
++    snprintf(slash + 1, sizeof(path) - (slash + 1 - path), "mgt_macdrv_functions.so");
++    if (!(library = dlopen(path, RTLD_NOW | RTLD_GLOBAL)))
++    {
++        ERR("cannot load %s: %s\n", path, dlerror());
++        return;
++    }
++    if (!(table = dlsym(library, "macdrv_functions")))
++    {
++        ERR("%s has no macdrv_functions\n", path);
++        return;
++    }
++    memcpy(table, &macdrv_functions_impl, sizeof(macdrv_functions_impl));
++    macdrv_d3dmetal = true;
++    TRACE("published macdrv_functions from %s\n", path);
+ }

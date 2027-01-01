@@ -1,0 +1,362 @@
+What a game is told of a Windows PC: d3d12.maxFeatureLevel (11_0, 11_1, 12_0) and d3d12.shaderModel 6.1 to 6.4. And the call log of our Mullion patch 0010: with MGT_CALL_LOG_DIR, what a program asks Direct3D 12 and DXGI, with the answers. Nothing changes without them; no shader converts differently.
+
+--- a/src/d3d12/d3d12.cpp
++++ b/src/d3d12/d3d12.cpp
+@@ -23,21 +23,35 @@
+ #include "d3d12_device.hpp"
+ #include "dxgi_interfaces.h"
+ #include "log/log.hpp"
++#include "log/call_log.hpp"
+ #include "util_string.hpp"
+ 
+ namespace dxmt {
+ 
+ Logger Logger::s_instance("d3d12.log");
+ 
++static HRESULT
++CreateDeviceImpl(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice);
++
+ extern "C" HRESULT WINAPI
+ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice) {
++  HRESULT hr = CreateDeviceImpl(pAdapter, MinimumFeatureLevel, riid, ppDevice);
++  CALL_LOG("D3D12CreateDevice adapter=", pAdapter ? "given" : "null", " minimum=", call_log::num(MinimumFeatureLevel),
++           " riid=", str::format(riid), " out=", ppDevice ? "given" : "null", " -> ", call_log::num(uint32_t(hr)));
++  return hr;
++}
+ 
++static HRESULT
++CreateDeviceImpl(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice) {
++
+   Com<IDXGIAdapter> dxgi_adapter = nullptr;
+   Com<IDXGIFactory> dxgi_factory = nullptr;
+   Com<IMTLDXGIAdapter> dxgi_adapter_mtl = nullptr;
+ 
+   if (MinimumFeatureLevel < D3D_FEATURE_LEVEL_11_0)
+     return E_INVALIDARG;
++  if (!FeatureLevelAllowed(MinimumFeatureLevel)) // MGT
++    return DXGI_ERROR_UNSUPPORTED;
+ 
+   // MGT: as on Windows, D3D12Core.dll is loaded once there is a device (src/d3d12core)
+   static const HMODULE core [[maybe_unused]] = LoadLibraryW(L"d3d12core.dll");
+@@ -82,12 +96,14 @@
+ 
+ extern "C" HRESULT WINAPI
+ D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **debug) {
++  CALL_LOG("D3D12GetInterface clsid=", str::format(rcslid), " iid=", str::format(iid), " -> 0x80004002");
+   WARN("D3D12GetInterface: Unknown interface query ", dxmt::str::format(iid));
+   return E_NOINTERFACE;
+ }
+ 
+ extern "C" HRESULT WINAPI
+ D3D12GetDebugInterface(REFIID iid, void **debug) {
++  CALL_LOG("D3D12GetDebugInterface iid=", str::format(iid), " -> 0x80004002");
+   WARN("D3D12GetDebugInterface: Unknown interface query ", dxmt::str::format(iid));
+   return E_NOINTERFACE;
+ }
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -4,6 +4,7 @@
+ #include <cstdio>
+ #include "d3d12_debug_stats.hpp"
+ #include "d3d12_debug_dump.hpp"
++#include "log/call_log.hpp"
+ /*
+  * Copyright 2026 Feifan He for CodeWeavers
+  *
+@@ -73,11 +74,32 @@
+       return D3D_SHADER_MODEL_6_6;
+     if (text == "6.5" || RaytracingReported()) // MGT: inline ray tracing is Shader Model 6.5
+       return D3D_SHADER_MODEL_6_5;
++    if (text.size() == 3 && text.compare(0, 2, "6.") == 0 && text[2] >= '1' && text[2] <= '4') // MGT: a Windows PC's
++      return D3D_SHADER_MODEL(0x60 + (text[2] - '0'));
+     return D3D_SHADER_MODEL_6_0;
+   }();
+   return model;
+ }
+ 
++// d3d12.maxFeatureLevel (MGT): the highest feature level a game is told of and can make a device with: 11_0, 11_1 or
++// 12_0, as an older graphics card has it. Not set, or 12_1: as without it (a device of any level is made).
++static D3D_FEATURE_LEVEL
++MaxFeatureLevel() {
++  static const D3D_FEATURE_LEVEL level = [] {
++    auto text = Config::getInstance().getOption<std::string>("d3d12.maxFeatureLevel");
++    return text == "11_0"   ? D3D_FEATURE_LEVEL_11_0
++           : text == "11_1" ? D3D_FEATURE_LEVEL_11_1
++           : text == "12_0" ? D3D_FEATURE_LEVEL_12_0
++                            : D3D_FEATURE_LEVEL_12_1;
++  }();
++  return level;
++}
++
++bool
++FeatureLevelAllowed(D3D_FEATURE_LEVEL level) {
++  return MaxFeatureLevel() == D3D_FEATURE_LEVEL_12_1 || level <= MaxFeatureLevel();
++}
++
+ // Formats DXGI defines (R1_UNORM, which Direct3D 10 and later never supported, left out).
+ static bool
+ IsKnownDXGIFormat(DXGI_FORMAT format) {
+@@ -301,6 +323,13 @@
+   HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject) {
++    HRESULT hr = QueryInterfaceImpl(riid, ppvObject);
++    CALL_LOG("ID3D12Device::QueryInterface riid=", str::format(riid), " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT
++  QueryInterfaceImpl(REFIID riid, void **ppvObject) {
+     if (ppvObject == nullptr)
+       return E_POINTER;
+ 
+@@ -373,6 +402,21 @@
+ 
+   HRESULT STDMETHODCALLTYPE
+   CheckFeatureSupport(D3D12_FEATURE Feature, void *pFeatureData, UINT DataSize) {
++    // MGT: only a program's own calls are logged (depth 0), not the ones the driver makes to itself
++    static thread_local int depth = 0;
++    if (!call_log::on() || depth)
++      return CheckFeatureSupportImpl(Feature, pFeatureData, DataSize);
++    std::string in = call_log::hex(pFeatureData, DataSize);
++    depth++;
++    HRESULT hr = CheckFeatureSupportImpl(Feature, pFeatureData, DataSize);
++    depth--;
++    CALL_LOG("ID3D12Device::CheckFeatureSupport feature=", UINT(Feature), " size=", DataSize, " in=", in, " -> ",
++             call_log::num(uint32_t(hr)), " out=", call_log::hex(pFeatureData, DataSize));
++    return hr;
++  }
++
++  HRESULT
++  CheckFeatureSupportImpl(D3D12_FEATURE Feature, void *pFeatureData, UINT DataSize) {
+     auto metal = GetMTLDevice();
+     switch (Feature) {
+     case D3D12_FEATURE_ARCHITECTURE: {
+@@ -455,7 +499,7 @@
+       // 12_1 since D3DMetal 4 reports 12_2: 12_1 adds nothing the engine lacks that a game can ask for separately
+       // (conservative rasterization is still answered "not there", as D3DMetal answers it); 12_2 would promise ray
+       // tracing, mesh shaders and variable rate shading.
+-      const D3D_FEATURE_LEVEL supported = D3D_FEATURE_LEVEL_12_1;
++      const D3D_FEATURE_LEVEL supported = MaxFeatureLevel();
+       D3D_FEATURE_LEVEL max_level = {};
+       bool any = false;
+       for (unsigned i = 0; i < out->NumFeatureLevels; i++) {
+@@ -1146,7 +1190,10 @@
+   HRESULT STDMETHODCALLTYPE
+   OpenSharedHandle(HANDLE handle, REFIID riid, void **object) {
+     // MGT: what Direct3D 11 shares (d3d12_shared.cpp)
+-    return OpenSharedObject(this, adapter_->GetLocalD3DKMT(), handle, riid, object);
++    HRESULT hr = OpenSharedObject(this, adapter_->GetLocalD3DKMT(), handle, riid, object);
++    CALL_LOG("ID3D12Device::OpenSharedHandle handle=", call_log::num(uint64_t(handle)), " riid=", str::format(riid),
++             " -> ", call_log::num(uint32_t(hr)));
++    return hr;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -366,6 +366,9 @@
+   bool mesh_shaders_supported = false;
+ };
+ 
++// MGT: d3d12.maxFeatureLevel lets a game make a device of this level
++bool FeatureLevelAllowed(D3D_FEATURE_LEVEL level);
++
+ HRESULT
+ CreateD3D12Device(IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL MinimumFeatueLevel, REFIID riid, void **ppDevice);
+ 
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -1,4 +1,5 @@
+ #include "alloy_debug.hpp"
++#include "log/call_log.hpp"
+ #include <algorithm>
+ #include <atomic>
+ #include <cstdio>
+@@ -53,6 +54,12 @@
+ 
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
+                                            void **ppvObject) final {
++    HRESULT hr = QueryInterfaceImpl(riid, ppvObject);
++    CALL_LOG("IDXGIAdapter::QueryInterface riid=", str::format(riid), " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT QueryInterfaceImpl(REFIID riid, void **ppvObject) {
+     if (ppvObject == nullptr)
+       return E_POINTER;
+ 
+@@ -214,6 +221,14 @@
+     pDesc->GraphicsPreemptionGranularity = DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+     pDesc->ComputePreemptionGranularity = DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+ 
++    CALL_LOG("IDXGIAdapter::GetDesc vendor=", call_log::num(pDesc->VendorId), " device=", call_log::num(pDesc->DeviceId),
++             " subsys=", call_log::num(pDesc->SubSysId), " revision=", call_log::num(pDesc->Revision),
++             " dedicated_video=", call_log::num(pDesc->DedicatedVideoMemory),
++             " dedicated_system=", call_log::num(pDesc->DedicatedSystemMemory),
++             " shared_system=", call_log::num(pDesc->SharedSystemMemory), " luid=",
++             call_log::hex(&pDesc->AdapterLuid, sizeof(pDesc->AdapterLuid)), " flags=", call_log::num(UINT(pDesc->Flags)),
++             " graphics_preemption=", UINT(pDesc->GraphicsPreemptionGranularity), " compute_preemption=",
++             UINT(pDesc->ComputePreemptionGranularity), " description=", str::fromws(pDesc->Description));
+     return S_OK;
+   }
+ 
+@@ -233,6 +248,14 @@
+   }
+   HRESULT STDMETHODCALLTYPE
+   CheckInterfaceSupport(const GUID &guid, LARGE_INTEGER *umd_version) final {
++    HRESULT hr = CheckInterfaceSupportImpl(guid, umd_version);
++    CALL_LOG("IDXGIAdapter::CheckInterfaceSupport guid=", str::format(guid), " -> ", call_log::num(uint32_t(hr)),
++             " version=", umd_version && SUCCEEDED(hr) ? call_log::num(uint64_t(umd_version->QuadPart)) : "-");
++    return hr;
++  }
++
++  HRESULT
++  CheckInterfaceSupportImpl(const GUID &guid, LARGE_INTEGER *umd_version) {
+     HRESULT hr = DXGI_ERROR_UNSUPPORTED;
+ 
+     if (guid == __uuidof(IDXGIDevice) || guid == __uuidof(ID3D10Device) ||
+@@ -314,6 +337,18 @@
+   HRESULT STDMETHODCALLTYPE QueryVideoMemoryInfo(
+       UINT NodeIndex, DXGI_MEMORY_SEGMENT_GROUP MemorySegmentGroup,
+       DXGI_QUERY_VIDEO_MEMORY_INFO *pVideoMemoryInfo) override {
++    HRESULT hr = QueryVideoMemoryInfoImpl(NodeIndex, MemorySegmentGroup, pVideoMemoryInfo);
++    CALL_LOG("IDXGIAdapter::QueryVideoMemoryInfo node=", NodeIndex, " group=", UINT(MemorySegmentGroup), " -> ",
++             call_log::num(uint32_t(hr)), pVideoMemoryInfo && SUCCEEDED(hr)
++                 ? str::format(" budget=", call_log::num(pVideoMemoryInfo->Budget), " usage=",
++                               call_log::num(pVideoMemoryInfo->CurrentUsage))
++                 : std::string());
++    return hr;
++  }
++
++  HRESULT QueryVideoMemoryInfoImpl(
++      UINT NodeIndex, DXGI_MEMORY_SEGMENT_GROUP MemorySegmentGroup,
++      DXGI_QUERY_VIDEO_MEMORY_INFO *pVideoMemoryInfo) {
+     if (NodeIndex > 0 || !pVideoMemoryInfo)
+       return E_INVALIDARG;
+ 
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -4,6 +4,7 @@
+ #include "dxgi_object.hpp"
+ #include "com/com_guid.hpp"
+ #include "log/log.hpp"
++#include "log/call_log.hpp"
+ #include "util_hotpatch.h"
+ #include "util_string.hpp"
+ #include "wsi_window.hpp"
+@@ -24,6 +25,12 @@
+ 
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
+                                            void **ppvObject) final {
++    HRESULT hr = QueryInterfaceImpl(riid, ppvObject);
++    CALL_LOG("IDXGIFactory::QueryInterface riid=", str::format(riid), " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT QueryInterfaceImpl(REFIID riid, void **ppvObject) {
+     if (ppvObject == nullptr)
+       return E_POINTER;
+ 
+@@ -177,6 +184,12 @@
+ 
+   HRESULT STDMETHODCALLTYPE EnumAdapters1(UINT Adapter,
+                                           IDXGIAdapter1 **ppAdapter) final {
++    HRESULT hr = EnumAdapters1Impl(Adapter, ppAdapter);
++    CALL_LOG("IDXGIFactory::EnumAdapters index=", Adapter, " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT EnumAdapters1Impl(UINT Adapter, IDXGIAdapter1 **ppAdapter) {
+     InitReturnPtr(ppAdapter);
+ 
+     auto devices = WMT::CopyAllDevices();
+@@ -358,6 +371,8 @@
+     MTLDXGIFactory* factory = new MTLDXGIFactory(Flags);
+     HRESULT hr = factory->QueryInterface(riid, ppFactory);
+     factory->Release();
++    CALL_LOG("CreateDXGIFactory flags=", call_log::num(Flags), " riid=", str::format(riid), " -> ",
++             call_log::num(uint32_t(hr)));
+ 
+     if (FAILED(hr))
+       return hr;
+--- /dev/null
++++ b/src/util/log/call_log.hpp
+@@ -0,0 +1,77 @@
++#pragma once
++// MGT: a call log for troubleshooting and for comparing two graphics layers on one program. With MGT_CALL_LOG_DIR set
++// (a Windows path), each call that asks what the device or the adapter is and can do is appended with its answer to
++// <MGT_CALL_LOG_DIR>\<program>_calls.log, one "call:" line each, in the same format as MGT-Proton's and our Mullion's, so two layers' logs of one program can be put side by side. The first 400
++// calls of each place are written. Without the variable: one cached check a call, nothing formatted, no file.
++#include "util_string.hpp"
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <windows.h>
++
++namespace dxmt::call_log {
++
++inline bool
++on() {
++  static const bool enabled = [] {
++    char dir[8];
++    return GetEnvironmentVariableA("MGT_CALL_LOG_DIR", dir, sizeof(dir)) > 0;
++  }();
++  return enabled;
++}
++
++inline void
++write(const std::string &text) {
++  char dir[MAX_PATH], exe[MAX_PATH], path[2 * MAX_PATH + 16];
++  if (!GetEnvironmentVariableA("MGT_CALL_LOG_DIR", dir, sizeof(dir)))
++    return;
++  if (!GetModuleFileNameA(nullptr, exe, sizeof(exe)))
++    strcpy(exe, "program");
++  char *name = strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe;
++  if (char *dot = strrchr(name, '.'))
++    *dot = 0;
++  snprintf(path, sizeof(path), "%s\\%s_calls.log", dir, name);
++  std::string line = "call: " + text + "\n";
++  HANDLE file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
++  if (file == INVALID_HANDLE_VALUE)
++    return;
++  DWORD written;
++  WriteFile(file, line.data(), DWORD(line.size()), &written, nullptr);
++  CloseHandle(file);
++}
++
++inline std::string
++hex(const void *data, size_t size, size_t max = 256) {
++  if (!data)
++    return "(null)";
++  static const char digits[] = "0123456789abcdef";
++  std::string text;
++  auto *bytes = static_cast<const unsigned char *>(data);
++  for (size_t i = 0; i < size && i < max; i++) {
++    text += digits[bytes[i] >> 4];
++    text += digits[bytes[i] & 15];
++  }
++  if (size > max)
++    text += "...";
++  return text;
++}
++
++inline std::string
++num(uint64_t value) {
++  char text[24];
++  snprintf(text, sizeof(text), "0x%llx", (unsigned long long)value);
++  return text;
++}
++
++} // namespace dxmt::call_log
++
++#define CALL_LOG(...)                                                                                              \
++  do {                                                                                                             \
++    if (dxmt::call_log::on()) {                                                                                 \
++      static std::atomic<uint32_t> call_log_count{0};                                                              \
++      if (call_log_count.fetch_add(1, std::memory_order_relaxed) < 400)                                            \
++        dxmt::call_log::write(dxmt::str::format(__VA_ARGS__));                                              \
++    }                                                                                                              \
++  } while (0)

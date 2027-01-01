@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 14 Dec 2026 02:00:00 +0300
+Subject: [PATCH] mgt ntdll, winemac: every program by its own name on the Mac
+
+The Dock and Command-Tab show the name of a program's bundle folder: "wine" for every game. With MGT_PROGRAM_NAMES=<folder>
+the loader is started through a link with the program's name (<program>.exe.app -> wine.app), padded to 0094's length, and
+winemac.drv gives Force Quit and the menu the same name. The plain loader without the variable, or when no link can be made.
+---
+ dlls/ntdll/unix/loader.c       | 86 +++++++++++++++++++++++++++++++++++++++---
+ dlls/ntdll/unix/process.c      |  2 +-
+ dlls/ntdll/unix/unix_private.h |  3 +-
+ dlls/winemac.drv/cocoa_app.m   | 19 +++++++++-
+ 4 files changed, 102 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 8c993ca..affa695 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -520,14 +520,78 @@ static char *pad_loader_path( char *path )
+     free( path );
+     return ret;
+ }
++
++/* MGT: macOS shows a program in the Dock and in Command-Tab by the name of its bundle's folder, so every Windows program
++ * was "wine". With MGT_PROGRAM_NAMES=<folder> a program is started through a link to the loader's bundle that has the
++ * program's own name: <folder>/<one folder per Wine>/<program>.exe.app -> <this Wine>/wine.app. It is the same signed
++ * file. NULL (the plain loader is used) without the variable, without a usable name, when the link cannot be made, and
++ * when the path would be longer than pad_loader_path's fixed length. The links are kept: a running program's bundle
++ * is looked up by this path. */
++static char *named_loader_path( const char *loader, const char *program )
++{
++    static const char tail[] = "/Contents/MacOS/wine";
++    const char *folder = getenv( "MGT_PROGRAM_NAMES" ), *name, *ext, *p;
++    char target[PATH_MAX], old[PATH_MAX], *dir = NULL, *link = NULL, *temp = NULL, *ret = NULL;
++    unsigned int hash = 2166136261u;
++    size_t len;
++    ssize_t old_len;
++
++    if (!folder || folder[0] != '/' || !program) return NULL;
++    len = strlen( loader );
++    if (len <= sizeof(tail) - 1 || len >= sizeof(target)) return NULL;
++    len -= sizeof(tail) - 1;
++    if (strcmp( loader + len, tail ) || len < 4 || strncmp( loader + len - 4, ".app", 4 )) return NULL;
++    memcpy( target, loader, len );
++    target[len] = 0;
++
++    for (name = p = program; *p; p++) if (*p == '/' || *p == '\\' || *p == ':') name = p + 1;
++    len = strlen( name );
++    if (!len || len > 120 || name[0] == '.' || name[0] == '-') return NULL;
++    for (p = name; *p; p++) if ((unsigned char)*p < ' ') return NULL;
++    ext = strrchr( name, '.' );
++
++    for (p = target; *p; p++) hash = (hash ^ (unsigned char)*p) * 16777619u;
++    if (asprintf( &dir, "%s/%08x", folder, hash ) == -1) return NULL;
++    mkdir( folder, 0700 );
++    mkdir( dir, 0700 );
++    if (asprintf( &link, "%s/%s%s.app", dir, name, ext ? "" : ".exe" ) == -1) link = NULL;
++    if (!link) goto done;
++
++    old_len = readlink( link, old, sizeof(old) - 1 );
++    if (old_len > 0) old[old_len] = 0;
++    if (old_len <= 0 || strcmp( old, target ))
++    {
++        /* made under a name of its own first: another process may be starting the same program */
++        if (asprintf( &temp, "%s/.%d", dir, (int)getpid() ) == -1) { temp = NULL; goto done; }
++        unlink( temp );
++        if (symlink( target, temp ) || rename( temp, link ))
++        {
++            unlink( temp );
++            goto done;
++        }
++    }
++    if (asprintf( &ret, "%s%s", link, tail ) == -1) ret = NULL;
++    if (ret && (strlen( ret ) > MGT_LOADER_PATH_LENGTH || access( ret, X_OK )))
++    {
++        free( ret );
++        ret = NULL;
++    }
++done:
++    free( temp );
++    free( link );
++    free( dir );
++    return ret;
++}
+ #else
+ static char *pad_loader_path( char *path ) { return path; }
++static char *named_loader_path( const char *loader, const char *program ) { return NULL; }
+ #endif
+ 
+ /* exec the appropriate wine loader for the specified machine */
+-static NTSTATUS loader_exec( char **argv, WORD machine )
++static NTSTATUS loader_exec( char **argv, WORD machine, const char *program )
+ {
+     static char noexec[] = "WINELOADERNOEXEC=1";
++    char *named;
+ 
+     putenv( noexec );
+ 
+@@ -537,6 +601,12 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
+         preloader_exec( argv );
+     }
+ 
++    if ((named = named_loader_path( wineloader, program )))
++    {
++        argv[1] = pad_loader_path( named );
++        preloader_exec( argv );  /* returns only on failure */
++    }
++
+     argv[1] = pad_loader_path( strdup( wineloader ) );
+     preloader_exec( argv );
+     return STATUS_INVALID_IMAGE_FORMAT;
+@@ -547,11 +617,13 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
+  *           exec_wineloader
+  *
+  * argv[0] and argv[1] must be reserved for the preloader and loader respectively.
++ * image is the program's Windows path.
+  */
+-NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info )
++NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info,
++                          const UNICODE_STRING *image )
+ {
+     WORD machine = pe_info->machine;
+-    char preloader_reserve[64], socket_env[64];
++    char preloader_reserve[64], socket_env[64], *program;
+ 
+     if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady)
+         machine = is_machine_64bit( native_machine ) ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
+@@ -568,7 +640,11 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info
+         putenv( preloader_reserve );
+     }
+ 
+-    return loader_exec( argv, machine );
++    if ((program = malloc( image->Length / sizeof(WCHAR) * 3 + 1 )))
++        program[ntdll_wcstoumbs( image->Buffer, image->Length / sizeof(WCHAR), program,
++                                 image->Length / sizeof(WCHAR) * 3, FALSE )] = 0;
++
++    return loader_exec( argv, machine, program );
+ }
+ 
+ 
+@@ -2280,7 +2356,7 @@ static void reexec_loader( int argc, char *argv[], char *extra_arg )
+     /* default to 32-bit loader to support 32-bit prefixes */
+     if (machine == IMAGE_FILE_MACHINE_AMD64) machine = IMAGE_FILE_MACHINE_I386;
+ 
+-    loader_exec( new_argv, machine );
++    loader_exec( new_argv, machine, new_argv[2] );
+     fatal_error( "could not exec the wine loader\n" );
+ }
+ 
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 5c576e8..7e03603 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -484,7 +484,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+             }
+             argv = build_argv( &params->CommandLine, 2 );
+ 
+-            exec_wineloader( argv, socketfd, pe_info );
++            exec_wineloader( argv, socketfd, pe_info, &params->ImagePathName );
+             _exit(1);
+         }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index e3563b9..95c7bb2 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -255,7 +255,8 @@ extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_
+                                   const RTL_USER_PROCESS_PARAMETERS *params,
+                                   const struct pe_image_info *pe_info, DWORD *info_size );
+ extern char *get_alternate_wineloader( WORD machine );
+-extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info );
++extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info,
++                                 const UNICODE_STRING *image );
+ extern NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
+                               SECTION_IMAGE_INFORMATION *info, void **module, SIZE_T *size,
+                               ULONG_PTR limit_low, ULONG_PTR limit_high, off_t offset );
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 3eee59a..9b8ccb3 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -26,6 +26,7 @@
+ #import "cocoa_event.h"
+ #import "cocoa_window.h"
+ #include <dlfcn.h>
++#include <crt_externs.h>
+ 
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+@@ -226,12 +227,28 @@ - (void) dealloc
+     /* With WINE_APP_NAME set (by a launcher), the process is shown as "<WINE_APP_NAME>.<name>" in the
+      * menu bar, Dock, Cmd-Tab, Force Quit and Activity Monitor instead of the loader bundle's name. <name>
+      * is WINE_PROCESS_NAME, else the Windows program name. The LaunchServices call is private API, looked
+-     * up at run time; without it only the menu shows the name. Returns nil when WINE_APP_NAME is unset. */
++     * up at run time; without it only the menu shows the name. Returns nil when WINE_APP_NAME is unset.
++     * With MGT_PROGRAM_NAMES (ntdll starts every program by its own name) it is the program's file name as it is,
++     * "Game.exe", the same as the Dock shows. */
+     static NSString* launcher_display_name(void)
+     {
+         const char *app = getenv("WINE_APP_NAME"), *process = getenv("WINE_PROCESS_NAME");
++        const char *own_names = getenv("MGT_PROGRAM_NAMES");
+         NSString* name;
+ 
++        if (own_names && *own_names)
++        {
++            const char *arg = (*_NSGetArgv())[0];  /* the Windows program, set by ntdll */
++
++            name = [[[NSBundle mainBundle] bundlePath] lastPathComponent];
++            if ([[name pathExtension] isEqualToString:@"app"] && ![name isEqualToString:@"wine.app"])
++                return [name stringByDeletingPathExtension];
++            if (!arg || !(name = [NSString stringWithUTF8String:arg])) return nil;
++            name = [[[name componentsSeparatedByString:@"\\"] lastObject] lastPathComponent];
++            if ([name length] && ![[name pathExtension] length]) name = [name stringByAppendingString:@".exe"];
++            return [name length] ? name : nil;
++        }
++
+         if (!app || !*app) return nil;
+         if (process && *process)
+             name = [NSString stringWithUTF8String:process];
+-- 
+2.54.0

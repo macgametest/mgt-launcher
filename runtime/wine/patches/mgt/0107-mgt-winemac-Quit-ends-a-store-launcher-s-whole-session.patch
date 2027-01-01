@@ -1,0 +1,53 @@
+--- a/dlls/winemac.drv/dllmain.c
++++ b/dlls/winemac.drv/dllmain.c
+@@ -178,6 +178,36 @@
+ 
+ 
+ /***********************************************************************
++ *              end_whole_session
++ *
++ * MGT: Quit in one program of a store launcher ends the launcher's whole Wine session, when the program has
++ * MGT_QUIT_ENDS_SESSION=1 (set by MGT Launcher for the launcher's own programs, not for its games). Under Wine
++ * every Windows program is a Mac app of its own, so the Mac's Quit reaches only the program whose window is in
++ * front: for a launcher that draws its window in a helper program (Rockstar Games Launcher) only the helper ends
++ * and the launcher starts it again. The session is ended the Windows way, by Wine's own wineboot: every window
++ * gets WM_QUERYENDSESSION and WM_ENDSESSION, then the programs that are left are ended.
++ */
++static BOOL end_whole_session(void)
++{
++    WCHAR value[8], command[] = L"C:\\windows\\system32\\wineboot.exe --end-session --kill --shutdown";
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++
++    if (!GetEnvironmentVariableW(L"MGT_QUIT_ENDS_SESSION", value, ARRAY_SIZE(value)) || value[0] != '1' || value[1])
++        return FALSE;
++    if (!CreateProcessW(NULL, command, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi))
++    {
++        WARN("could not start wineboot to end the session, error %lu; this program quits alone\n", GetLastError());
++        return FALSE;
++    }
++    TRACE("MGT_QUIT_ENDS_SESSION: wineboot ends the session\n");
++    CloseHandle(pi.hThread);
++    CloseHandle(pi.hProcess);
++    return TRUE;
++}
++
++
++/***********************************************************************
+  *              macdrv_app_quit_request
+  */
+ NTSTATUS WINAPI macdrv_app_quit_request(void *arg, ULONG size)
+@@ -186,6 +216,13 @@
+     struct quit_info *qi;
+     UINT i;
+ 
++    if (end_whole_session())
++    {
++        /* this program does not quit by itself: wineboot ends it with the others */
++        quit_reply(FALSE);
++        return STATUS_SUCCESS;
++    }
++
+     qi = HeapAlloc(GetProcessHeap(), 0, sizeof(*qi));
+     if (!qi)
+         goto fail;

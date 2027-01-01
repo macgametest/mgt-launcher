@@ -1,0 +1,14 @@
+A thread-local flag that needs no initializer at run time.
+
+MGT: an extern thread_local without constinit makes the compiler call its initialization routine, which ld.lld does not
+find in an ARM64EC link. The flag starts with a constant, so no routine is needed.
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -537 +537 @@
+-extern thread_local bool resource_has_castable_formats;
++extern constinit thread_local bool resource_has_castable_formats;
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -28 +28 @@
+-thread_local bool resource_has_castable_formats = false;
++constinit thread_local bool resource_has_castable_formats = false;

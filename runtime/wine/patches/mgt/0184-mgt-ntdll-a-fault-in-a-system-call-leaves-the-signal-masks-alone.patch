@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 20:00:00 +0300
+Subject: [PATCH] mgt ntdll: the way out of a fault in a system call leaves the other threads' signal masks alone
+
+A bad address given to a system call is caught with setjmp and longjmp. On macOS longjmp restores the signal mask with
+sigprocmask, and that sets the mask of every thread in the process. A thread that was handling a page fault, or talking
+to the server, could then take SIGUSR1 in the middle: it asked for virtual_mutex a second time and waited for itself, or
+its finished reads never came. _setjmp and _longjmp leave the mask alone; the thread's own comes back with the return
+from the signal handler.
+---
+--- a/include/wine/unixlib.h
++++ b/include/wine/unixlib.h
+@@ -59,6 +59,15 @@
+ 
+ NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
+ 
++/* On macOS setjmp saves the signal mask and longjmp puts it back with sigprocmask, which there sets the mask of every
++ * thread in the process: a thread in a signal handler or in a server call lost its mask. The jump comes from a signal
++ * handler, whose return gives this thread its own mask back, so the ones without the mask do. */
++#ifdef __APPLE__
++#define __wine_unix_setjmp(buf) _setjmp(buf)
++#else
++#define __wine_unix_setjmp(buf) setjmp(buf)
++#endif
++
+ #define __TRY \
+     do { jmp_buf __jmp; \
+          int __first = 1; \
+@@ -71,7 +80,7 @@
+              ntdll_set_exception_jmp_buf( NULL ); \
+              break; \
+          } else { \
+-             if (setjmp( __jmp )) { \
++             if (__wine_unix_setjmp( __jmp )) { \
+                  do {
+ 
+ #define __ENDTRY \
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1359,7 +1359,11 @@
+         TRACE( "returning to handler\n" );
+         REGn_sig(0, context) = (ULONG_PTR)data->jmp_buf;
+         REGn_sig(1, context) = 1;
++#ifdef __APPLE__
++        PC_sig(context)      = (ULONG_PTR)_longjmp;  /* longjmp sets every thread's signal mask, see __TRY */
++#else
+         PC_sig(context)      = (ULONG_PTR)longjmp;
++#endif
+         data->jmp_buf = NULL;
+         return TRUE;
+     }
+-- 
+MGT

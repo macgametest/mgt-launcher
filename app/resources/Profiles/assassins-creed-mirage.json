@@ -1,0 +1,37 @@
+{
+  "id": "assassins-creed-mirage",
+  "name": "Assassin's Creed Mirage",
+  "order": 75,
+  "stores": [],
+  "launcherGames": [
+    "ubisoft-connect/6100"
+  ],
+  "exeNames": [
+    "ACMirage.exe"
+  ],
+  "folderNames": [
+    "Assassin's Creed Mirage"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "checkedByDefault": false,
+  "note": "64-bit Direct3D 12, from Ubisoft Connect: install it there and start it from Ubisoft Connect's tab. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings. MGT_NO_HOME=1 answers the game's constant search for a Steam Deck at once; without it the game stutters. Leave it on. In full screen on D3DMetal, the game's window comes back after Cmd-Tab with a small layer of ours (MGT_DLL_LAYERS).",
+  "shortNote": "Direct3D 12, with DLSS, through Ubisoft Connect.",
+  "environment": [
+    {
+      "name": "MGT_NO_HOME",
+      "value": "1"
+    },
+    {
+      "name": "MGT_DLL_LAYERS",
+      "value": "dxgi.dll=keep-visible"
+    }
+  ]
+}

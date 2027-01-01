@@ -1,0 +1,49 @@
+idtech-metal: a buffer may outlive its memory (MGT)
+
+Vulkan lets an application free a memory block before it destroys a buffer bound to it. vkFreeMemory frees the
+renderer's memory record, and vkDestroyBuffer then read b->mem->heap from it: a read of freed memory, a crash when
+the space was reused (Wolfenstein: Youngblood, at the end of its benchmark). The buffer now notes at bind whether it
+is placed in a heap and destroy reads only that.
+
+diff -ru a/src/render/rn_objects.h b/src/render/rn_objects.h
+--- a/src/render/rn_objects.h	2026-12-08 17:47:57
++++ b/src/render/rn_objects.h	2026-12-08 17:47:57
+@@ -23,6 +23,8 @@
+     uint64_t fake;          // a sparse buffer whose Metal buffer is put off: the address the engine was given for it (rn_addr_real)
+     struct RnOwnSparse *own; // a sparse buffer whose pages we map ourselves, where the engine has bound something (rn_resource.m)
+     bool unres;             // a sparse buffer backed whole that the engine has bound nothing into yet: not resident (free)
++    bool placed;            // bound into a heap memory, its Metal buffer placed there: noted at bind, as Vulkan lets the
++                            // engine free the memory before it destroys the buffer (mem then names freed memory)
+ } RnBuffer;
+ // debugging the sparse buffers (RT_RN_SPARSE=1): logs a use of pages the engine never bound
+ extern int rn_nsparse;
+diff -ru a/src/render/rn_resource.m b/src/render/rn_resource.m
+--- a/src/render/rn_resource.m	2026-12-08 17:47:57
++++ b/src/render/rn_resource.m	2026-12-08 17:47:57
+@@ -211,7 +211,7 @@
+ void rn_bda_forget(void *mtl);
+ void I_vulkan_1_dll_vkDestroyBuffer(CPU *c) { RnBuffer *b = PTR(A1);
+     if (b && b->fake) { pthread_mutex_lock(&sparse_mu); fakes[(b->fake - RN_FAKE_BASE) >> 40] = NULL; pthread_mutex_unlock(&sparse_mu); }
+-    if (b && b->mem && b->mem->heap && b->mtl) rn_mem_placed_buf -= b->size;
++    if (b && b->placed && b->mtl) rn_mem_placed_buf -= b->size;   // (never through b->mem: it may be freed already)
+     if (b && b->own) {   // (its pages go with it)
+         RnOwnSparse *o = b->own;
+         for (uint32_t i = 0; i < o->nheap; i++) { rn_mem_own_buf -= (int64_t)OWN_HEAP_PAGES * RN_SPARSE_PAGE; if (rn_m4) rn_defer_retire(o->heaps[i]); else RN_RELEASE(o->heaps[i]); }
+@@ -220,7 +220,7 @@
+     if (b && !b->mem && b->mtl && !b->sparse && !b->unres) rn_mem_own_buf -= RN_OBJ(id<MTLBuffer>, b->mtl).length;
+     if (b && !b->mem && b->mtl && b->unres) { rn_bda_forget(b->mtl); if (rn_m4) rn_defer_release(b->mtl); else RN_RELEASE(b->mtl); b->mtl = NULL; }   // (never resident)
+     if (b && b->sparse) { pthread_mutex_lock(&sparse_mu); SparseMap *m = sparse_map(b->mtl); if (m) { free(m->bound); *m = (SparseMap){0}; rn_nsparse--; } pthread_mutex_unlock(&sparse_mu); }
+-    if (b) { if (!b->mem && b->mtl) { rn_bda_forget(b->mtl); if (rn_m4) rn_defer_retire(b->mtl); else { rn_resident(b->mtl, false); RN_RELEASE(b->mtl); } b->mtl = NULL; } if (b->mem && b->mem->heap) rn_bda_forget(b->mtl); if (b->mem && b->mem->heap) { rn_defer_release(b->mtl); b->mtl = NULL; } else b->mtl = NULL; free(b); } }
++    if (b) { if (!b->mem && b->mtl) { rn_bda_forget(b->mtl); if (rn_m4) rn_defer_retire(b->mtl); else { rn_resident(b->mtl, false); RN_RELEASE(b->mtl); } b->mtl = NULL; } if (b->placed) { rn_bda_forget(b->mtl); rn_defer_release(b->mtl); b->mtl = NULL; } else b->mtl = NULL; free(b); } }
+ // vkGetBufferMemoryRequirements(device, buffer, VkMemoryRequirements*): any memory type; 256-byte alignment covers
+ // constant, storage and texel buffer offsets on Apple GPUs
+ void I_vulkan_1_dll_vkGetBufferMemoryRequirements(CPU *c) {
+@@ -237,7 +237,7 @@
+ // vkBindBufferMemory(device, buffer, memory, offset)
+ void I_vulkan_1_dll_vkBindBufferMemory(CPU *c) {
+     RnBuffer *b = PTR(A1); RnMemory *m = PTR(A2); VkDeviceSize off = A3;
+-    b->mem = m;
++    b->mem = m; b->placed = m->heap != NULL;
+     if (m->heap) {
+         id<MTLBuffer> mb = [RN_OBJ(id<MTLHeap>, m->heap) newBufferWithLength:b->size options:MTLResourceStorageModePrivate offset:off];
+         if (!mb) { RN_LOG("vkBindBufferMemory: placing %llu bytes at %llu failed\n", (unsigned long long)b->size, (unsigned long long)off); RET(VK_ERROR_OUT_OF_DEVICE_MEMORY); return; }

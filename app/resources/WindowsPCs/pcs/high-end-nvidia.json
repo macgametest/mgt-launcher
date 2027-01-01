@@ -1,0 +1,1 @@
+{"id": "high-end-nvidia", "name": "High-end NVIDIA", "order": 3, "card": "nvidia-rtx4080", "directxLevel": "12_2", "shaderModel": "6_8", "ultimateFeatures": true}

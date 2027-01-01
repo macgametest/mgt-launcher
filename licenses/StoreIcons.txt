@@ -1,0 +1,14 @@
+Store marks in Resources/StoreIcons (gog.svg, epic.svg, amazon.svg, xbox.png)
+
+From Simple Icons 13.21.0 (https://simpleicons.org, npm package simple-icons, icons/gogdotcom.svg, icons/epicgames.svg,
+icons/amazongames.svg), downloaded 2026-11-17 from cdn.jsdelivr.net. The SVG files are CC0-1.0 (Simple Icons).
+The marks themselves are trademarks of their owners: GOG.com (CD PROJEKT S.A., source recorded by Simple Icons:
+https://www.cdprojekt.com/en/media/logotypes/), Epic Games (Epic Games, Inc., guidelines:
+https://dev.epicgames.com/docs/services/en-US/EpicAccountServices/DesignGuidelines/index.html#epicgamesbrandguidelines)
+and Amazon Games (Amazon.com, Inc.). MGT Launcher shows them unchanged, only to name the store an account or an
+install belongs to; it is not affiliated with or endorsed by these companies.
+xbox.png: the Xbox mark (the sphere), made from the Xbox logo image on Wikipedia (1280 x 1280 PNG, white mark on
+Xbox green), added 2026-11-18: cropped to the mark, the white shape kept as a 256 x 256
+transparent PNG, nothing redrawn. Xbox and the Xbox mark are trademarks of Microsoft Corporation. MGT Launcher shows
+the mark only to name the store an account or an install belongs to; it is not affiliated with or endorsed by
+Microsoft.

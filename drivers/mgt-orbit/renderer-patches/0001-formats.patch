@@ -1,0 +1,39 @@
+--- a/src/render/rn_format.m
++++ b/src/render/rn_format.m
+@@ -12,6 +12,14 @@
+     {VK_FORMAT_R8_SNORM, MTLPixelFormatR8Snorm, F_COLOR, 1, 1, 1},
+     {VK_FORMAT_R8_UINT, MTLPixelFormatR8Uint, F_INT, 1, 1, 1},
+     {VK_FORMAT_R8_SINT, MTLPixelFormatR8Sint, F_INT, 1, 1, 1},
++    {VK_FORMAT_R8_SRGB, MTLPixelFormatR8Unorm_sRGB, F_COLOR_NB, 1, 1, 1},
++    {VK_FORMAT_R8G8_SRGB, MTLPixelFormatRG8Unorm_sRGB, F_COLOR_NB, 2, 1, 1},
++    {VK_FORMAT_R4G4B4A4_UNORM_PACK16, MTLPixelFormatABGR4Unorm, F_COLOR_NB, 2, 1, 1},
++    {VK_FORMAT_R5G6B5_UNORM_PACK16, MTLPixelFormatB5G6R5Unorm, F_COLOR_NB, 2, 1, 1},
++    {VK_FORMAT_A1R5G5B5_UNORM_PACK16, MTLPixelFormatBGR5A1Unorm, F_COLOR_NB, 2, 1, 1},
++    {VK_FORMAT_A8B8G8R8_SNORM_PACK32, MTLPixelFormatRGBA8Snorm, F_COLOR, 4, 1, 1},
++    {VK_FORMAT_A8B8G8R8_UINT_PACK32, MTLPixelFormatRGBA8Uint, F_INT, 4, 1, 1},
++    {VK_FORMAT_A8B8G8R8_SINT_PACK32, MTLPixelFormatRGBA8Sint, F_INT, 4, 1, 1},
+     {VK_FORMAT_R8G8_UNORM, MTLPixelFormatRG8Unorm, F_COLOR, 2, 1, 1},
+     {VK_FORMAT_R8G8_SNORM, MTLPixelFormatRG8Snorm, F_COLOR, 2, 1, 1},
+     {VK_FORMAT_R8G8_UINT, MTLPixelFormatRG8Uint, F_INT, 2, 1, 1},
+@@ -77,6 +85,8 @@
+ };
+ static const VkFormat vertex_only[] = {   // no MTLPixelFormat; vertex attributes only
+     VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SINT, VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_R16G16B16_SFLOAT,
++    VK_FORMAT_R8G8B8_SNORM, VK_FORMAT_R8G8B8_UINT, VK_FORMAT_R8G8B8_SINT, VK_FORMAT_R16G16B16_UNORM, VK_FORMAT_R16G16B16_SNORM,
++    VK_FORMAT_R16G16B16_UINT, VK_FORMAT_R16G16B16_SINT, VK_FORMAT_A2B10G10R10_SNORM_PACK32,
+ };
+ #define N(a) (sizeof(a) / sizeof *(a))
+ static const Fmt *find(VkFormat f) { for (size_t i = 0; i < N(fmts); i++) if (fmts[i].vk == f) return &fmts[i]; return NULL; }
+@@ -103,6 +113,12 @@
+     case F_DEPTH:    r = sample | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | (f != VK_FORMAT_S8_UINT ? filt : 0); break;
+     case F_BC: case F_SAMPLE: r = sample | filt; break;
+     }
++    switch (f) {   // Apple GPUs write sRGB and BGR10A2 images from shaders, and render to RGB9E5
++    case VK_FORMAT_R8_SRGB: case VK_FORMAT_R8G8_SRGB: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
++    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: r |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT; break;
++    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: r |= rt; break;
++    default: break;
++    }
+     // MGT: min/max samplers (VkSamplerReductionModeCreateInfo) on the one-channel formats that filter: the set Vulkan
+     // names for samplerFilterMinmax (filterMinmaxSingleComponentFormats)
+     if (r & filt)

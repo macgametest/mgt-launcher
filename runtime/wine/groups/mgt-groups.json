@@ -1,0 +1,20 @@
+{
+  "about": "Parameter groups of this Wine (one-Wine plan part 2): a game names a group with MGT_GROUP_<NAME>=1 and launch.py fills in these variables. The content follows this Wine's version; titles and descriptions are plain words for the game window. Source: runtime/wine/groups/mgt-groups.json, put into lib/wine by runtime/wine/install-groups.sh.",
+  "groups": {
+    "FEX_FAST": {
+      "version": 1,
+      "title": "FEX fast mode",
+      "description": "For games on FEX that their copy protection slows down: code is checked only when it changes, and there is more room for translated code. Take it off if a game crashes or shows an error.",
+      "games": [
+        "ARC Raiders",
+        "THE FINALS"
+      ],
+      "variables": {
+        "FEX_MAXINST": "250",
+        "FEX_MULTIBLOCK": "1",
+        "MGT_FEX_SHARED_GROW_MB": "2048",
+        "MGT_FEX_SHARED_VIEWS": "track"
+      }
+    }
+  }
+}

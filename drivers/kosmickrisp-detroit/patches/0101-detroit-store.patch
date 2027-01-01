@@ -1,0 +1,645 @@
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index d097653..fdd173d 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -28,6 +28,26 @@ mtl_function_descriptor *
+ mtl_new_library_function_descriptor(mtl_library *library,
+                                     const char *entry_point);
+ 
++/* MGT Detroit store (KK_DETROIT_STORE=<folder>): compiled Metal results kept per game, outside macOS's own
++ * size-limited cache. <folder>/msl/xx/<key>.z = shader text (zlib), <folder>/lib/xx/<key>.metallib = library made by
++ * the offline compiler (only written with KK_DETROIT_BUILD=1, by the offline builder), <folder>/archives/ = Metal 4
++ * archives of finished pipelines (written with KK_DETROIT_BUILD=1 when the device is destroyed, read otherwise).
++ * KK_DETROIT_STATS=1 prints counts and times when the device is destroyed. */
++#define MTL_STORE_KEY_SIZE 65
++bool mtl_store_enabled(void);
++/* Writes the text if the store does not have it yet; key gets the text's key. */
++void mtl_store_put_text(const char *src, enum mtl_language_version msl_version,
++                        char key[MTL_STORE_KEY_SIZE]);
++/* The stored library for key, else one compiled from src (read from the store
++ * when src is NULL). NULL when neither can be had. */
++mtl_library *
++mtl_store_new_library(mtl_compiler *compiler, const char *src,
++                      const char key[MTL_STORE_KEY_SIZE],
++                      enum mtl_language_version msl_version,
++                      enum mtl_math_mode math_mode,
++                      enum mtl_math_floating_point_functions math_fp_fns);
++void mtl_store_device_destroyed(void);
++
+ /* Compute pipeline */
+ mtl_compute_pipeline_state *
+ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index b31b5bc..e64588d 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -12,6 +12,196 @@
+ #include <Metal/MTL4LibraryFunctionDescriptor.h>
+ #include <Metal/MTL4RenderPipeline.h>
+ #include <Metal/MTLDevice.h>
++#include <Metal/MTL4Archive.h>
++#include <Metal/MTL4PipelineDataSetSerializer.h>
++#include <Foundation/Foundation.h>
++#include <CommonCrypto/CommonDigest.h>
++#include <spawn.h>
++#include <stdatomic.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++extern char **environ;
++
++/* MGT Detroit store: see mtl_compiler.h */
++static NSString *store_dir;
++static bool store_build, store_stats;
++static NSArray<id<MTL4Archive>> *store_archives;
++static id<MTL4PipelineDataSetSerializer> store_serializer;
++static atomic_ulong stat_lib_file, stat_lib_offline, stat_lib_source, stat_lib_failed, stat_pipe_archive,
++   stat_pipe_compiled, stat_text_written;
++static atomic_ullong stat_lib_ns, stat_pipe_ns;
++
++static uint64_t
++store_now(void)
++{
++   return clock_gettime_nsec_np(CLOCK_MONOTONIC);
++}
++
++static void
++store_init(void)
++{
++   static dispatch_once_t once;
++   dispatch_once(&once, ^{
++      const char *dir = getenv("KK_DETROIT_STORE");
++      if (dir == NULL || dir[0] == 0)
++         return;
++      const char *build = getenv("KK_DETROIT_BUILD"), *stats = getenv("KK_DETROIT_STATS");
++      store_build = build && build[0] && strcmp(build, "0");
++      store_stats = stats && stats[0] && strcmp(stats, "0");
++      store_dir = [[NSString alloc] initWithUTF8String:dir];
++      NSFileManager *fm = [NSFileManager defaultManager];
++      for (NSString *sub in @[ @"msl", @"lib", @"archives" ])
++         [fm createDirectoryAtPath:[store_dir stringByAppendingPathComponent:sub]
++            withIntermediateDirectories:YES
++                             attributes:nil
++                                  error:nil];
++   });
++}
++
++bool
++mtl_store_enabled(void)
++{
++   store_init();
++   return store_dir != nil;
++}
++
++static NSString *
++store_path(NSString *kind, const char *key, NSString *suffix)
++{
++   NSString *folder = [NSString stringWithFormat:@"%@/%@/%c%c", store_dir, kind, key[0], key[1]];
++   [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
++   return [NSString stringWithFormat:@"%@/%s%@", folder, key, suffix];
++}
++
++void
++mtl_store_put_text(const char *src, enum mtl_language_version msl_version, char key[MTL_STORE_KEY_SIZE])
++{
++   @autoreleasepool {
++      size_t length = strlen(src);
++      CC_SHA256_CTX ctx;
++      unsigned char digest[CC_SHA256_DIGEST_LENGTH];
++      uint32_t tag[2] = { 0x314b4b44 /* "DKK1": raise when the way a text is compiled changes */, (uint32_t)msl_version };
++      CC_SHA256_Init(&ctx);
++      CC_SHA256_Update(&ctx, tag, sizeof(tag));
++      CC_SHA256_Update(&ctx, src, (CC_LONG)length);
++      CC_SHA256_Final(digest, &ctx);
++      for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
++         snprintf(key + 2 * i, 3, "%02x", digest[i]);
++      NSString *path = store_path(@"msl", key, @".z");
++      if (access(path.fileSystemRepresentation, F_OK) == 0)
++         return;
++      NSData *text = [NSData dataWithBytesNoCopy:(void *)src length:length freeWhenDone:NO];
++      NSData *packed = [text compressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
++      if (packed && [packed writeToFile:path atomically:YES])
++         atomic_fetch_add(&stat_text_written, 1);
++   }
++}
++
++/* The text for key from the store; the caller frees it. */
++static char *
++store_get_text(const char *key)
++{
++   NSData *packed = [NSData dataWithContentsOfFile:store_path(@"msl", key, @".z")];
++   NSData *text = [packed decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
++   if (text == nil)
++      return NULL;
++   char *src = malloc(text.length + 1);
++   memcpy(src, text.bytes, text.length);
++   src[text.length] = 0;
++   return src;
++}
++
++/* Builds <key>.metallib with the offline compiler (the offline builder's job: never in a game). */
++static bool
++store_compile_offline(const char *src, const char *key, enum mtl_language_version msl_version, NSString *library)
++{
++   /* Two threads may be at the same text: each gets its own temporary files. */
++   static atomic_ulong serial;
++   unsigned long n = atomic_fetch_add(&serial, 1);
++   NSString *source = [NSString stringWithFormat:@"%@/tmp-%d-%lu-%s.metal", NSTemporaryDirectory(), (int)getpid(), n, key];
++   NSString *output = [library stringByAppendingFormat:@".tmp-%d-%lu", (int)getpid(), n];
++   if (![[NSData dataWithBytesNoCopy:(void *)src length:strlen(src) freeWhenDone:NO] writeToFile:source atomically:NO])
++      return false;
++   const char *argv[] = { "/usr/bin/xcrun", "-sdk", "macosx", "metal",
++                          msl_version >= MTL_LANGUAGE_VERSION_4_1 ? "-std=metal4.1" : "-std=metal4.0",
++                          "-fmetal-math-mode=fast", "-fmetal-math-fp32-functions=fast", "-fpreserve-invariance", "-w", "-o",
++                          output.fileSystemRepresentation, source.fileSystemRepresentation, NULL };
++   pid_t pid;
++   int status = -1;
++   if (posix_spawn(&pid, argv[0], NULL, NULL, (char *const *)argv, environ) == 0)
++      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
++   unlink(source.fileSystemRepresentation);
++   if (status != 0) {
++      unlink(output.fileSystemRepresentation);
++      return false;
++   }
++   return rename(output.fileSystemRepresentation, library.fileSystemRepresentation) == 0;
++}
++
++mtl_library *
++mtl_store_new_library(mtl_compiler *compiler, const char *src, const char key[MTL_STORE_KEY_SIZE],
++                      enum mtl_language_version msl_version, enum mtl_math_mode math_mode,
++                      enum mtl_math_floating_point_functions math_fp_fns)
++{
++   @autoreleasepool {
++      id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
++      uint64_t begin = store_now();
++      NSString *path = store_path(@"lib", key, @".metallib");
++      NSURL *url = [NSURL fileURLWithPath:path];
++      id<MTLLibrary> lib = nil;
++      char *loaded = NULL;
++      if (access(path.fileSystemRepresentation, F_OK) == 0) {
++         lib = [comp.device newLibraryWithURL:url error:nil];
++         if (lib)
++            atomic_fetch_add(&stat_lib_file, 1);
++      }
++      if (lib == nil && src == NULL)
++         src = loaded = store_get_text(key);
++      if (lib == nil && src && store_build && store_compile_offline(src, key, msl_version, path)) {
++         lib = [comp.device newLibraryWithURL:url error:nil];
++         if (lib)
++            atomic_fetch_add(&stat_lib_offline, 1);
++      }
++      if (lib == nil && src) {
++         lib = (id<MTLLibrary>)mtl_new_library(compiler, src, msl_version, math_mode, math_fp_fns);
++         if (lib)
++            atomic_fetch_add(&stat_lib_source, 1);
++      }
++      if (lib == nil)
++         atomic_fetch_add(&stat_lib_failed, 1);
++      free(loaded);
++      atomic_fetch_add(&stat_lib_ns, store_now() - begin);
++      return lib;
++   }
++}
++
++void
++mtl_store_device_destroyed(void)
++{
++   @autoreleasepool {
++      if (store_dir == nil)
++         return;
++      if (store_serializer) {
++         NSString *path = [NSString stringWithFormat:@"%@/archives/part-%ld-%d.mtl4a", store_dir, (long)time(NULL), (int)getpid()];
++         NSError *error = nil;
++         uint64_t begin = store_now();
++         BOOL ok = [store_serializer serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:path] error:&error];
++         if (store_stats || !ok)
++            fprintf(stderr, "KK Detroit store: archive %s in %.1f s: %s\n", ok ? "written" : "NOT written",
++                    (store_now() - begin) / 1e9, ok ? path.UTF8String : error.localizedDescription.UTF8String);
++      }
++      if (store_stats)
++         fprintf(stderr,
++                 "KK Detroit store: libraries from file %lu, made offline %lu, compiled from source %lu, failed %lu (%.1f s); "
++                 "pipelines from archive %lu, compiled %lu (%.1f s); texts written %lu\n",
++                 atomic_load(&stat_lib_file), atomic_load(&stat_lib_offline), atomic_load(&stat_lib_source),
++                 atomic_load(&stat_lib_failed), atomic_load(&stat_lib_ns) / 1e9, atomic_load(&stat_pipe_archive),
++                 atomic_load(&stat_pipe_compiled), atomic_load(&stat_pipe_ns) / 1e9, atomic_load(&stat_text_written));
++   }
++}
+ 
+ /* Compiler */
+ mtl_compiler *
+@@ -22,6 +212,37 @@
+ 
+       MTL4CompilerDescriptor *desc = [[MTL4CompilerDescriptor new] autorelease];
+ 
++      if (mtl_store_enabled()) {
++         static dispatch_once_t once;
++         dispatch_once(&once, ^{
++            if (store_build) {
++               MTL4PipelineDataSetSerializerDescriptor *sd = [[MTL4PipelineDataSetSerializerDescriptor new] autorelease];
++               sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
++               store_serializer = [dev newPipelineDataSetSerializerWithDescriptor:sd];
++            } else {
++               NSMutableArray *found = [NSMutableArray new];
++               NSString *folder = [store_dir stringByAppendingPathComponent:@"archives"];
++               for (NSString *name in [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil]
++                       sortedArrayUsingSelector:@selector(compare:)]) {
++                  if (![name hasSuffix:@".mtl4a"])
++                     continue;
++                  NSError *error = nil;
++                  id<MTL4Archive> archive = [dev newArchiveWithURL:[NSURL fileURLWithPath:[folder stringByAppendingPathComponent:name]]
++                                                             error:&error];
++                  if (archive)
++                     [found addObject:archive];
++                  else if (store_stats)
++                     fprintf(stderr, "KK Detroit store: archive %s not opened: %s\n", name.UTF8String, error.localizedDescription.UTF8String);
++               }
++               store_archives = found;
++               if (store_stats)
++                  fprintf(stderr, "KK Detroit store: %lu archives opened\n", (unsigned long)found.count);
++            }
++         });
++         if (store_serializer)
++            desc.pipelineDataSetSerializer = store_serializer;
++      }
++
+       NSError *error;
+       id<MTL4Compiler> compiler = [dev newCompilerWithDescriptor:desc error:&error];
+ 
+@@ -93,8 +314,20 @@
+       desc.maxTotalThreadsPerThreadgroup = max_total_threads_per_threadgroup;
+ 
+       NSError *error;
+-      id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil
+-                                                                                   error:&error];
++      uint64_t begin = store_now();
++      id<MTLComputePipelineState> pipeline = nil;
++      for (id<MTL4Archive> archive in store_archives) {
++         pipeline = [archive newComputePipelineStateWithDescriptor:desc error:nil];
++         if (pipeline)
++            break;
++      }
++      if (pipeline) {
++         atomic_fetch_add(&stat_pipe_archive, 1);
++      } else {
++         pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil error:&error];
++         atomic_fetch_add(&stat_pipe_compiled, 1);
++      }
++      atomic_fetch_add(&stat_pipe_ns, store_now() - begin);
+ 
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLComputePipelineState: %s\n", [error.localizedDescription UTF8String]);
+@@ -193,8 +426,20 @@
+       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+ 
+       NSError *error = nil;
+-      id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
+-                                                                                 error:&error];
++      uint64_t begin = store_now();
++      id<MTLRenderPipelineState> pipeline = nil;
++      for (id<MTL4Archive> archive in store_archives) {
++         pipeline = [archive newRenderPipelineStateWithDescriptor:desc error:nil];
++         if (pipeline)
++            break;
++      }
++      if (pipeline) {
++         atomic_fetch_add(&stat_pipe_archive, 1);
++      } else {
++         pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil error:&error];
++         atomic_fetch_add(&stat_pipe_compiled, 1);
++      }
++      atomic_fetch_add(&stat_pipe_ns, store_now() - begin);
+ 
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 9950b19..11513a5 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -379,6 +379,9 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       mtl_stop_gpu_capture();
+    }
+ 
++   /* MGT Detroit store: write the archive of this run's pipelines. */
++   mtl_store_device_destroyed();
++
+    /* Meta first since it may destroy Vulkan objects */
+    kk_device_finish_meta(dev);
+    kk_device_finish_lib(dev);
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 3b97718..0d6a691 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -546,8 +546,11 @@ kk_get_device_properties(
+    *properties = (struct vk_properties){
+       .apiVersion = kk_get_vk_version(),
+       .driverVersion = vk_get_driver_version(),
+-      .vendorID =
+-         instance->force_vk_vendor != 0 ? instance->force_vk_vendor : 0x106b,
++      /* MGT Detroit: MGT_KK_VENDOR_ID, the vendor the game is told. */
++      .vendorID = getenv("MGT_KK_VENDOR_ID")
++                     ? (uint32_t)strtoul(getenv("MGT_KK_VENDOR_ID"), NULL, 0)
++                  : instance->force_vk_vendor != 0 ? instance->force_vk_vendor
++                                                   : 0x106b,
+       .deviceID = 100,
+       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+ 
+@@ -961,6 +964,14 @@ kk_get_device_properties(
+    snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "KosmicKrisp");
+    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
++   /* MGT Detroit: MGT_KK_DRIVER_INFO and MGT_KK_DRIVER_ID, the driver the
++    * game is told (it reads the info text as a version number). */
++   if (getenv("MGT_KK_DRIVER_INFO"))
++      snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "%s",
++               getenv("MGT_KK_DRIVER_INFO"));
++   if (getenv("MGT_KK_DRIVER_ID"))
++      properties->driverID =
++         (VkDriverId)strtoul(getenv("MGT_KK_DRIVER_ID"), NULL, 0);
+ }
+ 
+ static void
+@@ -971,8 +982,12 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+    blake3_hasher blake3_ctx;
+    _mesa_blake3_init(&blake3_ctx);
+ 
+-   _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
+-                       sizeof(instance->driver_build_sha));
++   /* MGT Detroit: a fixed id instead of this build's, so that a rebuild
++    * does not make the game throw its pipeline cache away. Raise the number
++    * when a patch changes what the driver stores in the cache. */
++   static const char detroit_cache_id[] = "MGT KosmicKrisp (Detroit) cache 1";
++   _mesa_blake3_update(&blake3_ctx, detroit_cache_id,
++                       sizeof(detroit_cache_id));
+ 
+    unsigned char blake3[BLAKE3_KEY_LEN];
+    _mesa_blake3_final(&blake3_ctx, blake3);
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index f5dd748..8453b18 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1097,6 +1097,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+ 
+    struct msl_compile_data *data = &shader->msl_data[stage];
+    data->code = nir_to_msl(nir, &translate_options);
++   if (mtl_store_enabled())
++      mtl_store_put_text(data->code, pdev->info.msl_version, data->key);
+    const char *entrypoint_name = nir_shader_get_entrypoint(nir)->function->name;
+ 
+    /* We need to steal so it doesn't get destroyed with the nir. Needs to happen
+@@ -1206,17 +1208,40 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
+    return nir;
+ }
+ 
++/* MGT Detroit store: the library from the store when the text has a key. */
++static mtl_library *
++kk_new_library(struct kk_device *device, const struct msl_compile_data *data)
++{
++   struct kk_physical_device *pdev = kk_device_physical(device);
++
++   if (data->key[0])
++      return mtl_store_new_library(
++         device->mtl_compiler_handle, data->code, data->key,
++         pdev->info.msl_version, MTL_MATH_MODE_FAST,
++         MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++
++   return mtl_new_library(device->mtl_compiler_handle, data->code,
++                          pdev->info.msl_version, MTL_MATH_MODE_FAST,
++                          MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++}
++
++/* MGT Detroit store: the store has the text, the pipeline exists. */
++static void
++kk_drop_text(struct msl_compile_data *data)
++{
++   if (data->key[0] && data->code) {
++      ralloc_free(data->code);
++      data->code = NULL;
++   }
++}
++
+ static VkResult
+ kk_compile_compute_pipeline(struct kk_device *device,
+                             const struct msl_compile_data *data,
+                             uint32_t local_size_threads,
+                             mtl_compute_pipeline_state **pipe)
+ {
+-   struct kk_physical_device *pdev = kk_device_physical(device);
+-
+-   mtl_library *library = mtl_new_library(
+-      device->mtl_compiler_handle, data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   mtl_library *library = kk_new_library(device, data);
+    if (library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -1394,9 +1419,16 @@ gather_graphics_pipeline_create_info(
+       mesa_shader_stage stage = s->info.stage;
+       struct msl_compile_data *src_data = &s->msl_data[stage];
+       struct msl_compile_data *dst_data = &vs->msl_data[stage];
+-      uint32_t length = strlen(src_data->code) + 1u;
+-      dst_data->code = ralloc_size(NULL, length);
+-      memcpy(dst_data->code, src_data->code, length);
++      uint32_t length;
++      memcpy(dst_data->key, src_data->key, sizeof(dst_data->key));
++      if (dst_data->key[0]) {
++         /* MGT Detroit store: the store has the text. */
++         dst_data->code = NULL;
++      } else {
++         length = strlen(src_data->code) + 1u;
++         dst_data->code = ralloc_size(NULL, length);
++         memcpy(dst_data->code, src_data->code, length);
++      }
+ 
+       length = strlen(src_data->entrypoint_name) + 1;
+       dst_data->entrypoint_name = ralloc_size(NULL, length);
+@@ -1459,9 +1491,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    }
+ 
+    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+-   mtl_library *vertex_library = mtl_new_library(
+-      device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   mtl_library *vertex_library = kk_new_library(device, vs_data);
+    if (vertex_library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -1470,9 +1500,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+                                           vs_data->entrypoint_name);
+ 
+    const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+-   mtl_library *fragment_library = mtl_new_library(
+-      device->mtl_compiler_handle, fs_data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   mtl_library *fragment_library = kk_new_library(device, fs_data);
+    if (fragment_library == NULL) {
+       result = VK_ERROR_INVALID_SHADER_NV;
+       goto destroy_vertex;
+@@ -1529,6 +1557,11 @@ destroy_vertex:
+    mtl_release(vertex_function);
+    mtl_release(vertex_library);
+ 
++   if (result == VK_SUCCESS) {
++      kk_drop_text(&vs->msl_data[vs_stage]);
++      kk_drop_text(&vs->msl_data[MESA_SHADER_FRAGMENT]);
++   }
++
+    return result;
+ }
+ 
+@@ -1639,6 +1672,11 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    } else {
+       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
+       result = kk_compile_graphics_pipeline(dev, shaders[0]);
++      /* MGT Detroit store: the other stages' own copies of the text too. */
++      if (result == VK_SUCCESS) {
++         for (uint32_t i = 1; i < shader_count; i++)
++            kk_drop_text(&shaders[i]->msl_data[shaders[i]->info.stage]);
++      }
+ 
+       /* Free generated fragment shader */
+       if (shader_count != total_shaders)
+@@ -1665,6 +1703,14 @@ kk_msl_serialize(struct kk_shader *shader, mesa_shader_stage stage,
+ {
+    struct msl_compile_data *data = &shader->msl_data[stage];
+    uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
++   if (data->key[0]) {
++      /* MGT Detroit store: the key instead of the text (length UINT32_MAX). */
++      blob_write_uint32(blob, entrypoint_length);
++      blob_write_uint32(blob, UINT32_MAX);
++      blob_write_bytes(blob, data->entrypoint_name, entrypoint_length);
++      blob_write_bytes(blob, data->key, sizeof(data->key));
++      return;
++   }
+    uint32_t code_length = strlen(data->code) + 1;
+    blob_write_uint32(blob, entrypoint_length);
+    blob_write_uint32(blob, code_length);
+@@ -1700,6 +1746,16 @@ kk_msl_deserialize(struct blob_reader *blob, mesa_shader_stage stage,
+    if (data->entrypoint_name == NULL)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
++   if (code_length == UINT32_MAX) {
++      /* MGT Detroit store: a key, the text stays in the store. */
++      blob_copy_bytes(blob, (void *)data->entrypoint_name, entrypoint_length);
++      blob_copy_bytes(blob, (void *)data->key, sizeof(data->key));
++      data->key[sizeof(data->key) - 1] = 0;
++      if (blob->overrun || !mtl_store_enabled())
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++      return VK_SUCCESS;
++   }
++
+    data->code = ralloc_array(NULL, char, code_length);
+    if (data->code == NULL)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index dc5e060..a1eff3d 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -124,6 +124,9 @@ struct kk_pipeline_handles {
+ struct msl_compile_data {
+    char *code;
+    char *entrypoint_name;
++   /* MGT Detroit store: the text's key there, when the store is used. The
++    * text itself is then dropped once the pipeline exists. */
++   char key[65];
+ };
+ 
+ struct kk_shader {
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index d134e22..2bc8754 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -868,6 +868,20 @@ static const struct vk_pipeline_cache_object_ops pipeline_precomp_shader_cache_o
+    .destroy = vk_pipeline_precomp_shader_destroy,
+ };
+ 
++/* MGT Detroit store: the preprocessed shaders stay out of the cache data
++ * handed to the game. With them Detroit's cache is 2.2 GB, and the game
++ * handles a size of 2 GB or more wrongly (it stops at 98%); above 4 GB it
++ * saves only a part. A compiled shader is found by its key without them; only
++ * a shader that is not in the cache is preprocessed again. */
++bool
++vk_pipeline_cache_object_left_out(const struct vk_pipeline_cache_object *obj)
++{
++   static int left_out = -1;
++   if (left_out < 0)
++      left_out = getenv("KK_DETROIT_STORE") != NULL;
++   return left_out && obj->ops == &pipeline_precomp_shader_cache_ops;
++}
++
+ struct vk_pipeline_stage {
+    mesa_shader_stage stage;
+ 
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+index 225ba3a..bfc18bf 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -754,6 +754,17 @@ vk_common_GetPipelineCacheData(VkDevice _device,
+ 
+    vk_pipeline_cache_lock(cache);
+ 
++   /* MGT Detroit: a size-only question for a cache that has not changed. */
++   if (pData == NULL && cache->object_cache != NULL && cache->mgt_size &&
++       cache->mgt_entries == cache->object_cache->entries) {
++      *pDataSize = cache->mgt_size;
++      vk_pipeline_cache_unlock(cache);
++      blob_finish(&blob);
++      return VK_SUCCESS;
++   }
++   uint32_t mgt_entries =
++      cache->object_cache != NULL ? cache->object_cache->entries : 0;
++
+    VkResult result = VK_SUCCESS;
+    if (cache->object_cache != NULL) {
+       set_foreach(cache->object_cache, entry) {
+@@ -762,6 +773,10 @@ vk_common_GetPipelineCacheData(VkDevice _device,
+          if (object->ops->serialize == NULL)
+             continue;
+ 
++         /* MGT Detroit store, see vk_pipeline.c */
++         if (vk_pipeline_cache_object_left_out(object))
++            continue;
++
+          size_t blob_size_save = blob.size;
+ 
+          int32_t type = find_type_for_ops(device->physical, object->ops);
+@@ -798,6 +813,12 @@ vk_common_GetPipelineCacheData(VkDevice _device,
+       }
+    }
+ 
++   /* MGT Detroit: remember the answer to a size-only question. */
++   if (pData == NULL && result == VK_SUCCESS) {
++      cache->mgt_size = blob.size;
++      cache->mgt_entries = mgt_entries;
++   }
++
+    vk_pipeline_cache_unlock(cache);
+ 
+    blob_overwrite_uint32(&blob, count_offset, count);
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.h b/src/vulkan/runtime/vk_pipeline_cache.h
+index 05f778b..2cd363d 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.h
++++ b/src/vulkan/runtime/vk_pipeline_cache.h
+@@ -163,11 +163,20 @@ struct vk_pipeline_cache {
+    simple_mtx_t lock;
+ 
+    struct set *object_cache;
++
++   /* MGT Detroit: the size last given for a size-only question and the
++    * number of objects it was for (the game asks many times a second). */
++   size_t mgt_size;
++   uint32_t mgt_entries;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vk_pipeline_cache, base, VkPipelineCache,
+                                VK_OBJECT_TYPE_PIPELINE_CACHE)
+ 
++/* MGT Detroit store, see vk_pipeline.c */
++bool
++vk_pipeline_cache_object_left_out(const struct vk_pipeline_cache_object *obj);
++
+ struct vk_pipeline_cache_create_info {
+    /* The pCreateInfo for this pipeline cache, if any.
+     *

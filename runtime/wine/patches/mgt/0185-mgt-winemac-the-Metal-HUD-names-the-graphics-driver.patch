@@ -1,0 +1,115 @@
+winemac: the Metal Performance HUD names the graphics driver that draws
+
+MTLd3D and KosmicKrisp put nothing in the HUD, so a picture does not tell which driver and version runs. Every driver
+gets its Metal layer here: with MGT_HUD_DRIVERS set (MGT Launcher does so when the HUD is on) one line is added for a
+listed driver, found by the library that asks for the layer, not by what was chosen for the game.
+
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -26,6 +26,9 @@
+ #import <Metal/Metal.h>
+ #import <QuartzCore/QuartzCore.h>
+ #include <dlfcn.h>
++#include <mach-o/dyld.h>
++#include <objc/message.h>
++#include <objc/runtime.h>
+ 
+ #import "cocoa_window.h"
+ 
+@@ -3918,11 +3921,88 @@
+ {
+     [device release];
+ }
++}
++
++/* MGT: the Metal Performance HUD names the graphics driver that draws, for drivers that don't do so themselves.
++ * MGT_HUD_DRIVERS (MGT Launcher sets it when the HUD is on) lists them: "<library>=<text>|<library>=<text>".
++ * caller is the code that asked for a Metal layer; NULL, or code in this library, means Vulkan: the listed Vulkan
++ * driver that is loaded. Apple documents no way to add a line, so everything is looked up at run time: where a class or
++ * a method is missing there is no line, and nothing else changes. */
++static bool mgt_library_is_loaded(const char *name)
++{
++    uint32_t i;
++
++    for (i = 0; i < _dyld_image_count(); i++)
++    {
++        const char *path = _dyld_get_image_name(i), *base = path ? strrchr(path, '/') : NULL;
++        if (base && !strcmp(base + 1, name)) return true;
++    }
++    return false;
+ }
+ 
++static void mgt_name_driver_in_hud(const void *caller)
++{
++    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++    static NSMutableSet *named;
++    const char *drivers = getenv("MGT_HUD_DRIVERS"), *library = NULL;
++    Dl_info info, own;
++
++    if (!drivers || !*drivers) return;
++    if (caller && dladdr(caller, &info) && info.dli_fname && dladdr((void *)mgt_name_driver_in_hud, &own) &&
++        info.dli_fbase != own.dli_fbase)
++    {
++        const char *slash = strrchr(info.dli_fname, '/');
++        library = slash ? slash + 1 : info.dli_fname;
++    }
++
++    pthread_mutex_lock(&mutex);
++@autoreleasepool
++{
++    for (NSString *entry in [[NSString stringWithUTF8String:drivers] componentsSeparatedByString:@"|"])
++    {
++        NSRange equals = [entry rangeOfString:@"="];
++        NSString *name, *text, *key;
++        BOOL service;
++        SEL instance = sel_registerName("instance"), update = sel_registerName("updateLabel:value:"), add;
++        Class class;
++        id hud;
++
++        if (equals.location == NSNotFound) continue;
++        name = [entry substringToIndex:equals.location];
++        text = [entry substringFromIndex:NSMaxRange(equals)];
++        if (library ? strcmp(name.UTF8String, library) != 0
++                    : ![name hasPrefix:@"libvulkan"] || !mgt_library_is_loaded(name.UTF8String)) continue;
++        if ([named containsObject:name]) break;
++
++        service = [NSProcessInfo processInfo].operatingSystemVersion.majorVersion >= 27;
++        class = objc_lookUpClass(service ? "MTLHUDService" : "_CADeveloperHUDProperties");
++        add = sel_registerName(service ? "insertMetric:after:name:unit:nameColor:valueColor:visualType:options:"
++                                       : "addLabel:after:");
++        hud = class && [class respondsToSelector:instance] ?
++              ((id (*)(id, SEL))objc_msgSend)((id)class, instance) : nil;
++        if (![hud respondsToSelector:add] || ![hud respondsToSelector:update]) break;
++
++        key = [@"com.macgametest.driver." stringByAppendingString:name];
++        if (service)
++            ((BOOL (*)(id, SEL, id, id, id, id, uint32_t, uint32_t, uint32_t, uint64_t))objc_msgSend)
++                (hud, add, key, @"com.apple.hud-graph.default", @"", @"", UINT32_MAX, UINT32_MAX, 1, 0);
++        else
++            ((BOOL (*)(id, SEL, id, id))objc_msgSend)(hud, add, key, @"com.apple.hud-graph.default");
++        ((void (*)(id, SEL, id, id))objc_msgSend)(hud, update, key, text);
++        if (!named) named = [[NSMutableSet alloc] init];
++        [named addObject:name];
++        TRACE("the HUD names %s\n", debugstr_a(text.UTF8String));
++        break;
++    }
++}
++    pthread_mutex_unlock(&mutex);
++}
++
+ WineMetalView *macdrv_view_create_metal_view(WineContentView *view, id<MTLDevice> device)
+ {
+     __block WineMetalView *metalView;
++
++    mgt_name_driver_in_hud(__builtin_return_address(0));
+ 
+     OnMainThread(^{
+         metalView = [view newMetalViewWithDevice:device];
+@@ -4029,6 +4109,7 @@
+         return nil;
+     }
+ 
++    mgt_name_driver_in_hud(NULL);
+     offscreen_layer = [[CAMetalLayer alloc] init];
+     if (!offscreen_layer)
+     {

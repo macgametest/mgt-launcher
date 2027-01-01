@@ -1,0 +1,93 @@
+Subject: mgt: the second lookup table while other threads drop code
+
+FEX_DISABLEL2CACHE=0 turns on FEX's second table (L2). The dispatcher copies an entry from L2 to L1 without the lock;
+another thread could drop the block between the two, and the old entry then stayed in L1 for good: its code check
+refused it, the lookup handed it back, and the thread spun for ever. The dispatcher now looks at L2 again after the
+write, and InvalidateCache clears L2 before L1, so one of the two sides always sees the other. Without the variable
+nothing uses L2. Test without a game (0 of 9 without this, all with it).
+---
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -250,14 +250,30 @@ void Dispatcher::EmitDispatcher() {
+       // If we've made it here then we have a real compiled block
+       {
+         // update L1 cache
+-        ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++        ldr(TMP2, STATE_PTR(CpuStateFrame, State.L1Mask));
+ 
+         // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+         // L1Mask is pre-shifted.
+         and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+-        add(TMP1, TMP1, TMP2);
+-
+-        stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
++        // MGT: TMP2 is the L1 entry and TMP1 stays the L2 entry, to look at it again below (TMP3 is RipReg)
++        ldr(TMP4, STATE_PTR(CpuStateFrame, State.L1Pointer));
++        add(TMP2, TMP2, TMP4);
++        ldr(TMP4, TMP1, offsetof(LookupCache::LookupCacheEntry, HostCode));
++        (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &NoBlock);
++
++        stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP2);
++
++        // MGT: another thread may have dropped this block between the read of L2 and the write to L1, and then the
++        // entry just written would stay. InvalidateCache clears L2 first and then looks at L1, so one of the two sides
++        // always sees the other.
++        dmb(ARMEmitter::BarrierScope::ISH);
++        ldr(TMP1, TMP1, offsetof(LookupCache::LookupCacheEntry, GuestCode));
++        sub(TMP1, TMP1, RipReg);
++        ARMEmitter::ForwardLabel StillThere;
++        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &StillThere);
++        str(ARMEmitter::XReg::zr, TMP2, offsetof(LookupCache::LookupCacheEntry, GuestCode));
++        (void)b(&NoBlock);
++        (void)Bind(&StillThere);
+ 
+         // Jump to the block
+         br(TMP4);
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -567,7 +567,18 @@ public:
+ 
+   // Invalidates L1/L2 for a given guest block
+   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+-    // Do L1
++    if (!DisableL2Cache()) {
++      // MGT: L2 before L1. The dispatcher copies L2 to L1 without the lock and then looks at L2 again.
++      const uint64_t Masked = Address & (VirtualMemSize - 1);
++      if (const uint64_t LocalPagePointer = reinterpret_cast<uintptr_t*>(PagePointer)[Masked >> 12]) {
++        // Page exists, just set the offset to zero
++        auto& L2Entry = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer)[Masked & 0x0FFF];
++        L2Entry.GuestCode = 0;
++        L2Entry.HostCode = 0;
++      }
++      std::atomic_thread_fence(std::memory_order_seq_cst);
++    }
++
+     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+     if (L1Entry.GuestCode == Address) {
+       L1Entry.GuestCode = 0;
+@@ -575,25 +586,6 @@ public:
+       // This is a soft guarantee for cross thread invalidation, as atomics are not used
+       // and it hasn't been thoroughly tested
+     }
+-
+-    if (!DisableL2Cache()) {
+-      // Do full map
+-      Address = Address & (VirtualMemSize - 1);
+-      uint64_t PageOffset = Address & (0x0FFF);
+-      Address >>= 12;
+-
+-      uintptr_t* Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
+-      uint64_t LocalPagePointer = Pointers[Address];
+-      if (!LocalPagePointer) {
+-        // Page for this code didn't even exist, nothing to do
+-        return;
+-      }
+-
+-      // Page exists, just set the offset to zero
+-      auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
+-      BlockPointers[PageOffset].GuestCode = 0;
+-      BlockPointers[PageOffset].HostCode = 0;
+-    }
+   }
+ 
+   // Invalidates all L1/L2 entries for all guest block that intersect the given range

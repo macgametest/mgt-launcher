@@ -1,0 +1,50 @@
+Subject: mgt: Battle.net's FEX: one check per block, blocks of 250 instructions and strict split locks by default
+
+Defaults of Battle.net's FEX, as two of its games were run with them by variable:
+- code in shared section views gets one check per block (MGT_FEX_SHARED_VIEWS=check brings back the check before
+  every instruction);
+- a block has at most 250 instructions (FEX_MAXINST; with 5000 a multiblock unit of checked code is about 28 KB and
+  the code store overflows every few thousand units);
+- a locked operation across a 16-byte boundary takes the process-wide lock (FEX_STRICTINPROCESSSPLITLOCKS=0 turns it
+  off), so it never loses a count.
+
+Since 0044: only for a 64-bit program in Battle.net's setup (MGT_BATTLENET_WINE=1).
+---
+diff -ruN a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+--- a/FEXCore/Source/Interface/Config/Config.json.in	2026-12-06 23:43:50
++++ b/FEXCore/Source/Interface/Config/Config.json.in	2026-12-06 23:44:16
+@@ -12,7 +12,7 @@
+       },
+       "MaxInst": {
+         "Type": "int32",
+-        "Default": "5000",
++        "Default": "250",
+         "AffectsCodeGen": "true",
+         "Desc": [
+           "Maximum number of instruction to store in a block"
+@@ -653,7 +653,7 @@
+       },
+       "StrictInProcessSplitLocks": {
+         "Type": "bool",
+-        "Default": "false",
++        "Default": "true",
+         "AffectsCodeGen": "false",
+         "Desc": [
+           "Strict global lock when handling an unaligned atomic that crosses a 16-byte or cacheline granularity",
+diff -ruN a/FEXCore/include/FEXCore/Utils/MGTEnv.h b/FEXCore/include/FEXCore/Utils/MGTEnv.h
+--- a/FEXCore/include/FEXCore/Utils/MGTEnv.h	2026-12-06 23:43:50
++++ b/FEXCore/include/FEXCore/Utils/MGTEnv.h	2026-12-06 23:44:16
+@@ -50,7 +50,12 @@
+     if (Value && std::strcmp(Value, "trust") == 0) {
+       return SharedViews::Trust;
+     }
+-    return SharedViews::Check;
++    if (Value && std::strcmp(Value, "check") == 0) {
++      return SharedViews::Check;
++    }
++    // Battle.net's FEX: one check per block is the default (two games' code is nearly all in such views, and a check
++    // before every instruction held their main thread at a full core); "check" is the way back.
++    return SharedViews::Block;
+   }();
+   return Mode;
+ }

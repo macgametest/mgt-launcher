@@ -1,0 +1,31 @@
+From 795f69218ff3a3935d6e28dcb96105e44a4f2d66 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:28 +0300
+Subject: [PATCH 21/80] main Wine
+ 1025-ms0031-winemac.drv-Don-t-switch-the-global-macOS-input-sour
+
+Carried unchanged from our earlier Wine series, patch 1025-ms0031-winemac.drv-Don-t-switch-the-global-macOS-input-sour.patch.
+---
+ dlls/winemac.drv/keyboard.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+index 558a0e807d..3f07f6197a 100644
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -1162,6 +1162,15 @@ BOOL macdrv_ActivateKeyboardLayout(HKL hkl, UINT flags)
+     {
+         if (HIWORD(hkl) == (layout->layout_id ? layout->layout_id : layout->lang))
+         {
++            if (!is_ime_hkl(hkl))
++            {
++                /* Keep the macOS input source user-controlled: games that request a US
++                 * keyboard layout would otherwise switch the global macOS keyboard (for
++                 * example from Czech to U.S.). Only IME layouts are selected here. */
++                TRACE("not selecting macOS input source for hkl %p\n", hkl);
++                ret = TRUE;
++                break;
++            }
+             if (macdrv_select_input_source(layout->input_source))
+             {
+                 ret = TRUE;

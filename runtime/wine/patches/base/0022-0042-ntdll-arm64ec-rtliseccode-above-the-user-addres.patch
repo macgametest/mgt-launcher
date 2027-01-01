@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MGT <mgt@localhost>
+Date: Tue, 24 Nov 2026 01:00:16 +0300
+Subject: [PATCH 22/43] 
+ 0042-ntdll-arm64ec-rtliseccode-above-the-user-address-space
+
+---
+ dlls/ntdll/signal_arm64ec.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 6aab0ac01788d469ef27dd341d49e18f1a2df47e..692f3dc386a0b73b7e4af858c9320812811cb9a9 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1585,6 +1585,11 @@ BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
+ {
+     const UINT64 *map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
+     ULONG_PTR page = ptr / page_size;
++
++    /* Highball: the map covers the user address space only (unix/virtual.c's address_space_limit). Above it no
++     * address is EC code, as on Windows; reading the map there faulted, and when the unwinder met a garbage return
++     * address that fault was dispatched through the same unwind and faulted again until the stack ran out. */
++    if (ptr >= 0x7fffffff0000) return FALSE;
+     return (map[page / 64] >> (page & 63)) & 1;
+ }
+ 

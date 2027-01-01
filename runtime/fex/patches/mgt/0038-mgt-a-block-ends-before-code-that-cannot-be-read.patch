@@ -1,0 +1,128 @@
+Subject: mgt: a block ends before code that cannot be read
+
+An exception raised by reading code after the first instruction of a block (the block runs into a page that is closed,
+or that another thread closed just now) was passed on to the program with the emulator's own state; a protected game's
+handler then continued inside the emulator at a wrong address. On Windows nothing happens until the thread gets to
+that instruction.
+
+The translation now starts again from the thread's stored state and ends its block before that address. The
+instruction there starts a block of its own, and its exception is raised to the program at that instruction if the
+page is still closed. A guard page's exception, used up by the read, is put back. Only an exception at exactly the
+first instruction's address is raised to the program right away (before: within its first 15 bytes).
+
+---
+diff -ruN a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 21:33:16
++++ b/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 21:33:16
+@@ -1201,6 +1201,7 @@
+     if (Thread->MGTCodeLockToken == Token) {
+       FEXCore::MGTDiag::LeaveCompile(Thread->MGTCompileSlot);
+       Thread->MGTCodeLockToken = 0;
++      Thread->MGTDecodeEnd = 0;
+       Mutex.unlock_shared();
+     }
+   }
+diff -ruN a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp	2026-12-06 21:33:16
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp	2026-12-06 21:33:16
+@@ -106,6 +106,15 @@
+   uint64_t RemainingSize = Size;
+   while (Address < ExecutableRangeBase || Address + RemainingSize > ExecutableRangeEnd) {
+     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Address);
++    // MGT (trial): the read of the code at MGTDecodeEnd raised an exception in this thread's last translation (a page
++    // another thread had just closed): the range ends there, and the rest of that page is no code for this one
++    if (const uint64_t End = Thread ? Thread->MGTDecodeEnd : 0; End && RangeInfo.Size) {
++      if (Address >= End && Address < ((End + FEXCore::Utils::FEX_PAGE_SIZE) & ~(FEXCore::Utils::FEX_PAGE_SIZE - 1))) {
++        RangeInfo.Size = 0;
++      } else if (Address < End && RangeInfo.Base + RangeInfo.Size > End) {
++        RangeInfo.Size = End - RangeInfo.Base;
++      }
++    }
+     ExecutableRangeBase = RangeInfo.Base;
+     ExecutableRangeEnd = RangeInfo.Base + RangeInfo.Size;
+     ExecutableRangeWritable = RangeInfo.Writable;
+diff -ruN a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h	2026-12-06 21:33:16
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h	2026-12-06 21:33:16
+@@ -117,6 +117,9 @@
+   uint32_t MGTCodeLockSeq {};
+   uint32_t MGTCompileSlot {};
+   uint64_t MGTCompileRIP {};
++  // MGT (trial): reading the code at this address raised an exception during this thread's last translation: the next
++  // one treats the page from there on as not readable, so its block ends before it (0: no such address)
++  uint64_t MGTDecodeEnd {};
+ 
+   ///< Data pointer for exclusive use by the frontend
+   void* FrontendPtr;
+diff -ruN a/FEXCore/include/FEXCore/Utils/MGTDiag.h b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+--- a/FEXCore/include/FEXCore/Utils/MGTDiag.h	2026-12-06 21:33:16
++++ b/FEXCore/include/FEXCore/Utils/MGTDiag.h	2026-12-06 21:33:16
+@@ -102,6 +102,8 @@
+   CodeLockGivenBack,   // of those, handed to the program: the code lock was given back first
+   FetchFaults,         // of those, raised by reading the instruction the thread was about to run: raised to the
+                        // program at that instruction, as an execute access
++  DecodeFaults,        // of those, raised by reading code after the first instruction: the translation was started
++                       // again and ends before that address
+   CompilesLeftBehind,  // a translation started while the thread's last one never ended: its code lock given back
+   LongWriteWaits,      // a writer waited over a second for the code lock
+   Number
+@@ -142,13 +144,13 @@
+     "counters, {:.0f} s: translated {}; thrown away after: failed check {}, write fault {}, shared-view write {}, protection change {} "
+     "(stays code) + {} (code or not changed), flush {}, dirty {}, free {}, unmap {}, file read {}; whole store dropped {}; shared views "
+     "{} ({} MB), pages watched +{}, moved to checking +{}; faults: no write {}, in FEX's own code {}, unaligned {}; during a translation: "
+-    "exceptions {}, lock given back {}, raised at the instruction {}, left behind {}; long waits of a writer {}\n",
++    "exceptions {}, lock given back {}, raised at the instruction {}, block ended before the address {}, left behind {}; long waits of a writer {}\n",
+     Seconds, At(Counter::Translations), At(Counter::CheckFailed), At(Counter::WriteFaults), At(Counter::SharedWriteFaults),
+     At(Counter::ProtectKeptExec), At(Counter::ProtectExecChanged), At(Counter::Flushes), At(Counter::Dirty), At(Counter::Frees),
+     At(Counter::Unmaps), At(Counter::FileReads), At(Counter::CacheClears), SharedViewCount.load(std::memory_order_relaxed),
+     SharedViewBytes.load(std::memory_order_relaxed) >> 20, At(Counter::SharedChunksArmed), At(Counter::SharedChunksToCheck),
+     At(Counter::OtherFaults), At(Counter::FaultsInFEX), At(Counter::Unaligned), At(Counter::CompileExceptions),
+-    At(Counter::CodeLockGivenBack), At(Counter::FetchFaults), At(Counter::CompilesLeftBehind), At(Counter::LongWriteWaits));
++    At(Counter::CodeLockGivenBack), At(Counter::FetchFaults), At(Counter::DecodeFaults), At(Counter::CompilesLeftBehind), At(Counter::LongWriteWaits));
+   [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
+ }
+ 
+diff -ruN a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp	2026-12-06 21:33:16
++++ b/Source/Windows/ARM64EC/Module.cpp	2026-12-06 21:35:09
+@@ -1279,8 +1279,38 @@
+       const bool MemoryFault = (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Exception->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION ||
+                                 Exception->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
+                                Exception->NumberParameters >= 2;
+-      if (MemoryFault && Exception->ExceptionInformation[1] - RIP < 15 && Thread->CurrentFrame->State.rip == RIP &&
+-          IsEmulatorStackAddress(CPUArea, reinterpret_cast<uint64_t>(__builtin_frame_address(0)))) {
++      const uint64_t FaultAt = MemoryFault ? Exception->ExceptionInformation[1] : 0;
++      // The thread's state is the one stored before the translation was asked for (the dispatcher and the block
++      // linker both store the registers first); the linker does not store the address the thread goes to, so it is
++      // set here.
++      const bool CanRestart = MemoryFault && IsEmulatorStackAddress(CPUArea, reinterpret_cast<uint64_t>(__builtin_frame_address(0)));
++      if (CanRestart) {
++        Thread->CurrentFrame->State.rip = RIP;
++      }
++      if (CanRestart && FaultAt > RIP && FaultAt - RIP < 0x20000 && Thread->MGTDecodeEnd != FaultAt) {
++        // The code after the first instruction could not be read (the block runs into a page that is closed, or that
++        // another thread closed just now). On Windows nothing happens until the thread gets there. The translation
++        // starts again from the thread's stored state and ends its block before that address; the instruction there
++        // then starts a block of its own, and the case above raises its exception if the page is still closed.
++        // A guard page's exception was used up by the read: the guard is put back so the program gets it there.
++        FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::DecodeFaults);
++        if (Exception->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) {
++          MEMORY_BASIC_INFORMATION Info {};
++          if (!NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(FaultAt), MemoryBasicInformation, &Info, sizeof(Info), nullptr) &&
++              !(Info.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
++            void* TmpAddress = reinterpret_cast<void*>(FaultAt & ~0xfffULL);
++            SIZE_T TmpSize = 0x1000;
++            ULONG TmpProt {};
++            NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Info.Protect | PAGE_GUARD, &TmpProt);
++          }
++        }
++        Thread->MGTDecodeEnd = FaultAt;
++        *NativeContext = Exception::StoreStateToPackedECContext(Thread, NativeContext->Fpcr, NativeContext->Fpsr);
++        CPUArea.Area->InSimulation = 0;
++        return true;
++      }
++      if (CanRestart && FaultAt == RIP) {
++        Thread->MGTDecodeEnd = 0;
+         FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::FetchFaults);
+         Exception->ExceptionInformation[0] = 8;
+         Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException = false;

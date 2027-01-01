@@ -1,0 +1,79 @@
+Subject: [PATCH] wine: On a virtual desktop the picture's scale is the window's own.
+
+content_rect divides the program's screen width by the width of the Mac's display, which is right as long as the
+screen is that display. On a Wine virtual desktop the screen is a window on the Mac: a screen of 1280 on a display
+of 2560 gave a picture twice as large as its window, cut off at the edges. The Windows side now says so (no screen
+width), and the scale is taken from the window: 1, or 2 where Wine counts in a Retina display's pixels.
+---
+--- a/src/wine/include/wmgl_wine.h
++++ b/src/wine/include/wmgl_wine.h
+@@ -69,7 +69,7 @@
+      * smaller than its client area (upscalegl.c; 0: the client area's). */
+     INT render_width, render_height;
+     INT top_level_width, top_level_height;
+-    UINT screen_width;  /* the primary screen's width */
++    UINT screen_width;  /* the primary screen's width; 0 on a virtual desktop */
+     INT clip_x, clip_y, clip_width, clip_height;  /* the part of it its ancestors show, likewise */
+     BOOL visible;
+     /* Its visible child windows without a drawable of their own, likewise:
+--- a/src/wine/pe/winemetalgl.c
++++ b/src/wine/pe/winemetalgl.c
+@@ -498,6 +498,19 @@
+     return found;
+ }
+ 
++/* On a Wine virtual desktop the program's screen is a window on the Mac. */
++static BOOL on_virtual_desktop(void)
++{
++    static int virtual_desktop = -1;
++    USEROBJECTFLAGS flags = {0};
++
++    if (virtual_desktop < 0)
++        virtual_desktop = GetUserObjectInformationW( GetThreadDesktop( GetCurrentThreadId() ), UOI_FLAGS, &flags,
++                                                     sizeof(flags), NULL ) &&
++                          (flags.dwFlags & 0x80000000);  /* DF_WINE_VIRTUAL_DESKTOP */
++    return virtual_desktop;
++}
++
+ /* Where a window is (wmgl_window_placement), in pixels no DPI awareness
+  * has scaled; `gone`, a child window going away, makes no hole. */
+ static void hwnd_placement( HWND hwnd, HWND gone, struct wmgl_window_placement *placement )
+@@ -531,7 +544,7 @@
+                            &placement->render_height );
+     placement->top_level_width = around.right;
+     placement->top_level_height = around.bottom;
+-    placement->screen_width = GetSystemMetrics( SM_CXSCREEN );
++    placement->screen_width = on_virtual_desktop() ? 0 : GetSystemMetrics( SM_CXSCREEN );
+     placement->clip_x = clip.left;
+     placement->clip_y = clip.top;
+     placement->clip_width = clip.right - clip.left;
+--- a/src/wine/unix/unix_window.m
++++ b/src/wine/unix/unix_window.m
+@@ -119,6 +119,18 @@
+     if (display && CGDisplayIsOnline( display ) && CGDisplayMirrorsDisplay( display ) == kCGNullDirectDisplay)
+         return CGDisplayBounds( display ).size.width;
+     return NSScreen.screens.firstObject.frame.size.width;
++}
++
++/* How many of the program's pixels make one point of the Mac: from the screen,
++ * which covers the display. On a virtual desktop (no screen width) the screen
++ * is a window itself, never stretched: 1, or 2 where Wine counts in the
++ * pixels of a Retina display; the window's own widths tell which. */
++static CGFloat pixels_per_point( NSView *content, const struct wmgl_placement *placement )
++{
++    CGFloat width = content.bounds.size.width;
++
++    if (placement->screen_width) return placement->screen_width / primary_screen_width();
++    return width > 0 && placement->top_level_width > width * 1.5 ? 2.0 : 1.0;
+ }
+ 
+ /* A rectangle of the top-level window's client area in the content view,
+@@ -128,7 +140,7 @@
+ static NSRect content_rect( NSView *content, const struct wmgl_placement *placement, int x, int y, int width,
+                             int height )
+ {
+-    CGFloat scale = placement->screen_width ? placement->screen_width / primary_screen_width() : 1.0;
++    CGFloat scale = pixels_per_point( content, placement );
+     CGFloat border, above;
+     NSRect rect;
+ 

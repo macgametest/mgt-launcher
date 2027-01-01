@@ -1,0 +1,46 @@
+{
+  "id": "wolfenstein2",
+  "name": "Wolfenstein II: The New Colossus",
+  "order": 2,
+  "engineProfile": "wolfenstein2",
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1847884051",
+      "catalogId": "1320703337",
+      "url": "https://www.gog.com/game/wolfenstein_ii_the_new_colossus"
+    }
+  ],
+  "exeNames": [
+    "NewColossus_x64vk.exe"
+  ],
+  "defaultDriver": "kiln",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "saveHints": [
+    "Saved Games/MachineGames/Wolfenstein II The New Colossus"
+  ],
+  "status": "tested",
+  "note": "Runs directly from Vulkan to Metal on MGT Kiln.",
+  "checkedByDefault": false,
+  "argPresets": [
+    {
+      "title": "Skip intro",
+      "args": "+com_skipBootSequence 1"
+    },
+    {
+      "title": "Developer mode",
+      "args": "+devMode_enable 1"
+    }
+  ],
+  "extras": [],
+  "testedResults": [
+    {
+      "backend": "kiln",
+      "result": "Tested"
+    }
+  ],
+  "releaseGraphics": [
+    "kiln"
+  ]
+}

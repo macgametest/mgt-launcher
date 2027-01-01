@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Thu, 3 Dec 2026 19:25:00 +0300
+Subject: [PATCH] inline units: test a store's address before the byte check
+
+A unit on an inline page (HB_FEX_SMC_INLINE) checked the bytes of the rest of its block after every instruction that
+stored to memory, stack stores included. A long block with many stores then cost many times its own work: one block
+of 200 instructions with a store after every other one ran 60 times slower than from a write-protected page, 1000 and
+3000 instructions about 15 times. A protected game whose code is made of such blocks did not start with the built-in
+settings and started with inline pages off.
+
+After an instruction with exactly one store whose address is one value (StoreMem, StoreMemTSO, Push, the atomic swap,
+fetch and compare-and-swap kinds; same IR block, 64-bit code) the unit now compares the store's range with the bytes
+still to run: two differences and their signs, so NZCV keeps the guest's flags. Outside them nothing can have changed
+and nothing is checked. Inside them the unit's entry is removed and the thread goes on at the next instruction
+through the dispatcher. Every other kind of store keeps the byte check. The block-start check is unchanged.
+
+The same blocks afterwards: 4 times (200 instructions) and about 2 times (1000, 3000). Results unchanged in a
+differential test of generated routines (long blocks, flags across the checks, x87, MMX, SSE, locked and string
+instructions, code that patches its own next instructions, pages that turn inline while a block runs).
+---
+ FEXCore/Scripts/json_ir_generator.py       |  9 ++-
+ FEXCore/Source/Interface/Core/Core.cpp     | 71 +++++++++++++-----
+ FEXCore/Source/Interface/IR/IREmitter.h    | 55 ++++++++++++++
+ 3 files changed, 115 insertions(+), 20 deletions(-)
+
+diff -ruN a/FEXCore/Scripts/json_ir_generator.py b/FEXCore/Scripts/json_ir_generator.py
+--- a/FEXCore/Scripts/json_ir_generator.py
++++ b/FEXCore/Scripts/json_ir_generator.py
+@@ -643,8 +643,14 @@
+                       "\t\tauto Op = reinterpret_cast<T*>(DualListData.DataAllocate(Size));\n"
+                       "\t\tmemset(Op, 0, Size);\n"
+                       "\t\tOp->Header.Op = T2;\n"
++                      "\t\tconst uint64_t WritesBefore = GuestMemoryWrites;\n"
+                       "\t\tNoteGuestMemoryWrite(T2);\n"
+-                      "\t\treturn IRPair<T>{Op, CreateNode(&Op->Header)};\n"
++                      "\t\tconst auto Node = CreateNode(&Op->Header);\n"
++                      "\t\tif (GuestMemoryWrites != WritesBefore) {\n"
++                      "\t\t\tLastGuestWrite = Node;\n"
++                      "\t\t\tLastGuestWriteBlock = CurrentCodeBlock;\n"
++                      "\t\t}\n"
++                      "\t\treturn IRPair<T>{Op, Node};\n"
+                       "\t}\n\n")
+ 
+     output_file.write("\tIR::OpSize GetOpSize(const OrderedNode *Op) const {\n"
+diff -ruN a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -772,6 +772,8 @@
+       uint64_t BlockInstructionsLength {};
+       // Highball HB_FEX_SMC_INLINE: the previous instruction wrote guest memory, so the rest of the block is checked
+       bool HbCheckAfterWrite = false;
++      // That instruction made exactly one write
++      bool HbSingleWrite = false;
+       for (size_t i = 0; i < InstsInBlock; ++i) {
+         uint64_t InstAddress = Block.Entry + BlockInstructionsLength;
+         const FEXCore::X86Tables::X86InstInfo* TableInfo {nullptr};
+@@ -827,26 +829,9 @@
+           }
+         }
+ 
+-        // Emits a check that the CheckLength guest bytes at CheckAddress still match what was decoded; on a mismatch the
+-        // unit's entry is removed and the thread resumes at ResumeAddress through the dispatcher.
+-        auto EmitCodeCheck = [&](uint64_t CheckAddress, uint64_t CheckLength, uint64_t ResumeAddress) {
+-          auto ExistingCodePtr = reinterpret_cast<uint8_t*>(CheckAddress);
+-          auto CheckAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, CheckAddress - GuestRIP);
+-
+-          // The check describes the bytes this unit was translated from, not memory as it is now: another thread's
+-          // store between the decode and here would otherwise give a check that passes on the new bytes while the
+-          // translation runs the old ones (seen with a writer that patches an immediate in bursts).
+-          uint8_t DecodedSnapshot[256];
+-          const uint8_t* CheckBytes =
+-            Thread->FrontendDecoder->CopyDecodedBytes(CheckAddress, CheckLength, DecodedSnapshot) ? DecodedSnapshot : ExistingCodePtr;
+-          auto Value = FEXCore::Utils::crc32(CheckBytes, CheckLength);
+-          auto CRC = WantsDiskCachePatching ?
+-                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, CheckLength) :
+-                       Thread->OpDispatcher->Constant(Value);
+-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, CheckAddressReg, CheckLength);
+-
+-          auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
+-
++        // Ends the current block with the given conditional jump: taken, the unit's entry is removed and the thread
++        // resumes at ResumeAddress through the dispatcher; not taken, the instructions go on in a new block.
++        auto EmitChangedExit = [&](auto InvalidateCodeCond, uint64_t ResumeAddress) {
+           auto CurrentBlock = Thread->OpDispatcher->GetCurrentBlock();
+           // MetalSharp: place the block after the current one rather than at the end, which walks every block
+           // created so far: with a check per instruction that made a large block quadratic to compile.
+@@ -869,6 +854,27 @@
+           Thread->OpDispatcher->StartNewBlock();
+         };
+ 
++        // Emits a check that the CheckLength guest bytes at CheckAddress still match what was decoded; on a mismatch the
++        // unit's entry is removed and the thread resumes at ResumeAddress through the dispatcher.
++        auto EmitCodeCheck = [&](uint64_t CheckAddress, uint64_t CheckLength, uint64_t ResumeAddress) {
++          auto ExistingCodePtr = reinterpret_cast<uint8_t*>(CheckAddress);
++          auto CheckAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, CheckAddress - GuestRIP);
++
++          // The check describes the bytes this unit was translated from, not memory as it is now: another thread's
++          // store between the decode and here would otherwise give a check that passes on the new bytes while the
++          // translation runs the old ones (seen with a writer that patches an immediate in bursts).
++          uint8_t DecodedSnapshot[256];
++          const uint8_t* CheckBytes =
++            Thread->FrontendDecoder->CopyDecodedBytes(CheckAddress, CheckLength, DecodedSnapshot) ? DecodedSnapshot : ExistingCodePtr;
++          auto Value = FEXCore::Utils::crc32(CheckBytes, CheckLength);
++          auto CRC = WantsDiskCachePatching ?
++                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, CheckLength) :
++                       Thread->OpDispatcher->Constant(Value);
++          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, CheckAddressReg, CheckLength);
++
++          EmitChangedExit(Thread->OpDispatcher->CondJump(CodeChanged), ResumeAddress);
++        };
++
+         if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
+           EmitCodeCheck(InstAddress, DecodedInfo->InstSize, InstAddress);
+         } else if (HbInlineUnit && i == 0) {
+@@ -897,9 +903,32 @@
+           for (uint64_t k = i; k < InstsInBlock && Block.DecodedInstructions[k].InstSize; ++k) {
+             RestBytes += Block.DecodedInstructions[k].InstSize;
+           }
+-          for (uint64_t Offset = 0; Offset < RestBytes; Offset += 255) {
+-            EmitCodeCheck(InstAddress + Offset, std::min<uint64_t>(255, RestBytes - Offset), InstAddress);
++          // Most stores go nowhere near the block (the stack, data), and checking the bytes after each made a long
++          // block with many stores cost many times its own work (a block of 200 instructions with a store after every
++          // other one: 60 times; a protected game whose code has that shape did not start). So a store whose address
++          // is one value is first compared with the bytes still to run: outside them nothing can have changed; inside
++          // them the unit's entry is removed and the thread goes on at the next instruction through the dispatcher,
++          // which translates what is there now. The differences' signs are the test (exact for user addresses), so the
++          // guest's flags in NZCV stay as they are. Every other kind of store keeps the check of the bytes.
++          IR::Ref StoreAddress {};
++          uint64_t StoreBytes {};
++          if (HbSingleWrite && RestBytes && GPRSize == IR::OpSize::i64Bit &&
++              Thread->OpDispatcher->LastGuestWriteBlock == Thread->OpDispatcher->GetCurrentBlock()) {
++            StoreAddress = Thread->OpDispatcher->LastGuestWriteAddress(&StoreBytes);
+           }
++          if (StoreAddress) {
++            auto& D = Thread->OpDispatcher;
++            auto End = D->_EntrypointOffset(GPRSize, InstAddress + RestBytes - GuestRIP);
++            auto BeforeEnd = D->_Sub(IR::OpSize::i64Bit, StoreAddress, End); // negative: it starts before the end
++            auto Low = D->_EntrypointOffset(GPRSize, InstAddress - StoreBytes - GuestRIP);
++            auto AfterStart = D->_Sub(IR::OpSize::i64Bit, Low, StoreAddress); // negative: it ends after the start
++            auto Inside = D->_And(IR::OpSize::i64Bit, BeforeEnd, AfterStart);
++            EmitChangedExit(D->CondJumpBit(Inside, 63, true), InstAddress);
++          } else {
++            for (uint64_t Offset = 0; Offset < RestBytes; Offset += 255) {
++              EmitCodeCheck(InstAddress + Offset, std::min<uint64_t>(255, RestBytes - Offset), InstAddress);
++            }
++          }
+         }
+         HbCheckAfterWrite = false;
+ 
+@@ -925,6 +954,7 @@
+           const uint64_t HbWritesBefore = Thread->OpDispatcher->GuestMemoryWrites;
+           std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
+           HbCheckAfterWrite = HbInlineUnit && Thread->OpDispatcher->GuestMemoryWrites != HbWritesBefore;
++          HbSingleWrite = Thread->OpDispatcher->GuestMemoryWrites == HbWritesBefore + 1;
+           if (Thread->OpDispatcher->HadDecodeFailure()) {
+             HadDispatchError = true;
+           } else {
+diff -ruN a/FEXCore/Source/Interface/IR/IREmitter.h b/FEXCore/Source/Interface/IR/IREmitter.h
+--- a/FEXCore/Source/Interface/IR/IREmitter.h
++++ b/FEXCore/Source/Interface/IR/IREmitter.h
+@@ -84,6 +84,61 @@
+     }
+   }
+ 
++  // The last counted write and the block it is in (AllocateOp sets them), and the address it stores to with its size in
++  // bytes, for the kinds whose address is one value: so the check after a store can first ask whether the store reached
++  // the block's own bytes at all. nullptr for every other kind: those keep the full check.
++  Ref LastGuestWrite {};
++  Ref LastGuestWriteBlock {};
++  Ref LastGuestWriteAddress(uint64_t* Bytes) {
++    if (!LastGuestWrite) {
++      return nullptr;
++    }
++    const auto MemAddress = [this](OrderedNodeWrapper Addr, OrderedNodeWrapper Offset, MemOffsetType Type, uint8_t Scale) -> Ref {
++      Ref Base = UnwrapNode(Addr);
++      if (Offset.IsInvalid()) {
++        return Base;
++      }
++      const auto* OffsetOp = GetOpHeader(Offset);
++      if (OffsetOp->Op == OP_INLINECONSTANT) {
++        return _Add(OpSize::i64Bit, Base, _Constant(OffsetOp->C<IROp_InlineConstant>()->Constant));
++      }
++      if (Type != MemOffsetType::SXTX || (Scale != 1 && Scale != 2 && Scale != 4 && Scale != 8)) {
++        return nullptr;
++      }
++      Ref Index = UnwrapNode(Offset);
++      if (Scale != 1) {
++        Index = _Lshl(OpSize::i64Bit, Index, _Constant(Scale == 2 ? 1 : Scale == 4 ? 2 : 3));
++      }
++      return _Add(OpSize::i64Bit, Base, Index);
++    };
++    const auto* Header = LastGuestWrite->Op(DualListData.DataBegin());
++    *Bytes = IR::OpSizeToSize(Header->Size);
++    switch (Header->Op) {
++    case OP_STOREMEM: {
++      const auto Op = Header->C<IROp_StoreMem>();
++      return MemAddress(Op->Addr, Op->Offset, Op->OffsetType, Op->OffsetScale);
++    }
++    case OP_STOREMEMTSO: {
++      const auto Op = Header->C<IROp_StoreMemTSO>();
++      return MemAddress(Op->Addr, Op->Offset, Op->OffsetType, Op->OffsetScale);
++    }
++    case OP_PUSH:
++      // The op's value is the new stack pointer, which is where it stored
++      *Bytes = IR::OpSizeToSize(Header->C<IROp_Push>()->ValueSize);
++      return LastGuestWrite;
++    case OP_ATOMICSWAP: return UnwrapNode(Header->C<IROp_AtomicSwap>()->Addr);
++    case OP_ATOMICFETCHADD: return UnwrapNode(Header->C<IROp_AtomicFetchAdd>()->Addr);
++    case OP_ATOMICFETCHSUB: return UnwrapNode(Header->C<IROp_AtomicFetchSub>()->Addr);
++    case OP_ATOMICFETCHAND: return UnwrapNode(Header->C<IROp_AtomicFetchAnd>()->Addr);
++    case OP_ATOMICFETCHCLR: return UnwrapNode(Header->C<IROp_AtomicFetchCLR>()->Addr);
++    case OP_ATOMICFETCHOR: return UnwrapNode(Header->C<IROp_AtomicFetchOr>()->Addr);
++    case OP_ATOMICFETCHXOR: return UnwrapNode(Header->C<IROp_AtomicFetchXor>()->Addr);
++    case OP_ATOMICFETCHNEG: return UnwrapNode(Header->C<IROp_AtomicFetchNeg>()->Addr);
++    case OP_CAS: return UnwrapNode(Header->C<IROp_CAS>()->Addr);
++    default: return nullptr;
++    }
++  }
++
+   // These inlining helpers are used by IRDefines.inc so define first.
+   Ref InlineMem(OpSize Size, Ref Offset, MemOffsetType OffsetType, uint8_t& OffsetScale, bool TSO = false) {
+     uint64_t Imm {};

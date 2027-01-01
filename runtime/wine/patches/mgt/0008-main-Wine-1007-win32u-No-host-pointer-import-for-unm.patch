@@ -1,0 +1,48 @@
+From cefd1b0d07e2212db9ae0a78a1fccad0b454ecd2 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:04 +0300
+Subject: [PATCH 08/80] main Wine
+ 1007-win32u-No-host-pointer-import-for-unmapped-WOW64-Vulkan-memory
+
+Carried unchanged from our earlier Wine series, patch 1007-win32u-No-host-pointer-import-for-unmapped-WOW64-Vulkan-memory.patch.
+---
+ dlls/win32u/vulkan.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index da044147..89fba7c1 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -903,6 +903,7 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
+     struct vulkan_physical_device *physical_device = device->physical_device;
+     struct vulkan_instance *instance = device->physical_device->instance;
+     VkImportMemoryHostPointerInfoEXT host_pointer_info, *pointer_info = NULL;
++    const VkMemoryDedicatedAllocateInfo *dedicated_info = NULL;
+     VkExportMemoryWin32HandleInfoKHR export_win32 = {.dwAccess = GENERIC_ALL};
+     VkImportMemoryWin32HandleInfoKHR *import_win32 = NULL;
+     VkDeviceMemory host_device_memory = VK_NULL_HANDLE;
+@@ -941,7 +942,9 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
+             *next = (*next)->pNext; next = &prev;
+             break;
+         case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: break;
+-        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: break;
++        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
++            dedicated_info = (const VkMemoryDedicatedAllocateInfo *)*next;
++            break;
+         case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_TENSOR_ARM: break;
+         case VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO: break;
+         case VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT: break;
+@@ -951,7 +954,9 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
+ 
+     /* For host visible memory, we try to use VK_EXT_external_memory_host on wow64 to ensure that mapped pointer is 32-bit. */
+     mem_flags = physical_device->memory_properties.memoryTypes[alloc_info->memoryTypeIndex].propertyFlags;
+-    if (physical_device->external_memory_align && (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !pointer_info &&
++    /* A dedicated allocation for an image, or one without a resource (the launcher's DXVK marks its unmapped
++     * memory this way), is never mapped by the client. KosmicKrisp can't place textures in imported memory. */
++    if (physical_device->external_memory_align && (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !pointer_info && !(dedicated_info && !dedicated_info->buffer) &&
+         (res = allocate_external_host_memory( device, alloc_info, mem_flags, &host_pointer_info )))
+         return res;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

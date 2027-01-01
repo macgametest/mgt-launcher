@@ -1,0 +1,18 @@
+idtech-metal: eight queues (MGT)
+
+Kiln lists a second queue family, compute and transfer only, as NVIDIA's and AMD's drivers do: games and
+NVIDIA's Streamline look for one before they turn on async compute, DLSS or frame generation (DOOM: The Dark Ages:
+"Could not satisfy Vulkan queue requirements to enable Streamline features"). Its four queues are the renderer's
+queues 4-7, each an MTLCommandQueue as the first four are.
+
+--- a/src/render/rn.h	2026-12-10 22:38:54
++++ b/src/render/rn.h	2026-12-10 22:38:54
+@@ -44,7 +44,7 @@
+ 
+ // ---- the GPU (rn_device.m) ----
+ // one Metal device; the engine's VkInstance, VkPhysicalDevice and VkDevice are tokens for this
+-#define RN_QUEUES 4   // the engine's graphics, async compute and transfer queues: one MTLCommandQueue each
++#define RN_QUEUES 8   // the engine's graphics, async compute and transfer queues: one MTLCommandQueue each (MGT: 8, two families of 4)
+ typedef struct RnQueue { void *magic; void *mtl; uint32_t index; } RnQueue;   // magic: dispatchable objects' first word
+ typedef struct RnGpu {
+     void *magic;

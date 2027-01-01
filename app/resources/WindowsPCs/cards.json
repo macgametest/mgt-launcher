@@ -1,0 +1,49 @@
+{
+  "about": "Graphics cards a Windows PC can show to a game. Vendor and device ids and memory from Wine's own GPU table (dlls/wined3d/directx.c, wined3d_private.h) unless 'source' says otherwise; never guessed. 'level' is the real card's DirectX feature level (its architecture: Pascal and RDNA 1 12_1, Polaris 12_0, Turing and later, RDNA 2 and later, Arc 12_2), shown as a hint only, never applied. Driver versions are Windows' DriverVersion strings from the sources named; they are saved with a PC and reach the game once the runtime reports them (a later stage).",
+  "identity": {
+    "about": "What every place of a Windows setup says about the graphics card. 'default': the card of a game without a chosen one. 'makers': the driver that maker's cards show; a Windows PC can set another version. One fixed date. A card without 'subsystem' and 'revision' shows 0 for them. Starting values: they change by decision only, because a game takes a new value for a new card or driver.",
+    "default": "amd-rx6800xt",
+    "driverDate": "2026-11-01",
+    "makers": {
+      "1002": {"provider": "Advanced Micro Devices, Inc.", "driverVersion": "35.0.65535.65535", "direct3D9File": "aticfx32.dll"},
+      "10de": {"provider": "NVIDIA", "driverVersion": "35.0.19.9999", "direct3D9File": "nvd3dum.dll"},
+      "8086": {"provider": "Intel Corporation", "driverVersion": "35.0.65535.65535", "direct3D9File": "igdumdim32.dll"}
+    }
+  },
+  "driverVersions": {
+    "10de": [
+      {"version": "32.0.15.7628", "title": "576.28", "source": "DXVK dxgi_adapter.cpp (CheckInterfaceSupport comment)"},
+      {"version": "35.0.15.6094", "title": "560.94", "source": "Wine win32u sysparams.c (Wine's own NVIDIA value)"}
+    ],
+    "1002": [
+      {"version": "35.0.21025.1024", "title": "Wine's AMD value", "source": "Wine win32u sysparams.c"}
+    ],
+    "8086": [
+      {"version": "35.0.101.6314", "title": "Wine's Intel value", "source": "Wine win32u sysparams.c"}
+    ]
+  },
+  "cards": [
+    {"id": "mac", "name": "This Mac's GPU, shown as Apple's", "vendor": "106b", "keepsMacName": true, "source": "Shadow of War's profile (dxgi.customVendorId=106b)"},
+    {"id": "nvidia-rtx4090", "name": "NVIDIA GeForce RTX 4090", "vendor": "10de", "device": "2684", "memoryMB": 24576, "level": "12_2"},
+    {"id": "nvidia-rtx4080", "name": "NVIDIA GeForce RTX 4080", "vendor": "10de", "device": "2704", "memoryMB": 16384, "level": "12_2"},
+    {"id": "nvidia-rtx4070", "name": "NVIDIA GeForce RTX 4070", "vendor": "10de", "device": "2786", "memoryMB": 12288, "level": "12_2"},
+    {"id": "nvidia-rtx4060", "name": "NVIDIA GeForce RTX 4060", "vendor": "10de", "device": "2882", "memoryMB": 8192, "level": "12_2"},
+    {"id": "nvidia-rtx3090", "name": "NVIDIA GeForce RTX 3090", "vendor": "10de", "device": "2204", "memoryMB": 24576, "level": "12_2"},
+    {"id": "nvidia-rtx3080", "name": "NVIDIA GeForce RTX 3080", "vendor": "10de", "device": "2206", "memoryMB": 10240, "level": "12_2"},
+    {"id": "nvidia-rtx3070", "name": "NVIDIA GeForce RTX 3070", "vendor": "10de", "device": "2484", "memoryMB": 8192, "level": "12_2"},
+    {"id": "nvidia-rtx3060", "name": "NVIDIA GeForce RTX 3060", "vendor": "10de", "device": "2544", "memoryMB": 8192, "level": "12_2"},
+    {"id": "nvidia-rtx2080", "name": "NVIDIA GeForce RTX 2080", "vendor": "10de", "device": "1e87", "memoryMB": 8192, "level": "12_2"},
+    {"id": "nvidia-rtx2070", "name": "NVIDIA GeForce RTX 2070", "vendor": "10de", "device": "1f07", "memoryMB": 8192, "level": "12_2"},
+    {"id": "nvidia-rtx2060", "name": "NVIDIA GeForce RTX 2060", "vendor": "10de", "device": "1f08", "memoryMB": 6144, "level": "12_2"},
+    {"id": "nvidia-gtx1660ti", "name": "NVIDIA GeForce GTX 1660 Ti", "vendor": "10de", "device": "2182", "memoryMB": 6144, "level": "12_1"},
+    {"id": "nvidia-gtx1080", "name": "NVIDIA GeForce GTX 1080", "vendor": "10de", "device": "1b80", "memoryMB": 8192, "level": "12_1"},
+    {"id": "nvidia-gtx1070", "name": "NVIDIA GeForce GTX 1070", "vendor": "10de", "device": "1b81", "memoryMB": 8192, "level": "12_1"},
+    {"id": "nvidia-gtx1060", "name": "NVIDIA GeForce GTX 1060 6GB", "vendor": "10de", "device": "1c03", "memoryMB": 6144, "level": "12_1", "source": "ids and memory: Wine's table; name: Deathloop's profile"},
+    {"id": "amd-rx9060xt", "name": "AMD Radeon RX 9060 XT", "vendor": "1002", "device": "7590", "memoryMB": 16384, "level": "12_2"},
+    {"id": "amd-rx6800xt", "name": "AMD Radeon RX 6800 XT", "vendor": "1002", "device": "73bf", "memoryMB": 16384, "level": "12_2", "source": "ids and memory: Wine's table (Navi 21); name: Ubisoft Connect's profile"},
+    {"id": "amd-rx6700xt", "name": "AMD Radeon RX 6700 XT", "vendor": "1002", "device": "73df", "memoryMB": 12288, "level": "12_2"},
+    {"id": "amd-rx5700xt", "name": "AMD Radeon RX 5700 XT", "vendor": "1002", "device": "731f", "memoryMB": 8192, "level": "12_1", "source": "ids and memory: Wine's table (Navi 10, 'Radeon RX 5700 / 5700 XT')"},
+    {"id": "amd-rx480", "name": "Radeon (TM) RX 480 Graphics", "vendor": "1002", "device": "67df", "memoryMB": 4096, "level": "12_0"},
+    {"id": "intel-arc-a750", "name": "Intel(R) Arc(TM) A750 Graphics", "vendor": "8086", "device": "56a1", "memoryMB": 8192, "level": "12_2", "source": "ids and name: this project's former MGT_GROUP_GPU_INTEL_ARC; memory: set with it"}
+  ]
+}

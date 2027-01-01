@@ -1,0 +1,23 @@
+Subject: base/0006-0024-ntdll-arm64-macos-4k-pages-initial-process.patch
+
+base/0006-0024-ntdll-arm64-macos-4k-pages-initial-process.patch
+reworked: still needed (11.23 does not restart the first program); the same off switch as preloader_exec; no weak-link test (11.23 needs the function anyway)
+---
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 8eb1491081caed82fca3e76bf1484a0235495705..c2f7be76c56b38c5946c67d701f5b8d567534240 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1994,6 +1994,13 @@ static int pre_exec(void)
+         setenv( "DYLD_LIBRARY_PATH", path, 1 );
+         return 1;
+     }
++#if defined(__aarch64__)
++    /* Highball: a process started by a shell or a launcher does not pass through exec_wineloader, so the 4 KB page
++     * exec in preloader_exec only ever ran for child processes and the main program kept the host's 16 KB pages
++     * (11.23 too). Exec when this process still has 16 KB pages; the spawned image runs with 4 KB and takes the
++     * no-exec path. MGT_NO_4K_PAGES=1 (or HB_NO_4K_PAGES=1) keeps the host's pages, as in preloader_exec. */
++    if (getpagesize() != 4096 && !getenv( "MGT_NO_4K_PAGES" ) && !getenv( "HB_NO_4K_PAGES" )) return 1;
++#endif
+ #ifdef HAVE_WINE_PRELOADER
+     return 1;
+ #else

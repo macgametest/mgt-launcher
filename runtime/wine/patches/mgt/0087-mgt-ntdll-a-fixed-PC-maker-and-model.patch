@@ -1,0 +1,42 @@
+From e8e7ffb90ad9bac647c236e7b2ad8588bf62c00d Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 30 Nov 2026 20:08:05 +0300
+Subject: [PATCH 87/87] mgt: ntdll: a fixed PC maker and model
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/system.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 6ecb0f1..7a1fd93 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -2540,7 +2540,8 @@ static struct smbios_prologue *create_smbios_data(void)
+     struct smbios_buffer buf = { 0 };
+     struct smbios_prologue *ret;
+ 
+-    ret = get_smbios_from_iokit();
++    /* MGT: with a maker and model from the launcher, always the tables made here */
++    ret = getenv( "WINE_MGT_SYSTEM_MODEL" ) ? NULL : get_smbios_from_iokit();
+     if (ret)
+     {
+         /* wineboot requires SMBIOS 2.5 or higher tables. */
+@@ -2587,12 +2588,15 @@ static struct smbios_prologue *create_smbios_data(void)
+ 
+     IOObjectRelease(platform_expert);
+ 
+-    /* MGT Launcher: a serial number and system UUID of the launcher's own (the same on every Mac) instead of this
+-     * Mac's, when it sets them; maker and model stay this Mac's. */
++    /* MGT Launcher: a serial number, system UUID, maker and model of the launcher's own (the same on every Mac)
++     * instead of this Mac's, when it sets them. */
+     {
+         const char *mgt_serial = getenv( "WINE_MGT_SYSTEM_SERIAL" ), *mgt_uuid = getenv( "WINE_MGT_SYSTEM_UUID" );
++        const char *mgt_maker = getenv( "WINE_MGT_SYSTEM_MAKER" ), *mgt_model = getenv( "WINE_MGT_SYSTEM_MODEL" );
+         unsigned int d1, d2, d3, b[8];
+ 
++        if (mgt_maker && *mgt_maker) snprintf( manufacturer, sizeof(manufacturer), "%s", mgt_maker );
++        if (mgt_model && *mgt_model) snprintf( model, sizeof(model), "%s", mgt_model );
+         if (mgt_serial && *mgt_serial) snprintf( serial_number, sizeof(serial_number), "%s", mgt_serial );
+         if (mgt_uuid && sscanf( mgt_uuid, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x", &d1, &d2, &d3, &b[0], &b[1], &b[2],
+                                 &b[3], &b[4], &b[5], &b[6], &b[7] ) == 11)

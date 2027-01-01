@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stops a commit that names anyone but the project: author and committer must be the name below, and the only
+# co-author allowed is Claude with its one address. It never prints the name it found.
+ME='MacGameTest <contact@macgametest.com>'
+bad=0
+for who in AUTHOR COMMITTER; do
+  ident="$(git var "GIT_${who}_IDENT" 2>/dev/null | sed 's/ [0-9][0-9]* [-+][0-9][0-9]*$//')"
+  [ "$ident" = "$ME" ] || { echo "Not committed: the ${who} is not $ME (run .githooks/setup.sh)." >&2; bad=1; }
+done
+others="$(sed '/^# -* >8 -*/,$d' "$1" | grep -iE '^[[:space:]]*co-authored-by[[:space:]]*:' \
+  | grep -cviE '^co-authored-by: Claude( [a-z0-9. -]+)? <noreply@anthropic\.com>[[:space:]]*$')"
+[ "${others:-0}" = 0 ] || { echo "Not committed: the message names $others co-author(s) other than Claude. Nobody is added without permission." >&2; bad=1; }
+exit $bad

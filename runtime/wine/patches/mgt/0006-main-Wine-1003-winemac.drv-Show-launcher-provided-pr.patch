@@ -1,0 +1,89 @@
+From 073df7347065fa344ad27364e5524686743940c3 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:04 +0300
+Subject: [PATCH 06/80] main Wine
+ 1003-winemac.drv-Show-launcher-provided-process-names
+
+Carried unchanged from our earlier Wine series, patch 1003-winemac.drv-Show-launcher-provided-process-names.patch.
+---
+ dlls/winemac.drv/cocoa_app.m | 50 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 37f7c85d..4813c8fa 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -25,6 +25,7 @@
+ #import "cocoa_cursorclipping.h"
+ #import "cocoa_event.h"
+ #import "cocoa_window.h"
++#include <dlfcn.h>
+ 
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+@@ -221,6 +222,50 @@ - (void) dealloc
+         [super dealloc];
+     }
+ 
++    /* With WINE_APP_NAME set (by a launcher), the process is shown as "<WINE_APP_NAME>.<name>" in the
++     * menu bar, Dock, Cmd-Tab, Force Quit and Activity Monitor instead of the loader bundle's name. <name>
++     * is WINE_PROCESS_NAME, else the Windows program name. The LaunchServices call is private API, looked
++     * up at run time; without it only the menu shows the name. Returns nil when WINE_APP_NAME is unset. */
++    static NSString* launcher_display_name(void)
++    {
++        const char *app = getenv("WINE_APP_NAME"), *process = getenv("WINE_PROCESS_NAME");
++        NSString* name;
++
++        if (!app || !*app) return nil;
++        if (process && *process)
++            name = [NSString stringWithUTF8String:process];
++        else
++        {
++            /* argv[0] is the Windows path, e.g. "C:\\Games\\DOOM\\DOOMx64vk.exe". */
++            NSString* path = [[[NSProcessInfo processInfo] arguments] firstObject];
++            name = [[[path componentsSeparatedByString:@"\\"] lastObject] lastPathComponent];
++            if ([[[name pathExtension] lowercaseString] isEqualToString:@"exe"])
++                name = [name stringByDeletingPathExtension];
++        }
++        if (![name length]) return nil;
++        return [NSString stringWithFormat:@"%s.%@", app, name];
++    }
++
++    static void set_launch_services_display_name(NSString* name)
++    {
++        typedef CFTypeRef (*get_asn_func)(void);
++        typedef OSStatus (*set_item_func)(int, CFTypeRef, CFStringRef, CFStringRef, CFDictionaryRef*);
++        void* ls = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY | RTLD_LOCAL);
++        get_asn_func get_asn;
++        set_item_func set_item;
++        CFStringRef* display_name_key;
++        CFTypeRef asn;
++
++        if (!ls) return;
++        get_asn = (get_asn_func)dlsym(ls, "_LSGetCurrentApplicationASN");
++        set_item = (set_item_func)dlsym(ls, "_LSSetApplicationInformationItem");
++        display_name_key = (CFStringRef*)dlsym(ls, "_kLSDisplayNameKey");
++        if (!get_asn || !set_item || !display_name_key || !*display_name_key) return;
++        if (!(asn = get_asn())) return;
++        /* -2 is the default LaunchServices session. */
++        set_item(-2, asn, *display_name_key, (CFStringRef)name, NULL);
++    }
++
+     - (void) transformProcessToForeground:(BOOL)activateIfTransformed
+     {
+         if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular)
+@@ -247,6 +292,11 @@ - (void) transformProcessToForeground:(BOOL)activateIfTransformed
+             // Application menu
+             submenu = [[[NSMenu alloc] initWithTitle:WineLocalizedString(STRING_MENU_WINE)] autorelease];
+             bundleName = [[NSBundle mainBundle] objectForInfoDictionaryKey:(NSString*)kCFBundleNameKey];
++            if ((title = launcher_display_name()))
++            {
++                bundleName = title;
++                set_launch_services_display_name(title);
++            }
+ 
+             if ([bundleName length])
+                 title = [NSString stringWithFormat:WineLocalizedString(STRING_MENU_ITEM_HIDE_APPNAME), bundleName];
+-- 
+2.54.0 (Apple Git-157)
+

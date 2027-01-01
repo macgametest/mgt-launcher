@@ -1,0 +1,29 @@
+{
+  "id": "marvels-midnight-suns",
+  "name": "Marvel's Midnight Suns",
+  "order": 61,
+  "stores": [
+    {
+      "store": "epic",
+      "id": "49550aa9fcd74552ae07c4e9f2c262fe"
+    }
+  ],
+  "exeNames": [
+    "MidnightSuns.exe"
+  ],
+  "folderNames": [
+    "midnightsuns"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "-dx12",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit, with DirectX 12 (-dx12) and DLSS. It runs on FEX; on CrossArchitecture it stops before a new game.",
+  "shortNote": "DirectX 12, with DLSS. On FEX: CrossArchitecture stops before a new game.",
+  "checkedByDefault": false
+}

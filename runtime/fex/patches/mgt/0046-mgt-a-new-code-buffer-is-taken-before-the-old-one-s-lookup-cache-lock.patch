@@ -1,0 +1,48 @@
+Subject: mgt: a new code buffer is taken before the old one's lookup cache lock
+
+ClearCache took the old code buffer's lookup cache lock and then allocated the new buffer, which adds it to the
+context's code buffer list under CodeBufferListLock. An invalidation (a write fault or a protection change on code)
+takes the two in the other order: the list lock, then each buffer's lookup cache lock. Upstream reaches ClearCache
+only when a code buffer is full; with debug registers (base 0017, mgt 0000) a thread reaches it each time its
+breakpoints go from cleared to armed. A program whose thread arms and clears breakpoints every few milliseconds while
+another thread rewrites code met both orders at once: the two threads waited for good and every translating thread
+behind them (Microsoft Flight Simulator 2020 froze while loading).
+
+The new buffer is now allocated first, and a thread that already has a code buffer of its own keeps it when its
+breakpoints are armed again (its lookup cache is cleared, as when they change).
+
+Test: a program in which one thread arms and clears DR0 each round while three others
+rewrite and re-protect the code they run: hung within a second before, runs after.
+---
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -328,8 +328,10 @@
+   // Blocks compiled with the previous breakpoints are stale. Compiled code is shared between threads, so a thread
+   // with breakpoints moves to a code buffer of its own: no other thread runs its instrumented blocks and it runs
+   // no block compiled without them. It keeps that buffer afterwards (going back would start a new shared
+-  // generation and flush every thread's cache).
+-  if (Breakpoints.Active() && !WasActive) {
++  // generation and flush every thread's cache). A thread already on a buffer of its own clears that buffer's lookup
++  // cache and keeps it: a program that arms and clears its breakpoints every few milliseconds took a new code buffer
++  // each time.
++  if (Breakpoints.Active() && !WasActive && !Thread->CPUBackend->IsPrivateCodeBuffer()) {
+     Thread->CPUBackend->SetPrivateCodeBuffer(true);
+     ClearCodeCache(Thread, true);
+   } else {
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -706,9 +706,13 @@
+ void Arm64JITCore::ClearCache() {
+   // NOTE: Holding on to the reference here is required to ensure validity of the WriteLock mutex
+   auto PrevCodeBuffer = CurrentCodeBuffer;
+-  auto lk = PrevCodeBuffer->LookupCache->AcquireWriteLock();
+ 
++  // The new buffer first. Allocating it adds it to the context's code buffer list under CodeBufferListLock; an
++  // invalidation holds that lock while it takes each buffer's lookup cache lock. Taking the list lock with the old
++  // buffer's lookup cache lock held was the other order: this thread and the invalidating one waited for good, and
++  // every thread that translates waited behind the invalidation's code lock.
+   auto CodeBuffer = AcquireNewSharedCodeBuffer();
++  auto lk = PrevCodeBuffer->LookupCache->AcquireWriteLock();
+   ThreadState->LookupCache->ChangeGuestToHostMapping(*PrevCodeBuffer, *CodeBuffer->LookupCache, lk);
+ }
+ 

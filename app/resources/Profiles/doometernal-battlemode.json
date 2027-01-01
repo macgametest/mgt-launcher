@@ -1,0 +1,39 @@
+{
+  "id": "doometernal-battlemode",
+  "name": "DOOM Eternal (BATTLEMODE - PC)",
+  "order": 56,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9P74BRFBXXC6"
+    }
+  ],
+  "exeNames": [
+    "DOOMEternalx64vk.exe"
+  ],
+  "programs": [],
+  "defaultDriver": "kiln",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "argPresets": [
+    {
+      "title": "Skip intro",
+      "args": "+com_skipIntroVideo 1"
+    },
+    {
+      "title": "Developer mode",
+      "args": "+devMode_enable 1"
+    }
+  ],
+  "extras": [],
+  "saveHints": [],
+  "releaseGraphics": [
+    "kiln"
+  ],
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "status": "untested",
+  "note": "DOOM Eternal's online mode, from the Xbox store: the same game and settings as DOOM Eternal, on MGT Kiln, with DLSS and ray tracing (ray tracing needs an M3 or later). If the game stays on a notice at its first start, start it once without internet.",
+  "shortNote": "MGT Kiln, with DLSS. Stays on a notice? Start it once without internet.",
+  "checkedByDefault": false
+}

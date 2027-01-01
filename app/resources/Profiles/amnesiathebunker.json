@@ -1,0 +1,55 @@
+{
+  "id": "amnesiathebunker",
+  "name": "Amnesia: The Bunker",
+  "order": 32,
+  "stores": [
+    {
+      "store": "epic",
+      "id": "44950011e7b544fc82c0a2e464b1afcd",
+      "namespace": "8c73bcc38bd4440f945d81ac7774b418"
+    }
+  ],
+  "exeNames": [
+    "AmnesiaTheBunker.exe"
+  ],
+  "defaultDriver": "winemetalgl",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "status": "tested",
+  "checkedByDefault": false,
+  "displayModeNote": "Window mode is set in the game's own settings file before each start; resolution in the game's options.",
+  "saveHints": [
+    "Documents/My Games/Amnesia The Bunker"
+  ],
+  "note": "OpenGL game; runs on WineMetalGL only. Needs the whole OpenGL extension list (WINEMETALGL_EXTENSIONS_LENGTH=0): WineMetalGL shortens it for this engine's old-style context and hides multi-bind, and the game then crashes after the main menu loads. Not needed once WineMetalGL keeps those extensions in the short list. If the first start opens larger than the screen, set the resolution in the game's options (seen with a display tool's HiDPI mode on).",
+  "folderNames": [
+    "AmnesiaTheBunker5Prcn"
+  ],
+  "environment": [
+    {
+      "name": "WINEMETALGL_EXTENSIONS_LENGTH",
+      "value": "0",
+      "whenDriver": "wined3d"
+    }
+  ],
+  "shortNote": "OpenGL; WineMetalGL only. Needs the whole OpenGL extension list.",
+  "testedResults": [
+    {
+      "backend": "wined3d",
+      "result": "Tested"
+    }
+  ],
+  "settingsFile": {
+    "path": "Documents/My Games/Amnesia The Bunker/Main/Default_user_settings.cfg",
+    "element": "Screen",
+    "modeAttribute": "FullScreen",
+    "modes": {
+      "windowed": "false",
+      "borderless": "borderless",
+      "fullscreen": "true"
+    },
+    "widthAttribute": "Width",
+    "heightAttribute": "Height"
+  }
+}

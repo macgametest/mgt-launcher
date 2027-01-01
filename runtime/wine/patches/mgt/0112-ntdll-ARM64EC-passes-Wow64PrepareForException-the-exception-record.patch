@@ -1,0 +1,25 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] ntdll: ARM64EC passes Wow64PrepareForException the exception
+ record where the dispatcher keeps it
+
+The ARM64EC KiUserExceptionDispatcher keeps the record after the xcontext (0x3b0 + 0x670 from its context) since
+the dispatcher got xstate support (fc0d79cf5b, Wine 11.22); its x64 half still passed 0x3b0 + 0x4d0, the size of a
+plain CONTEXT, so a Wow64PrepareForException hook got a pointer 0x1a0 bytes too low. Blizzard's protected loader
+(D2R, Diablo IV) hooks it and stops with an int3.
+---
+ dlls/ntdll/signal_x86_64.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/signal_x86_64.c b/dlls/ntdll/signal_x86_64.c
+index bef01f3..ab06cf8 100644
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -183,7 +183,7 @@ __ASM_GLOBAL_FUNC( "EXP+#KiUserExceptionDispatcher",
+                    "test %rax,%rax\n\t"
+                    "jz 1f\n\t"
+                    "subq $0x28,%rsp\n\t"
+-                   "leaq 0x30+0x3b0+0x4d0(%rsp),%rcx\n\t" /* rec */
++                   "leaq 0x30+0x3b0+0x670(%rsp),%rcx\n\t" /* rec: after the xcontext (0x670), as in signal_arm64ec.c */
+                    "leaq 0x30(%rsp),%rdx\n\t"             /* context */
+                    "call *%rax\n"
+                    "addq $0x28,%rsp\n"

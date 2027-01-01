@@ -1,0 +1,103 @@
+The ARM64 half of an ARM64X module has another CONTEXT than x64 and ARM64EC code.
+
+--- a/src/d3d12/d3d12_debug_crash.hpp
++++ b/src/d3d12/d3d12_debug_crash.hpp
+@@ -8,7 +8,20 @@
+ #include "util_string.hpp"
+ #include <atomic>
+ #include <windows.h>
++#if !defined(__aarch64__) && !defined(__arm64ec__)
+ #include <immintrin.h>
++#endif
++
++// MGT: the ARM64 half of an ARM64X build has another CONTEXT than x64 and ARM64EC code
++#if defined(__aarch64__) && !defined(__arm64ec__)
++#define MGT_CTX_PC Pc
++#define MGT_CTX_SP Sp
++#define MGT_CTX_FP Fp
++#else
++#define MGT_CTX_PC Rip
++#define MGT_CTX_SP Rsp
++#define MGT_CTX_FP Rbp
++#endif
+ 
+ namespace dxmt::debug_crash {
+ 
+@@ -43,7 +56,7 @@
+   auto rec = info->ExceptionRecord;
+   auto ctx = info->ContextRecord;
+   auto tib = (NT_TIB *)NtCurrentTeb();
+-  bool on_own_stack = ctx->Rsp >= (uintptr_t)tib->StackLimit && ctx->Rsp < (uintptr_t)tib->StackBase;
++  bool on_own_stack = ctx->MGT_CTX_SP >= (uintptr_t)tib->StackLimit && ctx->MGT_CTX_SP < (uintptr_t)tib->StackBase;
+   DWORD code = rec->ExceptionCode;
+   bool is_routine = code == 0x406D1388 || code == 0x40010006 || code == 0x4001000A;
+   if (is_routine && on_own_stack && routine.fetch_add(1) >= 4)
+@@ -57,20 +70,24 @@
+   r.thread = (DWORD)(uintptr_t)((void **)tib)[9]; // ClientId.UniqueThread
+   r.params = rec->NumberParameters;
+   r.address = (uint64_t)rec->ExceptionAddress;
+-  r.rip = ctx->Rip;
+-  r.rsp = ctx->Rsp;
+-  r.rbp = ctx->Rbp;
++  r.rip = ctx->MGT_CTX_PC;
++  r.rsp = ctx->MGT_CTX_SP;
++  r.rbp = ctx->MGT_CTX_FP;
+   r.stack_limit = (uint64_t)tib->StackLimit;
+   r.stack_base = (uint64_t)tib->StackBase;
+   for (unsigned i = 0; i < 4; i++)
+     r.info[i] = i < rec->NumberParameters ? rec->ExceptionInformation[i] : 0;
+   for (unsigned i = 0; i < 24; i++)
+-    r.stack_words[i] = ((const uint64_t *)ctx->Rsp)[i];
++    r.stack_words[i] = ((const uint64_t *)ctx->MGT_CTX_SP)[i];
+   recorded.store(index + 1);
+   if (!on_own_stack) {
+     // Give the logging thread time, without calling anything.
+     for (uint64_t spin = 0; spin < 4000000000ull && written.load() <= index; spin++)
++#if defined(__aarch64__) || defined(__arm64ec__)
++      __asm__ __volatile__("yield");
++#else
+       _mm_pause();
++#endif
+   }
+   return EXCEPTION_CONTINUE_SEARCH;
+ }
+--- a/src/d3d12/d3d12_debug_hitch.hpp
++++ b/src/d3d12/d3d12_debug_hitch.hpp
+@@ -20,6 +20,23 @@
+ #include <windows.h>
+ #include <tlhelp32.h>
+ 
++// MGT: the ARM64 half of an ARM64X build has another CONTEXT than x64 and ARM64EC code
++#if defined(__aarch64__) && !defined(__arm64ec__)
++#undef MGT_CTX_PC
++#undef MGT_CTX_SP
++#undef MGT_CTX_FP
++#define MGT_CTX_PC Pc
++#define MGT_CTX_SP Sp
++#define MGT_CTX_FP Fp
++#else
++#undef MGT_CTX_PC
++#undef MGT_CTX_SP
++#undef MGT_CTX_FP
++#define MGT_CTX_PC Rip
++#define MGT_CTX_SP Rsp
++#define MGT_CTX_FP Rbp
++#endif
++
+ namespace dxmt::debug_hitch {
+ 
+ constexpr uint64_t kHitchMs = 90;
+@@ -98,10 +115,10 @@
+     CONTEXT ctx{};
+     ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+     if (GetThreadContext(thread, &ctx)) {
+-      sample.rip = ctx.Rip;
++      sample.rip = ctx.MGT_CTX_PC;
+       SIZE_T read = 0;
+-      if (ReadProcessMemory(GetCurrentProcess(), (void *)ctx.Rsp, sample.words, sizeof(sample.words), &read) ||
+-          ReadProcessMemory(GetCurrentProcess(), (void *)ctx.Rsp, sample.words, sizeof(sample.words) / 8, &read))
++      if (ReadProcessMemory(GetCurrentProcess(), (void *)ctx.MGT_CTX_SP, sample.words, sizeof(sample.words), &read) ||
++          ReadProcessMemory(GetCurrentProcess(), (void *)ctx.MGT_CTX_SP, sample.words, sizeof(sample.words) / 8, &read))
+         sample.count = read / 8;
+       ok = true;
+     }

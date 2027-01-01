@@ -1,0 +1,16 @@
+; Exports of our d3d12.dll (sizes.c): D3DMetal's d3d12.dll (Game Porting Toolkit 4.0) names and numbers, in both views of
+; the ARM64X file. Programs may ask for an export by number: Ninja Gaiden 4 asks for 101.
+LIBRARY d3d12.dll
+EXPORTS
+GetBehaviorValue @100
+D3D12CreateDevice @101
+D3D12GetDebugInterface @102
+D3D12CoreCreateLayeredDevice @103
+D3D12CoreGetLayeredDeviceSize @104
+D3D12CoreRegisterLayers @105
+D3D12CreateRootSignatureDeserializer @106
+D3D12CreateVersionedRootSignatureDeserializer @107
+D3D12EnableExperimentalFeatures @108
+D3D12GetInterface @109
+D3D12SerializeRootSignature @110
+D3D12SerializeVersionedRootSignature @111

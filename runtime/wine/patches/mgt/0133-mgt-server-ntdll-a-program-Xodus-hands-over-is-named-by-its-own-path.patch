@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Sun, 20 Dec 2026 19:00:00 +0300
+Subject: [PATCH] mgt server, ntdll: a program Xodus hands over is named by its own path
+
+Since 0123 the decrypted program Xodus hands over as a descriptor is opened by name, and that name is the temporary
+copy's (...\T\.tmpXXXX\xodus-image-XXXXXX). The process list, the image name queries (QueryFullProcessImageName,
+NtQueryInformationProcess) and the mapped file name of the main image (MemoryMappedFilenameInformation) all gave it.
+On Windows they give the program's own path. Forza Horizon 6 builds the folder of its data files from the mapped file
+name, did not find them in the temporary folder and ended itself at once (it started before 0123, when the image had
+no name at all).
+
+A process whose main image is an entry of WINE_DLL_FILE_MAP now tells the server its own NT path (the PEB's
+ImagePathName) with init_process_done; the server names the process by it and answers the main image's mapped file
+name with it. 0123's open by name stays, so every process still maps the image at one address. Programs not handed
+over by Xodus send nothing and are named as before. MGT_XBOX_OWN_PATH=0 keeps the temporary name.
+
+Server protocol 990 (init_process_done carries the name): wineserver and ntdll.so change together.
+---
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 1c904a5a4e..4f84f5a7c9 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -42,6 +42,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <sys/types.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+@@ -79,6 +80,7 @@
+ #include "wine/debug.h"
+ #include "msync.h"
+ #include "unix_private.h"
++#include "locale_private.h"
+ #include "ddk/wdm.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(server);
+@@ -1817,6 +1819,49 @@ void server_init_process( struct thread_data *data )
+ }
+ 
+ 
++/* The NT name of the main image when Xodus handed it over through a descriptor (an entry "fd:\\??\\<path>" of
++ * WINE_DLL_FILE_MAP that names the program's own path), else NULL. The server then names the process after it, as
++ * Windows does, instead of after the descriptor's temporary file: in process lists, image name queries and the
++ * mapped file name of the main image. MGT_XBOX_OWN_PATH=0 keeps the descriptor's name. */
++static WCHAR *client_image_name( data_size_t *len )
++{
++    static const WCHAR ntprefixW[] = {'\\','?','?','\\'};
++    const char *off = getenv( "MGT_XBOX_OWN_PATH" ), *map = getenv( "WINE_DLL_FILE_MAP" );
++    const UNICODE_STRING *path;
++    const char *entry, *end, *sep;
++    unsigned int utf8_len;
++    char *utf8;
++    WCHAR *name;
++
++    if ((off && !strcmp( off, "0" )) || !map || !*map) return NULL;
++    if (!peb->ProcessParameters || !(path = &peb->ProcessParameters->ImagePathName)->Length) return NULL;
++    if (!(name = malloc( sizeof(ntprefixW) + path->Length ))) return NULL;
++    memcpy( name, ntprefixW, sizeof(ntprefixW) );
++    memcpy( name + ARRAY_SIZE(ntprefixW), path->Buffer, path->Length );
++    *len = sizeof(ntprefixW) + path->Length;
++    if (utf8_wcstombs_size( name, *len / sizeof(WCHAR), &utf8_len ) || !(utf8 = malloc( utf8_len + 1 )))
++    {
++        free( name );
++        return NULL;
++    }
++    utf8_wcstombs( utf8, utf8_len, &utf8_len, name, *len / sizeof(WCHAR) );
++    for (entry = map; *entry; entry = *end ? end + 1 : end)
++    {
++        if (!(end = strchr( entry, '|' ))) end = entry + strlen( entry );
++        if (!(sep = memchr( entry, ':', end - entry ))) continue;
++        if ((size_t)(end - sep - 1) == utf8_len && !strncasecmp( sep + 1, utf8, utf8_len ))
++        {
++            free( utf8 );
++            TRACE( "the process is named after its own path %s\n", debugstr_wn( name, *len / sizeof(WCHAR) ));
++            return name;
++        }
++    }
++    free( utf8 );
++    free( name );
++    return NULL;
++}
++
++
+ /***********************************************************************
+  *           server_init_process_done
+  */
+@@ -1826,6 +1871,8 @@ void server_init_process_done(void)
+     FILE_FS_DEVICE_INFORMATION info;
+     struct thread_data *data = get_thread_data();
+     TEB64 *teb64 = get_teb64( data->teb );
++    data_size_t image_len = 0;
++    WCHAR *image;
+ 
+     if (!get_device_info( initial_cwd, &info ) && (info.Characteristics & FILE_REMOVABLE_MEDIA))
+         chdir( "/" );
+@@ -1842,16 +1889,19 @@ void server_init_process_done(void)
+      * is sent by init_process_done */
+     signal_init_process( data->teb );
+     init_teb_data( data );
++    image = client_image_name( &image_len );
+ 
+     /* Signal the parent process to continue */
+     SERVER_START_REQ( init_process_done )
+     {
+         req->teb = wine_server_client_ptr( teb64 ? (void *)teb64 : (void *)data->teb );
+         req->peb = teb64 ? teb64->Peb : wine_server_client_ptr( peb );
++        if (image) wine_server_add_data( req, image, image_len );
+         status = wine_server_call( req );
+         data->suspend = reply->suspend;
+     }
+     SERVER_END_REQ;
++    free( image );
+ 
+     assert( !status );
+     signal_start_thread( main_image_info.TransferAddress, peb, data->teb );
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 3f73ef8b4f..f87fd92496 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1212,6 +1212,7 @@ struct init_process_done_request
+     char __pad_12[4];
+     client_ptr_t teb;
+     client_ptr_t peb;
++    /* VARARG(image,unicode_str); */
+ };
+ struct init_process_done_reply
+ {
+@@ -7283,6 +7284,6 @@ union generic_reply
+     struct alpc_create_port_reply alpc_create_port_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 994
++#define SERVER_PROTOCOL_VERSION 995
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/mapping.c b/server/mapping.c
+index 8d717ba028..bd19b8529c 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -1875,7 +1875,16 @@ DECL_HANDLER(get_mapping_filename)
+ 
+     if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_INFORMATION ))) return;
+ 
+-    if ((view = find_mapped_addr( process, req->addr )) && get_view_nt_name( view, &name ))
++    if ((view = find_mapped_addr( process, req->addr )) && process->image_from_client &&
++        (view->flags & SEC_IMAGE) && !(view->image.image_charact & IMAGE_FILE_DLL) &&
++        view->base == process->image_info.base)
++    {
++        /* the main image's file name is the one the process gave (see init_process_done) */
++        reply->len = process->imagelen;
++        if (process->imagelen > get_reply_max_size()) set_error( STATUS_BUFFER_OVERFLOW );
++        else set_reply_data( process->image, process->imagelen );
++    }
++    else if (view && get_view_nt_name( view, &name ))
+     {
+         reply->len = name.len;
+         if (name.len > get_reply_max_size()) set_error( STATUS_BUFFER_OVERFLOW );
+diff --git a/server/process.c b/server/process.c
+index 7d9881cb7d..2a31294adb 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -628,6 +628,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+     process->is_terminating  = 0;
+     process->imagelen        = 0;
+     process->image           = NULL;
++    process->image_from_client = 0;
+     process->job             = NULL;
+     process->console         = NULL;
+     process->startup_state   = STARTUP_IN_PROGRESS;
+@@ -1437,6 +1438,21 @@ DECL_HANDLER(init_process_done)
+     current->teb = req->teb;
+     process->peb = req->peb;
+ 
++    /* A main image handed over through a descriptor (Xodus) names the process after its own path, as on Windows,
++     * not after the descriptor's temporary file. Only the process itself can say so, and only before its start is
++     * done. */
++    if (get_req_data_size() && !(get_req_data_size() & (sizeof(WCHAR) - 1)))
++    {
++        WCHAR *image = memdup( get_req_data(), get_req_data_size() );
++        if (image)
++        {
++            free( process->image );
++            process->image = image;
++            process->imagelen = get_req_data_size();
++            process->image_from_client = 1;
++        }
++    }
++
+     process->start_time = current_time;
+ 
+     init_process_tracing( process );
+diff --git a/server/process.h b/server/process.h
+index df52f15e01..eb27667f11 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -76,6 +76,7 @@ struct process
+     struct console      *console;         /* console input */
+     enum startup_state   startup_state;   /* startup state */
+     struct startup_info *startup_info;    /* startup info while init is in progress */
++    int                  image_from_client; /* image (the name) was given by the process itself */
+     struct event        *idle_event;      /* event for input idle */
+     obj_handle_t         winstation;      /* main handle to process window station */
+     obj_handle_t         desktop;         /* handle to desktop to use for new threads */
+diff --git a/server/protocol.def b/server/protocol.def
+index 004a493d7a..f2ff8ca703 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1200,6 +1200,7 @@ typedef volatile struct
+ @REQ(init_process_done)
+     client_ptr_t teb;          /* TEB of new thread (in process address space) */
+     client_ptr_t peb;          /* PEB of new process (in process address space) */
++    VARARG(image,unicode_str); /* NT name the process gives its main image, or empty */
+ @REPLY
+     int          suspend;      /* is process suspended? */
+ @END
+diff --git a/server/request_trace.h b/server/request_trace.h
+index 830f93e222..6b639bce3c 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -132,6 +132,7 @@ static void dump_init_process_done_request( const struct init_process_done_reque
+ {
+     dump_uint64( " teb=", &req->teb );
+     dump_uint64( ", peb=", &req->peb );
++    dump_varargs_unicode_str( ", image=", cur_size );
+ }
+ 
+ static void dump_init_process_done_reply( const struct init_process_done_reply *req )

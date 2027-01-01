@@ -1,0 +1,206 @@
+A ray fills in only what a shader reads, and only for a shader that runs.
+
+--- a/src/airconv/airconv_ray.h
++++ b/src/airconv/airconv_ray.h
+@@ -26,10 +26,12 @@
+ };
+ 
+ /* A shader identifier: the slots of a hit group's closest hit, any hit and intersection shaders, 0 for none; any
+-   other shader is the first. In a shader table the local root arguments follow it. */
++   other shader is the first. In a shader table the local root arguments follow it. `object_space` has a bit for each
++   of the three that may read the ray in the object's space or the object's matrices: they are a tenth of a ray's cost. */
+ struct MGT_RAY_IDENTIFIER {
+   mgt_ray_dword function[3];
+-  mgt_ray_dword reserved[5];
++  mgt_ray_dword object_space;
++  mgt_ray_dword reserved[4];
+ };
+ 
+ /* D3D12_DISPATCH_RAYS_DESC as the kernel gets it */
+@@ -99,6 +101,7 @@
+   mgt_ray_dword kind; /* MGT_RAY_KIND, 0 for a function that is no ray tracing shader */
+   mgt_ray_dword payload_size;
+   mgt_ray_dword attribute_size;
++  mgt_ray_dword object_space; /* it may read the ray in the object's space or the object's matrices */
+   mgt_ray_dword imports;
+ };
+ 
+--- a/src/airconv/dxil_converter_rayshader.cpp
++++ b/src/airconv/dxil_converter_rayshader.cpp
+@@ -172,6 +172,12 @@
+   if (info->shader_model.stage != "lib")
+     return unsupported("dxil: the container is no library");
+   bool imports = any_of(**module, [](Function &function) { return IsImport(&function); });
++  // a library declares the operations its functions use; what an imported function uses is not known here
++  bool object_space = imports || any_of(**module, [](Function &function) {
++    auto name = function.getName();
++    return name.startswith("dx.op.objectToWorld") || name.startswith("dx.op.worldToObject") ||
++           name.startswith("dx.op.objectRay");
++  });
+   auto put = [&](uint32_t value) { out.write((const char *)&value, sizeof(value)); };
+   auto name = [&](StringRef text) {
+     put(text.size());
+@@ -188,6 +194,7 @@
+       record.payload_size = PropertyOf(*entry, EntryPropertyTag::RayPayloadSize);
+       record.attribute_size = PropertyOf(*entry, EntryPropertyTag::RayAttribSize);
+     }
++    record.object_space = object_space;
+     record.imports = needed.size();
+     out.write((const char *)&record, sizeof(record));
+     name(function->getName());
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -1082,6 +1082,8 @@
+       to.functions[index] = made;
+       to.kinds[index] = shader->second.info.kind;
+       to.identifier->function[index] = made->slot;
++      to.identifier->object_space &= ~(1u << index);
++      to.identifier->object_space |= uint32_t(shader->second.info.object_space != 0) << index;
+       return true;
+     };
+     for (auto &[name, shader] : shaders_) {
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -827,6 +827,16 @@
+ constant bool intersection_shaders =
+     !is_function_constant_defined(intersection_shaders_value) || intersection_shaders_value;
+ 
++// what every shader of a dispatch has in its context: the rest is of a ray, and set before a shader that may read it runs
++static void ray_share(thread MGTRayContext &c, thread const MGTRayContext &parent) {
++  c.shaders = parent.shaders;
++  c.dispatch = parent.dispatch;
++  c.root_arguments = parent.root_arguments;
++  c.static_samplers = parent.static_samplers;
++  for (uint i = 0; i < 3; i++)
++    c.index[i] = parent.index[i];
++}
++
+ static void ray_matrix(thread float *out, float4x3 m) {
+   for (uint row = 0; row < 3; row++)
+     for (uint column = 0; column < 4; column++)
+@@ -850,7 +860,8 @@
+ template <bool kSimple>
+ static void ray_trace(thread MGTRayContext &parent, thread MGT_RAY_TRACE &trace, thread void *payload) {
+   // the shaders of this ray have their own context: the caller's system values are its own ray's
+-  MGTRayContext c = parent;
++  MGTRayContext c;
++  ray_share(c, parent);
+   constant MGT_RAY_DISPATCH &dispatch = *c.dispatch;
+   c.payload = payload;
+   c.ray_flags = trace.flags;
+@@ -895,37 +906,46 @@
+     bool ended = false;
+     while (!ended && query.next()) {
+       auto record = hit_group(query.get_candidate_instance_id(), query.get_candidate_geometry_id());
++      bool triangle = query.get_candidate_intersection_type() == intersection_type::triangle;
++      if (!record->function[triangle ? 1 : 2]) {
++        // no shader decides: a triangle is a hit, a procedural primitive is none
++        if (triangle) {
++          query.commit_triangle_intersection();
++          ended = trace.flags & kRayFlagAcceptFirstHit;
++        }
++        continue;
++      }
+       c.instance_index = query.get_candidate_instance_id();
+       c.instance_id = query.get_candidate_user_instance_id();
+       c.geometry_index = query.get_candidate_geometry_id();
+       c.primitive_index = query.get_candidate_primitive_id();
+-      float3 origin = query.get_candidate_ray_origin(), direction = query.get_candidate_ray_direction();
+-      for (uint i = 0; i < 3; i++) {
+-        c.object_origin[i] = origin[i];
+-        c.object_direction[i] = direction[i];
++      if (record->object_space & (triangle ? 2 : 4)) {
++        float3 origin = query.get_candidate_ray_origin(), direction = query.get_candidate_ray_direction();
++        for (uint i = 0; i < 3; i++) {
++          c.object_origin[i] = origin[i];
++          c.object_direction[i] = direction[i];
++        }
++        ray_matrix(c.object_to_world, query.get_candidate_object_to_world_transform());
++        ray_matrix(c.world_to_object, query.get_candidate_world_to_object_transform());
+       }
+-      ray_matrix(c.object_to_world, query.get_candidate_object_to_world_transform());
+-      ray_matrix(c.world_to_object, query.get_candidate_world_to_object_transform());
+       // the ray's extent ends at the closest hit so far
+       float closest = query.get_committed_intersection_type() == intersection_type::none
+                           ? trace.tmax
+                           : query.get_committed_distance();
+       c.tcurrent = closest;
+-      if (query.get_candidate_intersection_type() == intersection_type::triangle) {
+-        // a triangle that is not opaque: its any hit shader decides, and without one it is a hit
+-        if (record->function[1]) {
+-          float2 candidate = query.get_candidate_triangle_barycentric_coord();
+-          c.tcurrent = query.get_candidate_triangle_distance();
+-          c.hit_kind = query.is_candidate_triangle_front_facing() ? kHitKindFront : kHitKindBack;
+-          c.verdict = MGT_RAY_VERDICT_ACCEPT;
+-          ray_shader(c, record, record->function[1], payload, &candidate);
+-          if (c.verdict == MGT_RAY_VERDICT_IGNORE)
+-            continue;
+-          ended = c.verdict == MGT_RAY_VERDICT_END_SEARCH;
+-        }
++      if (triangle) {
++        // a triangle that is not opaque: its any hit shader decides
++        float2 candidate = query.get_candidate_triangle_barycentric_coord();
++        c.tcurrent = query.get_candidate_triangle_distance();
++        c.hit_kind = query.is_candidate_triangle_front_facing() ? kHitKindFront : kHitKindBack;
++        c.verdict = MGT_RAY_VERDICT_ACCEPT;
++        ray_shader(c, record, record->function[1], payload, &candidate);
++        if (c.verdict == MGT_RAY_VERDICT_IGNORE)
++          continue;
++        ended = c.verdict == MGT_RAY_VERDICT_END_SEARCH;
+         query.commit_triangle_intersection();
+         ended |= bool(trace.flags & kRayFlagAcceptFirstHit);
+-      } else if (record->function[2]) {
++      } else {
+         // a procedural primitive: its intersection shader reports hits (mgt_ray_shader_report_hit)
+         c.any_hit = query.is_candidate_non_opaque_bounding_box() ? record->function[1] : 0;
+         c.ended = c.committed = 0;
+@@ -941,26 +961,31 @@
+     }
+     committed = query.get_committed_intersection_type();
+     if (committed != intersection_type::none) {
++      if (trace.flags & kRayFlagSkipClosestHit)
++        return;
+       auto record = hit_group(query.get_committed_instance_id(), query.get_committed_geometry_id());
++      if (!record->function[0])
++        return;
+       c.instance_index = query.get_committed_instance_id();
+       c.instance_id = query.get_committed_user_instance_id();
+       c.geometry_index = query.get_committed_geometry_id();
+       c.primitive_index = query.get_committed_primitive_id();
+-      float3 origin = query.get_committed_ray_origin(), direction = query.get_committed_ray_direction();
+-      for (uint i = 0; i < 3; i++) {
+-        c.object_origin[i] = origin[i];
+-        c.object_direction[i] = direction[i];
++      if (record->object_space & 1) {
++        float3 origin = query.get_committed_ray_origin(), direction = query.get_committed_ray_direction();
++        for (uint i = 0; i < 3; i++) {
++          c.object_origin[i] = origin[i];
++          c.object_direction[i] = direction[i];
++        }
++        ray_matrix(c.object_to_world, query.get_committed_object_to_world_transform());
++        ray_matrix(c.world_to_object, query.get_committed_world_to_object_transform());
+       }
+-      ray_matrix(c.object_to_world, query.get_committed_object_to_world_transform());
+-      ray_matrix(c.world_to_object, query.get_committed_world_to_object_transform());
+       c.tcurrent = query.get_committed_distance();
+       c.hit_kind = procedural_kind;
+       if (committed == intersection_type::triangle) {
+         barycentrics = query.get_committed_triangle_barycentric_coord();
+         c.hit_kind = query.is_committed_triangle_front_facing() ? kHitKindFront : kHitKindBack;
+       }
+-      if (!(trace.flags & kRayFlagSkipClosestHit) && record->function[0])
+-        ray_shader(c, record, record->function[0], payload, attributes);
++      ray_shader(c, record, record->function[0], payload, attributes);
+       return;
+     }
+   }
+@@ -1015,7 +1040,8 @@
+   auto record = ray_record(dispatch.callable_table, dispatch.callable_stride, parent.callable);
+   if (!dispatch.callable_table || !record->function[0])
+     return;
+-  MGTRayContext c = parent;
++  MGTRayContext c;
++  ray_share(c, parent);
+   ray_shader(c, record, record->function[0], parameter, nullptr);
+ }
+ 

@@ -1,0 +1,27 @@
+{
+  "id": "the-sims-4",
+  "name": "The Sims 4",
+  "order": 68,
+  "stores": [],
+  "launcherGames": [
+    "ea-app/{48EBEBBF-B9F8-4520-A3CF-89A730721917}"
+  ],
+  "exeNames": [
+    "TS4_x64.exe",
+    "TS4_Launcher_x64.exe"
+  ],
+  "folderNames": [
+    "The Sims 4"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-amd",
+  "nvidiaDLSS": false,
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 11, from the EA app: install it there and start it from the EA app's tab. With the High-end AMD PC.",
+  "shortNote": "Direct3D 11, through the EA app.",
+  "checkedByDefault": false
+}

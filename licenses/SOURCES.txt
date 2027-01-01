@@ -1,0 +1,130 @@
+Sources of everything MGT Launcher ships or downloads. Licence texts are in this folder unless another place is named.
+No games are included.
+
+MGT Launcher itself is GPL-3.0-or-later (MGT-Launcher-GPL-3.0.txt). For every part below under the GPL or LGPL, the
+complete source of this release, with MGT Launcher's patches and the build scripts, is in the source archive published
+with the release; it is offered for as long as the release is. Each patch folder in MGT Launcher's source has an
+ORIGINS.md that says where every patch comes from and under which licence.
+
+Bundled: the Wine runtime (Contents/Resources/wine)
+  Wine 12.0-rc3             LGPL-2.1+ (GPL-3.0 as a whole, see below)  Wine-LGPL-2.1.txt
+                            https://dl.winehq.org/wine/source/12.0/wine-12.0-rc3.tar.xz
+                            Patches: runtime/wine/patches, in the order of runtime/wine/series/arm64. From Highball
+                            (https://github.com/gauthierpiarrette/highball-engine), metalsharp/MetalSharp-Wine,
+                            athei/wine (acb10298dc, 7d58e47b74), Wine-Staging (msxml3-FreeThreadedXMLHTTP60,
+                            https://gitlab.winehq.org/wine/wine-staging), MetalHorizon (GPL-3.0:
+                            https://github.com/alexandreunitypro/MetalHorizon-FH6-Mac-Launcher) and MGT Launcher's own;
+                            runtime/wine/patches/ORIGINS.md has the list. With MetalHorizon's patches the Wine is
+                            distributed under GPL-3.0 as a whole; Wine's own files keep LGPL-2.1+.
+  FEX main 77f8921          MIT     FEX-MIT.txt          https://github.com/FEX-Emu/FEX (commit 77f89219b6ee)
+                            Patches: runtime/fex/patches, the 99 of runtime/fex/series/arm64 (MIT like FEX), from
+                            Highball, metalsharp/MetalSharp-Wine and MGT Launcher's own (runtime/fex/patches/ORIGINS.md).
+  GnuTLS 3.8.10             LGPL-2.1+   GnuTLS-LGPL-2.1.txt  https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.10.tar.xz
+                            No p11-kit or IDN. With Nettle 3.10.2 (LGPL-3.0 or GPL-2.0: Nettle-LGPL-3.0.txt,
+                            Nettle-GPL-2.0.txt, https://ftp.gnu.org/gnu/nettle/) and GMP 6.3.0 (LGPL-3.0 or GPL-2.0:
+                            GMP-LGPL-3.0.txt, GMP-GPL-2.0.txt, https://gmplib.org/), linked into libgnutls.30.dylib,
+                            which can be replaced as a whole. Built by runtime/libs/build.sh.
+  Vulkan-Loader v1.4.363    Apache-2.0  Vulkan-Loader-Apache-2.0.txt  https://github.com/KhronosGroup/Vulkan-Loader
+  SDL2 2.32.10              zlib        SDL2-zlib.txt        https://github.com/libsdl-org/SDL/releases/tag/release-2.32.10
+  FreeType 2.15.0           FreeType Licence  FreeType-LICENSE.txt, FreeType-FTL.txt  https://freetype.org
+                            Portions of this software are copyright The FreeType Project. Built with zlib only.
+  GStreamer 1.28.6          Taken unmodified (arm64 only, signed again) from the official GStreamer 1.28.6 macOS
+                            runtime: GStreamer, its plugins, GLib, ORC, mpg123, FFmpeg (LGPL build, libavcodec 61),
+                            libvpx, dav1d and the other libraries in wine/lib and wine/lib/gstreamer-1.0 (the list:
+                            runtime/libs/build-codecs.sh). LGPL-2.1+ unless their own texts say otherwise; texts in
+                            wine/share/licenses/gstreamer. Source: https://gstreamer.freedesktop.org/src/ (1.28.6);
+                            the recipes and versions of the libraries, FFmpeg's build configuration included, are in
+                            GStreamer's cerbero at tag 1.28.6 (https://gitlab.freedesktop.org/gstreamer/cerbero), and
+                            in the release's source archive. They are separate libraries and can be replaced.
+  Wine Mono 11.3.0          MIT, LGPL, MS-PL, zlib and others (per part)  WineMono-COPYING.txt
+                            The official arm64 package, unmodified, in wine/share/wine/mono.
+                            https://github.com/wine-mono/wine-mono/releases/tag/wine-mono-11.3.0
+  Wine Gecko 2.47.4         MPL-2.0 and others (per part)  WineGecko-license.txt
+                            The official x86 and x86_64 packages, unmodified, in wine/share/wine/gecko (Gecko's own
+                            about:license page, from the package). https://dl.winehq.org/wine/wine-gecko/2.47.4/
+                            Source: wine-gecko-2.47.4-src.tar.xz there.
+
+Bundled: graphics (Contents/Resources/graphics)
+  MGT DXMT 3.1.1.23         LGPL-2.1+   MGT-DXMT-LICENSE.txt  https://github.com/FlakeIdea/alloy (v3.1.1, its DXMT at 87c7efb)
+                            Direct3D 11 from https://github.com/3Shain/dxmt (commit f0f9000) with Alloy's patches for it.
+                            Our patches: drivers/mgt-dxmt/patches (LGPL-2.1+ like DXMT; drivers/mgt-dxmt/ORIGINS.md), parts
+                            of them ported from https://github.com/dttdrv/mullion (LGPL-2.1+). With the headers of NVAPI
+                            (MIT) and DirectX (MIT), and stand-ins for NVIDIA Streamline and AMD FidelityFX of its own.
+                            Built with LLVM 15.0.7 (Apache-2.0 WITH LLVM-exception, https://github.com/llvm/llvm-project).
+  WineMetalGL 4.8.1         LGPL-3.0+ (with parts under Apache-2.0, MIT and others)  WineMetalGL-*.txt
+                            https://github.com/metalsharp/WineMetalGL (tag winemetalgl-4.8.1, commit df38faea8c19)
+                            Patches: drivers/winemetalgl (under WineMetalGL's licence).
+  MTLd3D v0.21.0            zlib        MTLd3D-LICENSE.txt   https://github.com/athei/mtld3d/releases/tag/v0.21.0
+                            Patch: drivers/mtld3d (zlib).
+  KosmicKrisp, MGT Detroit  MIT         KosmicKrisp-MIT.txt  Mesa, https://gitlab.freedesktop.org/mesa/mesa (tags mesa-26.3.3, mesa-26.3.1)
+                            Two builds: KosmicKrisp 26.3.3 for id Tech games (graphics/kosmickrisp, patches
+                            0001-0004 in drivers/kosmickrisp) and MGT Detroit, 26.3.1, for Detroit: Become Human (graphics/kosmickrisp-detroit,
+                            patches 0001-0003 and 0101-0111 in drivers/kosmickrisp-detroit). MIT like Mesa.
+  MGT Kiln                  GPL-3.0+ (with MIT and Apache-2.0 parts)  graphics/mgt-kiln/LICENSE-*.txt
+                            Our code: drivers/kiln (src/, ngx/, patches/; ORIGINS.md there). Built on
+                            https://github.com/NightSightProductions/DOOM-Eternal-Recomp (commit ee26950b3c, MIT) and
+                            Recomp-Framework's runtime/spvfix.c (commit c9854e39, MIT), with SPIRV-Cross
+                            (vulkan-sdk-1.4.363.0, Apache-2.0), Vulkan-Headers (Apache-2.0 / MIT) and NVAPI's headers
+                            (R570, MIT; graphics/mgt-kiln/nvext/LICENSE-NVAPI.txt).
+  MGT Orbit                 GPL-3.0+ (with MIT and Apache-2.0 parts)  graphics/mgt-orbit/LICENSE-*.txt
+                            MGT Kiln with the changes in drivers/mgt-orbit (ORIGINS.md there), for Kitten Space Agency only.
+                            From that game's native Mac port (https://github.com/renancamm/ksa-macos-port, v6067.1, commit
+                            7fb19cd, MIT): its MetalFX motion step, frame generation's shaders, the interface to the add-on
+                            and the parts of the add-on in addon/port and addon/shader-edits. Harmony 2.4.3 (MIT,
+                            https://github.com/pardeike/Harmony, graphics/mgt-orbit/addon/LICENSE-Harmony.txt).
+
+[apple]
+Bundled: Apple's Game Porting Toolkit 4.0 beta 4 (Contents/Resources/graphics/d3dmetal, translators/crossarchitecture)
+  D3DMetal, CrossArchitecture  Apple's licence (EA18380)  Apple-GamePortingToolkit-LICENSE.rtf
+                            Not open source: no source is published for these files. Unmodified, with Apple's signatures,
+                            from the toolkit's disk image: https://developer.apple.com/games/game-porting-toolkit/
+                            Only their folders and links are MGT Launcher's, and these files (GPL-3.0+): d3d12.dll in
+                            graphics/d3dmetal/sizes, blocks and volumes, d3d11.dll in graphics/d3dmetal/missing-query
+                            (sources: the same folders in drivers/d3dmetal), and the empty, signed placeholders in
+                            graphics/placeholders (drivers/placeholder).
+
+[/apple]
+Bundled: Xbox, in Contents/Resources/xbox
+  Xodus 9e7ef3d             GPL-3.0     Xodus-GPL-3.0.txt    https://github.com/icex/xodus (xodus-cli, xodus-service)
+                            Patches: runtime/xodus (one adapted from MetalHorizon, GPL-3.0; ORIGINS.md there). Rust
+                            crates from its Cargo.lock, under their own licences.
+
+Bundled: tools
+  Legendary 0.21.1          GPL-3.0     Legendary-GPL-3.0.txt  https://github.com/derrod/legendary/releases/tag/0.21.1
+                            (the project's own macOS arm64 build, unmodified)
+  nile v1.2.0               GPL-3.0     nile-GPL-3.0.txt     https://github.com/imLinguin/nile/releases/tag/v1.2.0
+                            Its Python source, run on the bundled Python, with requests 2.34.2, urllib3 2.8.0, idna 3.20,
+                            certifi 2026.10.23, charset-normalizer 3.5.2, protobuf 7.36.2, pycryptodome 4.3.0,
+                            zstandard 0.25.0, json5 0.17.3, platformdirs 4.14.3 (PyPI, unmodified; licence files
+                            inside each package in Resources/nile/site-packages).
+  Python 3.11.17            PSF licence  Python-PSF-LICENSE.txt  python-build-standalone 20261013 (Astral),
+                            https://github.com/astral-sh/python-build-standalone; Tcl/Tk 9.0 inside it:
+                            Tcl-Tk-license.terms.txt
+  cabextract 1.11           GPL-3.0     cabextract-GPL-3.0.txt  https://www.cabextract.org.uk (built unmodified from its
+                            source), in Contents/Helpers; used by Winetricks.
+
+Downloaded when first needed, not bundled
+  gogdl v1.3.1              GPL-3.0     gogdl-GPL-3.0.txt
+                            https://github.com/Heroic-Games-Launcher/heroic-gogdl/releases/tag/v1.3.1
+                            gogdl_macos_arm64 sha256 33a6d9b329c35f1caa7968009bf2f4f0a6f57cd00f749a4d2cb2204f3e794d2e
+  Winetricks                LGPL-2.1+   from https://github.com/Winetricks/winetricks when the user opens Winetricks
+                            (after a confirmation); kept in the MGT Launcher folder (Tools).
+  Per-game runtimes a GOG game lists that the app does not ship (rare): from GOG's dependency repository, under their
+                            makers' licences.
+
+Bundled: Windows runtimes (Contents/Resources/redist), the makers' own redistributable installers, unchanged, run
+in a new Windows setup for games. Each is under its maker's licence terms, which its installer carries; the list with
+download addresses is Contents/Resources/redist/redist.json.
+  Microsoft Visual C++ 2005 SP1, 2008 SP1, 2010 SP1, 2012 Update 4, 2013, 2015-2022 (32- and 64-bit)
+  Microsoft DirectX End-User Runtime (June 2010): only its D3DX 9/10/11 and D3DCompiler cabinets
+  OpenAL 2.0.7.0 (Creative Labs)
+  NVIDIA PhysX System Software 9.13.0604 and 9.17.0524
+
+Bundled: data
+  Windows root certificates (Contents/Resources/certs/windows-roots): public certificates from Microsoft's trusted
+  root list that macOS no longer carries.
+  Store icons (Contents/Resources/StoreIcons): Simple Icons, CC0 (StoreIcons.txt); the marks are their owners'.
+
+Not distributed
+  Windows fonts: Windows setups link to the fonts that come with macOS.
+  Games and game covers: covers are loaded from online stores and game databases while the app runs.

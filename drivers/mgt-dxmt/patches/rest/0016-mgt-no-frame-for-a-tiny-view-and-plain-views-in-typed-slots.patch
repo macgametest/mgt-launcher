@@ -1,0 +1,389 @@
+Our Mullion patches 0023 and 0022, written for this driver: no frame is shown while the layer's view is far smaller than the drawable; a typed buffer slot given a structured or raw view reads the view's memory (shaders in the older format).
+
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -265,7 +265,13 @@
+ 
+     auto [Handle, Metadata] =
+         GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, SRV.range.lower_bound, DescriptorOffset);
+-    return TextureDescirptor{Handle, Metadata, false, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType};
++    // MGT: Fields for a typed buffer alone (ReadPlainView)
++    return TextureDescirptor{
++        Handle, Metadata, false, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType,
++        ResourceKind == Texture::texture_buffer
++            ? DescriptorFields(Builder, HeapPointer, Index, SRV.range.lower_bound, DescriptorOffset)
++            : nullptr
++    };
+   }
+ 
+   virtual llvm::Optional<TextureDescirptor>
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -440,7 +440,7 @@
+ 
+   return llvm::Optional<TextureResourceHandle>(
+       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, SrcOp.read_swizzle,
+-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
++       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->Fields}
+   );
+ }
+ 
+@@ -459,7 +459,7 @@
+ 
+   return llvm::Optional<TextureResourceHandle>(
+       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, SrcOp.read_swizzle,
+-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
++       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->Fields}
+   );
+ }
+ 
+@@ -1350,6 +1350,67 @@
+   auto Result =
+       ir.CreateOr(ir.CreateAnd(ir.CreateShl(Src2, Offset), Bitmask), ir.CreateAnd(Src3, ir.CreateNot(Bitmask)));
+   StoreOperand(bfi.dst, Result);
++}
++
++// MGT: Direct3D 12 lets a program give a structured or raw view to a slot its shader declares as a typed buffer, and a
++// Windows driver reads the view's memory: as many 32-bit values as the element holds, at most four, then 0, 0 and 1;
++// past the view's end, zero. Such a view's descriptor has no elements for a typed read and a mark with its element size
++// (d3d12_descriptor_heap's PlainViewMark), its address and byte length are the first two qwords.
++llvm::Value *
++Converter::ReadPlainView(const TextureResourceHandle &Tex, llvm::Value *Element, llvm::Value *Typed) {
++  auto TexelTy = llvm::dyn_cast<llvm::FixedVectorType>(Typed->getType());
++  if (!Tex.Fields || !TexelTy || TexelTy->getNumElements() != 4 ||
++      (!TexelTy->getElementType()->isIntegerTy(32) && !TexelTy->getElementType()->isFloatTy()))
++    return Typed;
++  auto ElemTy = TexelTy->getElementType();
++  bool IsFloat = ElemTy->isFloatTy();
++  auto Module = air.getModule();
++  const char *Name = IsFloat ? "mgt.plain_view_read.f32" : "mgt.plain_view_read.i32";
++  auto Function = Module->getFunction(Name);
++  if (!Function) {
++    auto I64 = ir.getInt64Ty();
++    auto I32 = ir.getInt32Ty();
++    auto &Context = Module->getContext();
++    Function = llvm::Function::Create(
++        llvm::FunctionType::get(TexelTy, {Tex.Fields->getType(), I64, I32, TexelTy}, false),
++        llvm::GlobalValue::InternalLinkage, Name, Module
++    );
++    auto Entry = llvm::BasicBlock::Create(Context, "entry", Function);
++    auto IsTyped = llvm::BasicBlock::Create(Context, "typed", Function);
++    auto Plain = llvm::BasicBlock::Create(Context, "plain", Function);
++    auto Read = llvm::BasicBlock::Create(Context, "read", Function);
++    auto None = llvm::BasicBlock::Create(Context, "none", Function);
++    auto Fields = Function->getArg(0);
++    auto Metadata = Function->getArg(1);
++    auto Index = Function->getArg(2);
++    llvm::IRBuilder<> B(Entry);
++    B.CreateCondBr(B.CreateICmpEQ(B.CreateLShr(Metadata, 31), B.getInt64(1)), Plain, IsTyped);
++    B.SetInsertPoint(IsTyped);
++    B.CreateRet(Function->getArg(3));
++    B.SetInsertPoint(Plain);
++    auto Base = B.CreateLoad(I64, Fields);
++    auto Bytes = B.CreateTrunc(B.CreateLoad(I64, B.CreateConstGEP1_32(I64, Fields, 1)), I32);
++    auto Size = B.CreateAnd(B.CreateTrunc(Metadata, I32), B.getInt32(0xffff));
++    B.CreateCondBr(B.CreateICmpULT(Index, B.CreateUDiv(Bytes, Size)), Read, None);
++    B.SetInsertPoint(None);
++    B.CreateRet(llvm::ConstantAggregateZero::get(TexelTy));
++    B.SetInsertPoint(Read);
++    auto At = B.CreateAdd(Base, B.CreateMul(B.CreateZExt(Index, I64), B.CreateZExt(Size, I64)));
++    llvm::Value *Texel = llvm::UndefValue::get(TexelTy);
++    for (unsigned i = 0; i < 4; i++) {
++      // a value the element does not have is read where its first is, and not used
++      auto Has = B.CreateICmpUGT(Size, B.getInt32(4 * i));
++      auto Ptr = B.CreateIntToPtr(
++          B.CreateAdd(At, B.CreateSelect(Has, B.getInt64(4 * i), B.getInt64(0))), llvm::PointerType::get(ElemTy, 1)
++      );
++      llvm::Value *Missing = IsFloat ? (llvm::Value *)llvm::ConstantFP::get(ElemTy, i == 3 ? 1.0 : 0.0)
++                                     : (llvm::Value *)B.getInt32(i == 3 ? 1 : 0);
++      auto Loaded = B.CreateAlignedLoad(ElemTy, Ptr, llvm::Align(4));
++      Texel = B.CreateInsertElement(Texel, B.CreateSelect(Has, Loaded, Missing), uint64_t(i));
++    }
++    B.CreateRet(Texel);
++  }
++  return ir.CreateCall(Function, {Tex.Fields, Tex.Metadata, Element, Typed});
+ }
+ 
+ void
+@@ -1364,11 +1425,13 @@
+   llvm::Value *SampleIndex = nullptr;
+   llvm::Constant *Offset = nullptr;
+   llvm::Value *OOB = nullptr;
++  llvm::Value *Element = nullptr; // MGT: a typed buffer's
+ 
+   switch (Tex->Logical) {
+   case Texture::texture_buffer:
+     Address = LoadOperand(load.src_address, kMaskComponentX);
+     Offset = air.getInt(load.offsets[0]);
++    Element = ir.CreateAdd(Address, Offset);
+     OOB = ir.CreateICmpUGE(ir.CreateAdd(Address, Offset), DecodeTextureBufferElement(Tex->Metadata));
+     Address = ir.CreateAdd(Address, DecodeTextureBufferOffset(Tex->Metadata));
+     break;
+@@ -1434,6 +1497,8 @@
+ 
+   auto [Value, Residency] =
+       air.CreateRead(Tex->Texture, Tex->Handle, Address, ArrayIndex, SampleIndex, LOD, Tex->GlobalCoherent);
++  if (Element)
++    Value = ReadPlainView(*Tex, Element, Value);
+ 
+   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
+ }
+@@ -1448,10 +1513,11 @@
+   llvm::Value *ArrayIndex = nullptr;
+   llvm::Value *SampleIndex = nullptr;
+   llvm::Value *OOB = nullptr;
++  llvm::Value *Element = nullptr; // MGT: a typed buffer's
+ 
+   switch (Tex->Logical) {
+   case Texture::texture_buffer:
+-    Address = LoadOperand(load.src_address, kMaskComponentX);
++    Address = Element = LoadOperand(load.src_address, kMaskComponentX);
+     OOB = ir.CreateICmpUGE(Address, DecodeTextureBufferElement(Tex->Metadata));
+     Address = ir.CreateAdd(Address, DecodeTextureBufferOffset(Tex->Metadata));
+     break;
+@@ -1488,6 +1554,8 @@
+ 
+   auto [Value, Residency] =
+       air.CreateRead(Tex->Texture, Tex->Handle, Address, ArrayIndex, SampleIndex, air.getInt(0), Tex->GlobalCoherent);
++  if (Element)
++    Value = ReadPlainView(*Tex, Element, Value);
+ 
+   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
+ }
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -51,6 +51,7 @@
+   llvm::Value *Metadata;
+   Swizzle Swizzle;
+   bool GlobalCoherent;
++  llvm::Value *Fields = nullptr; // MGT: the descriptor's four qwords, where its map has them
+ };
+ 
+ struct BufferResourceHandle {
+@@ -472,6 +473,9 @@
+   DecodeTextureBufferElement(llvm::Value *Metadata) {
+     return ir.CreateTrunc(ir.CreateLShr(Metadata, 32uLL), air.getIntTy());
+   }
++
++  // MGT: what a typed buffer read gives: `Typed`, or for a structured or raw view in the slot the view's memory
++  llvm::Value *ReadPlainView(const TextureResourceHandle &Tex, llvm::Value *Element, llvm::Value *Typed);
+ 
+   llvm::Value *ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata);
+ 
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -57,6 +57,16 @@
+ 
+ using SRVBufferGPUStorage = UAVBufferGPUStorage;
+ 
++// MGT: what a structured or raw view has where a typed view has its element count and first element: no elements, so a
++// shader that knows nothing of it reads zero as before, a mark, and the view's element size. A program can give such a
++// view to a slot its shader declares as a typed buffer; a Windows driver reads the view's memory, and so does the
++// converted shader (dxbc_converter_base's ReadPlainView). 0 for sizes that aren't whole 32-bit values.
++static uint64_t
++PlainViewMark(const BufferSlice &Slice) {
++  uint32_t size = Slice.elementCount ? Slice.byteLength / Slice.elementCount : 0;
++  return size >= 4 && size < 65536 && !(size & 3) ? uint64_t(0x80000000u | size) : 0;
++}
++
+ struct ShaderVisibleDescriptorGPUStorage {
+   union {
+     SRVTextureGPUStorage SRVTexture;
+@@ -275,8 +285,7 @@
+         gpu_storage.UAVBuffer.pointer = UAVBuffer->current()->gpuAddress() + Slice.byteOffset;
+         gpu_storage.UAVBuffer.metadata = Slice.byteLength;
+         gpu_storage.UAVBuffer.counter_pointer = Counter ? Counter->current()->gpuAddress() + CounterOffsetInBytes : 0;
+-        // No typed view: a shader that declares a typed buffer here sees zero elements.
+-        gpu_storage.UAVBuffer.padding = 0;
++        gpu_storage.UAVBuffer.padding = PlainViewMark(Slice);
+       } else {
+         gpu_storage.ZeroFilled = {{}};
+       }
+@@ -320,7 +329,7 @@
+         gpu_storage.SRVBuffer.pointer = Buffer->current()->gpuAddress() + Slice.byteOffset;
+         gpu_storage.SRVBuffer.metadata = Slice.byteLength;
+         gpu_storage.SRVBuffer.counter_pointer = 0;
+-        gpu_storage.SRVBuffer.padding = 0;
++        gpu_storage.SRVBuffer.padding = PlainViewMark(Slice);
+       } else {
+         gpu_storage.ZeroFilled = {{}};
+       }
+--- a/src/d3d12/d3d12_shader_cache.cpp
++++ b/src/d3d12/d3d12_shader_cache.cpp
+@@ -588,6 +588,51 @@
+   return count;
+ }
+ 
++// MGT: whether a DXBC program declares a typed buffer that it reads: dcl_resource of a buffer, or dcl_uav_typed of one
++// with an ld_uav_typed in the program. False for DXIL.
++static bool
++ReadsTypedBuffer(const D3D12_SHADER_BYTECODE &bytecode) {
++  auto bytes = static_cast<const uint8_t *>(bytecode.pShaderBytecode);
++  size_t size = bytecode.BytecodeLength;
++  auto u32 = [&](size_t offset) {
++    uint32_t value;
++    memcpy(&value, bytes + offset, sizeof(value));
++    return value;
++  };
++  if (!bytes || size < 32 || memcmp(bytes, "DXBC", 4))
++    return false;
++  uint32_t chunk_count = u32(28);
++  if (chunk_count > 64 || 32 + size_t(chunk_count) * 4 > size)
++    return false;
++  for (uint32_t i = 0; i < chunk_count; i++) {
++    size_t chunk = u32(32 + i * 4);
++    if (chunk + 16 > size)
++      return false;
++    if (memcmp(bytes + chunk, "SHEX", 4) && memcmp(bytes + chunk, "SHDR", 4))
++      continue;
++    size_t program = chunk + 8, token_count = u32(program + 4);
++    if (program + token_count * 4 > size)
++      return false;
++    bool typed_uav = false, loads_uav = false;
++    for (size_t at = 2; at < token_count;) {
++      uint32_t token = u32(program + at * 4), opcode = token & 0x7ff;
++      size_t length = (token >> 24) & 0x7f;
++      if (opcode == 53) // custom data holds its length in its second token
++        length = at + 1 < token_count ? u32(program + (at + 1) * 4) : 0;
++      if (!length)
++        return false;
++      bool buffer = ((token >> 11) & 0x1f) == 1;
++      if (opcode == 88 && buffer)
++        return true;
++      typed_uav |= opcode == 156 && buffer;
++      loads_uav |= opcode == 163;
++      at += length;
++    }
++    return typed_uav && loads_uav;
++  }
++  return false;
++}
++
+ void
+ HashShaderBytecode(Sha1HashState &state, const D3D12_SHADER_BYTECODE &bytecode) {
+   auto bytes = static_cast<const uint8_t *>(bytecode.pShaderBytecode);
+@@ -608,6 +653,10 @@
+     state.update(uint32_t(0x6c6c7563u)); // "cull"
+     state.update(kCullDistanceRevision);
+   }
++  if (ReadsTypedBuffer(bytecode)) {
++    state.update(uint32_t(0x62707974u)); // "typb"
++    state.update(kTypedBufferReadRevision);
++  }
+ }
+ 
+ WMT::Reference<WMT::Function>
+--- a/src/d3d12/d3d12_shader_cache.hpp
++++ b/src/d3d12/d3d12_shader_cache.hpp
+@@ -133,6 +133,9 @@
+ /** MGT: shaders that write SV_CullDistance, and the pixel shaders after them. 1: primitives behind one are dropped. */
+ constexpr uint32_t kCullDistanceRevision = 1;
+ 
++/** MGT: DXBC shaders that read a typed buffer. 1: a structured or raw view in its slot is read as its memory. */
++constexpr uint32_t kTypedBufferReadRevision = 1;
++
+ /** MGT: how many cull distances (SV_CullDistance components) a shader writes. */
+ uint32_t OutputCullDistances(const D3D12_SHADER_BYTECODE &bytecode);
+ 
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -5,6 +5,7 @@
+ #include "Metal.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
++#include "util_env.hpp"
+ #include "util_likely.hpp"
+ #include "config/config.hpp"
+ #include "log/log.hpp"
+@@ -116,6 +117,7 @@
+     lib_(lib),
+     sample_count_(sample_count) {
+   layer_.getProps(layer_props_);
++  view_scale_ = layer_props_.contents_scale > 0 ? layer_props_.contents_scale : 1.0;
+   layer_props_.device = device;
+   layer_props_.opaque = true;
+   layer_props_.display_sync_enabled = false;
+@@ -303,13 +305,38 @@
+   return {metadata, ++frame_requested_, this};
+ }
+ 
++// MGT: a window gets its size before its view does (the view is the Mac's main thread's to move), so a program that
++// sizes its window right before a frame hands the system a frame for a view still as small as the window was. Nothing
++// of it could be seen; and what the system draws over a frame is scaled by drawable over view: the Metal performance
++// HUD then asks for a texture wider than Metal allows and aborts the process (view 1 point, drawable 2560 pixels: width
++// 896000). Such a frame takes no drawable, as when the layer has none to give (below). 1/16 is far from any use: a
++// small swap chain in a small window is 1/1. DXMT_PRESENT_ANY_VIEW=1 shows every frame as before.
++bool
++Presenter::viewShows() {
++  static const bool any_view = env::getEnvVar("DXMT_PRESENT_ANY_VIEW") == "1";
++  if (any_view)
++    return true;
++  WMTLayerProps props{};
++  layer_.getProps(props);
++  double width = props.drawable_width, height = props.drawable_height;
++  bool shows = props.bounds_width * view_scale_ * 16 >= width && props.bounds_height * view_scale_ * 16 >= height;
++  if (shows == view_too_small_) {
++    view_too_small_ = !shows;
++    Logger::info(str::format(
++        shows ? "Frames are shown again: the view is " : "No frame is shown while the view is ", props.bounds_width, "x",
++        props.bounds_height, " points and the drawable ", width, "x", height
++    ));
++  }
++  return shows;
++}
++
+ WMT::MetalDrawable
+ Presenter::encodeCommands(
+     WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
+     std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+ ) {
+-  auto drawable = layer_.nextDrawable();
++  auto drawable = viewShows() ? layer_.nextDrawable() : WMT::MetalDrawable{};
+ 
+   // Alloy: a window that is hidden, minimised or on another Space gets no drawable (nextDrawable gives up after
+   // its wait and returns nothing). The pass below was then made with no target at all and "presented" nothing:
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -72,6 +72,9 @@
+   );
+ 
+ private:
++  // MGT: whether a frame of the layer's drawable size can be shown: not while its view is under 1/16 of it
++  bool viewShows();
++
+   void buildRenderPipelineState(bool is_pq, bool is_hdr, bool is_ms, bool gamma_enable);
+ 
+   WMT::Device device_;
+@@ -100,6 +103,8 @@
+   WMT::Reference<WMT::RenderPipelineState> present_blit_;
+   WMT::Reference<WMT::RenderPipelineState> present_scale_;
+   std::atomic_flag pso_valid = 0;
++  double view_scale_ = 1.0;      // MGT: the view's pixels per point, without the upscaling factor
++  bool view_too_small_ = false;  // MGT: the last frame was held back for it (viewShows)
+   uint64_t frame_requested_ = 0;
+   CpuFence frame_presented_ = 0;
+ };
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1751,6 +1751,8 @@
+   props->drawable_height = layer.drawableSize.height;
+   props->drawable_width = layer.drawableSize.width;
+   props->pixel_format = layer.pixelFormat;
++  props->bounds_width = layer.bounds.size.width;
++  props->bounds_height = layer.bounds.size.height;
+   return STATUS_SUCCESS;
+ }
+ 
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1854,6 +1854,9 @@
+   bool display_sync_enabled;
+   bool framebuffer_only;
+   enum WMTPixelFormat pixel_format;
++  // MGT: the layer's size in points; read by getProps, not set
++  double bounds_width;
++  double bounds_height;
+ };
+ 
+ WINEMETAL_API void MetalLayer_setProps(obj_handle_t layer, const struct WMTLayerProps *props);

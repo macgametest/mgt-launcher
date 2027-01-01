@@ -1,0 +1,19 @@
+
+---
+diff --git a/meson.build b/meson.build
+index 9c3413bc5b38bab41d234e2b75f20fc5953d09b4..e5f860ecb61723483d88f360443077e9616a2d8e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -125,9 +125,10 @@ endif
+ 
+ xcrun = find_program('xcrun')
+ 
+-metalir_generator = generator(xcrun,
++metalir_generator = generator(find_program('sh'),
+   output    : [ '@BASENAME@.air'],
+-  arguments : [ '-sdk', 'macosx', 'metal', '-o', '@OUTPUT@', '-c', '@INPUT@', '@EXTRA_ARGS@'],
++  arguments : [ '-c', 'out="$1"; in="$2"; shift 2; exec xcrun -sdk macosx metal -x metal -I "$(dirname "$in")" -o "$out" -c - "$@" < "$in"',
++                'metal', '@OUTPUT@', '@INPUT@', '@EXTRA_ARGS@'],
+ )
+ 
+ metallib_generator = generator(xcrun,

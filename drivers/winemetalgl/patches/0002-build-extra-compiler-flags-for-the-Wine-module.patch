@@ -1,0 +1,23 @@
+diff --git a/scripts/build-wine-module-arm64.sh b/scripts/build-wine-module-arm64.sh
+index 0ed9bae..a77145d 100755
+--- a/scripts/build-wine-module-arm64.sh
++++ b/scripts/build-wine-module-arm64.sh
+@@ -29,7 +29,8 @@ for arch in aarch64 i386; do
+     objs=
+     for src in "$ROOT"/src/wine/pe/*.c "$GEN/wine_gl_pe.gen.c"; do
+         obj="$OBJ/$arch/$(basename "${src%.c}").o"
+-        $cc -c -O2 -Wall -Werror -I"$ROOT/src/wine/include" -I"$ROOT/src/wine/pe" -I"$GEN" "$src" -o "$obj"
++        # shellcheck disable=SC2086
++        $cc -c -O2 -Wall -Werror ${WMGL_CFLAGS:-} -I"$ROOT/src/wine/include" -I"$ROOT/src/wine/pe" -I"$GEN" "$src" -o "$obj"
+         objs="$objs $obj"
+     done
+     # shellcheck disable=SC2086
+@@ -61,7 +62,7 @@ done
+ 
+ # -------------------------------------------------------------- unix side
+ UNIX_CC=${UNIX_CC:-/usr/bin/clang}
+-CFLAGS="-arch arm64 -mmacosx-version-min=15.0 -O2 -fPIC -Wall -DWINE_UNIX_LIB -D__WINESRC__ -D_WIN64"
++CFLAGS="-arch arm64 -mmacosx-version-min=15.0 -O2 -fPIC -Wall -DWINE_UNIX_LIB -D__WINESRC__ -D_WIN64 ${WMGL_CFLAGS:-}"
+ if test -d "$WINE/include/wine/windows"; then WINEINC="-I$WINE/include/wine/windows -I$WINE/include"
+ elif test -f "$WINE/include/windef.h"; then WINEINC="-I$WINE/include"
+ else echo "no Wine headers in $WINE" >&2; exit 1; fi

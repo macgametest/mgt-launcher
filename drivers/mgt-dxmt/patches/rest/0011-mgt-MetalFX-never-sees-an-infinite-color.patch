@@ -1,0 +1,136 @@
+One infinite color makes MetalFX's whole frame black.
+
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1424,6 +1424,95 @@
+ #endif
+ };
+ 
++/*
++ * MGT Launcher: with automatic exposure, MetalFX divides the color by the pre-exposure in 16-bit floats, and one pixel
++ * that becomes infinite there (over 65504) makes its exposure 0 and its whole picture black for that frame (macOS
++ * 27.2). Hogwarts Legacy sends a pre-exposure of 0.0005: a pixel of 33 is enough. DLSS takes such a frame. So the
++ * scaler reads a copy with the color capped at what stays finite after the division (and NaN as 0). A pre-exposure
++ * under 1/65504 (a frame of Hogwarts Legacy's had 0.0000114) is itself too small to divide by: the smallest that
++ * works is given then, which leaves the picture's brightness as it is. The copy belongs to the scaler: it's made with
++ * it and goes with it.
++ */
++static const char kFiniteColorTexture, kFiniteColorPipeline;
++
++static const char *const kFiniteColorSource =
++    "#include <metal_stdlib>\n"
++    "using namespace metal;\n"
++    "kernel void finite_color(texture2d<float, access::read> color [[texture(0)]],\n"
++    "                         texture2d<float, access::write> finite [[texture(1)]],\n"
++    "                         constant float &most [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {\n"
++    "  float4 c = color.read(at);\n"
++    "  c.rgb = select(clamp(c.rgb, -most, most), float3(0.0f), isnan(c.rgb));\n"
++    "  finite.write(c, at);\n"
++    "}\n";
++
++static void
++prepare_finite_color(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const struct WMTFXTemporalScalerInfo *info) {
++  MTLPixelFormat format = to_metal_pixel_format(info->color_format);
++  if (!scaler || !info->auto_exposure)
++    return;
++  if (format != MTLPixelFormatRGBA16Float && format != MTLPixelFormatRGBA32Float && format != MTLPixelFormatRG11B10Float)
++    return; /* the others hold no infinity */
++  @autoreleasepool {
++    NSError *error = nil;
++    MTLCompileOptions *options = [[[MTLCompileOptions alloc] init] autorelease];
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    options.fastMathEnabled = NO; /* it would take isnan() out */
++#pragma clang diagnostic pop
++    id<MTLLibrary> library =
++        [[device newLibraryWithSource:[NSString stringWithUTF8String:kFiniteColorSource] options:options
++                                error:&error] autorelease];
++    id<MTLFunction> function = [[library newFunctionWithName:@"finite_color"] autorelease];
++    id<MTLComputePipelineState> pipeline =
++        function ? [[device newComputePipelineStateWithFunction:function error:&error] autorelease] : nil;
++    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
++                                                                                    width:info->input_width
++                                                                                   height:info->input_height
++                                                                                mipmapped:NO];
++    desc.storageMode = MTLStorageModePrivate;
++    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | scaler.colorTextureUsage;
++    id<MTLTexture> texture = pipeline ? [[device newTextureWithDescriptor:desc] autorelease] : nil;
++    if (!texture) {
++      fprintf(stderr, "winemetal: no guard against infinite colors before MetalFX: %s\n",
++              error ? error.localizedDescription.UTF8String : "no texture");
++      return;
++    }
++    objc_setAssociatedObject(scaler, &kFiniteColorTexture, texture, OBJC_ASSOCIATION_RETAIN);
++    objc_setAssociatedObject(scaler, &kFiniteColorPipeline, pipeline, OBJC_ASSOCIATION_RETAIN);
++  }
++}
++
++static id<MTLTexture>
++encode_finite_color(
++    id<MTLCommandBuffer> cmdbuf, id<MTLFXTemporalScaler> scaler, id<MTLTexture> color, id<MTLFence> fence,
++    NSUInteger width, NSUInteger height, float *pre_exposure
++) {
++  id<MTLTexture> finite = objc_getAssociatedObject(scaler, &kFiniteColorTexture);
++  id<MTLComputePipelineState> pipeline = objc_getAssociatedObject(scaler, &kFiniteColorPipeline);
++  if (!finite || !pipeline || !color || !(color.usage & MTLTextureUsageShaderRead))
++    return color;
++  width = MIN(width ? width : finite.width, MIN(finite.width, color.width));
++  height = MIN(height ? height : finite.height, MIN(finite.height, color.height));
++  id<MTLComputeCommandEncoder> encoder = [cmdbuf computeCommandEncoder];
++  encoder.label = @"MetalFX finite color";
++  if (fence)
++    [encoder waitForFence:fence];
++  [encoder setComputePipelineState:pipeline];
++  [encoder setTexture:color atIndex:0];
++  [encoder setTexture:finite atIndex:1];
++  if (*pre_exposure > 0.0f && *pre_exposure < 0x1p-14f)
++    *pre_exposure = 0x1p-14f; /* the smallest normal 16-bit float */
++  /* 63000: under 65504 also after the small formats round up */
++  float most = 63000.0f * (*pre_exposure > 0.0f && *pre_exposure < 1.0f ? *pre_exposure : 1.0f);
++  [encoder setBytes:&most length:sizeof(most) atIndex:0];
++  [encoder dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++  if (fence)
++    [encoder updateFence:fence];
++  [encoder endEncoding];
++  return finite;
++}
++
+ static NTSTATUS
+ _MTLDevice_newTemporalScaler(void *obj) {
+   struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
+@@ -1457,6 +1546,7 @@
+   }
+ 
+   params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:(id<MTLDevice>)params->device];
++  prepare_finite_color((id<MTLDevice>)params->device, (id<MTLFXTemporalScaler>)params->ret, info);
+ 
+   if (@available(macOS 16, *)) {} else {
+     for (unsigned int i = 0; i < sizeof(SIGNALS) / sizeof(int); i++)
+@@ -1488,13 +1578,17 @@
+   struct unixcall_mtlcommandbuffer_temporal_scale *params = obj;
+   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
+   id<MTLFXTemporalScaler> scaler = (id<MTLFXTemporalScaler>)params->scaler;
+-  scaler.colorTexture = (id<MTLTexture>)params->color;
+   scaler.outputTexture = (id<MTLTexture>)params->output;
+   scaler.depthTexture = (id<MTLTexture>)params->depth;
+   scaler.motionTexture = (id<MTLTexture>)params->motion;
+   scaler.exposureTexture = (id<MTLTexture>)params->exposure;
+   scaler.fence = (id<MTLFence>)params->fence;
+   const struct WMTFXTemporalScalerProps *props = params->props.ptr;
++  float pre_exposure = props->pre_exposure;
++  scaler.colorTexture = encode_finite_color(
++      cmdbuf, scaler, (id<MTLTexture>)params->color, (id<MTLFence>)params->fence, props->input_content_width,
++      props->input_content_height, &pre_exposure
++  );
+   scaler.inputContentWidth = props->input_content_width;
+   scaler.inputContentHeight = props->input_content_height;
+   scaler.reset = props->reset;
+@@ -1503,7 +1597,7 @@
+   scaler.motionVectorScaleY = props->motion_vector_scale_y;
+   scaler.jitterOffsetX = props->jitter_offset_x;
+   scaler.jitterOffsetY = props->jitter_offset_y;
+-  scaler.preExposure = props->pre_exposure;
++  scaler.preExposure = pre_exposure;
+   [scaler encodeToCommandBuffer:cmdbuf];
+   return STATUS_SUCCESS;
+ }

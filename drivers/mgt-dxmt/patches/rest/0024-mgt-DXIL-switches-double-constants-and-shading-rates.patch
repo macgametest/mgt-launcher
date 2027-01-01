@@ -1,0 +1,263 @@
+Shader Model 6: a switch with several cases to one place, constants of type double, and SV_ShadingRate written or read by a shader. For every game. Shaders stored before keep their keys, except in the programs with d3d12.compilerCrashGuard, whose Shader Model 6 shaders have a mark of their own.
+
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -1,6 +1,8 @@
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DerivedTypes.h"
+ #include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/Instructions.h"
+ #include "llvm/IR/LLVMContext.h"
+ #include "llvm/IR/Metadata.h"
+ #include "llvm/IR/Module.h"
+@@ -22,6 +24,7 @@
+ #include "llvm/Transforms/IPO/Annotation2Metadata.h"
+ #include "llvm/Transforms/IPO/ForceFunctionAttrs.h"
+ #include "llvm/Transforms/IPO/InferFunctionAttrs.h"
++#include "llvm/Transforms/Utils/Local.h"
+ #include "llvm/Transforms/Utils/Mem2Reg.h"
+ 
+ #include "airconv_context.hpp"
+@@ -66,6 +69,64 @@ void initializeModule(llvm::Module &M) {
+ 
+ static std::atomic_flag llvm_overwrite = false;
+ 
++// MGT: Metal has no double. A shader may still choose among double constants and round the chosen one to float: the same
++// choice among the rounded constants gives the same float. Returns null for a value made in any other way.
++static llvm::Value *
++RoundedChoice(llvm::Value *value, llvm::DenseMap<llvm::Value *, llvm::Value *> &done) {
++  using namespace llvm;
++  auto *single = Type::getFloatTy(value->getContext());
++  if (auto *constant = dyn_cast<ConstantFP>(value)) {
++    bool lost;
++    APFloat rounded = constant->getValueAPF();
++    rounded.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &lost);
++    return ConstantFP::get(single->getContext(), rounded);
++  }
++  if (isa<UndefValue>(value))
++    return UndefValue::get(single);
++  if (auto found = done.find(value); found != done.end())
++    return found->second;
++  if (auto *extended = dyn_cast<FPExtInst>(value))
++    return extended->getSrcTy() == single ? extended->getOperand(0) : nullptr;
++  if (auto *select = dyn_cast<SelectInst>(value)) {
++    auto *yes = RoundedChoice(select->getTrueValue(), done), *no = RoundedChoice(select->getFalseValue(), done);
++    return yes && no ? done[value] = SelectInst::Create(select->getCondition(), yes, no, "", select) : nullptr;
++  }
++  if (auto *phi = dyn_cast<PHINode>(value)) {
++    auto *rounded = PHINode::Create(single, phi->getNumIncomingValues(), "", phi);
++    done[value] = rounded; // before its values: a loop may lead back to it
++    bool all = true;
++    for (unsigned i = 0; i < phi->getNumIncomingValues(); i++) {
++      auto *incoming = RoundedChoice(phi->getIncomingValue(i), done);
++      all &= incoming != nullptr;
++      rounded->addIncoming(incoming ? incoming : UndefValue::get(single), phi->getIncomingBlock(i));
++    }
++    return all ? rounded : nullptr;
++  }
++  return nullptr;
++}
++
++static void
++RoundDoubleChoices(llvm::Module &module) {
++  using namespace llvm;
++  for (auto &function : module) {
++    SmallVector<FPTruncInst *, 4> roundings;
++    for (auto &inst : instructions(function))
++      if (auto *rounding = dyn_cast<FPTruncInst>(&inst);
++          rounding && rounding->getSrcTy()->isDoubleTy() && rounding->getDestTy()->isFloatTy())
++        roundings.push_back(rounding);
++    for (auto *rounding : roundings) {
++      DenseMap<Value *, Value *> done;
++      if (auto *rounded = RoundedChoice(rounding->getOperand(0), done)) {
++        auto *was = dyn_cast<Instruction>(rounding->getOperand(0));
++        rounding->replaceAllUsesWith(rounded);
++        rounding->eraseFromParent();
++        if (was)
++          RecursivelyDeleteTriviallyDeadInstructions(was);
++      }
++    }
++  }
++}
++
+ void
+ runOptimizationPasses(llvm::Module &M, uint32_t shader_opt, ::SM50_SHADER_OPT_STATS2_DATA *stats2) {
+ 
+@@ -169,6 +230,7 @@ runOptimizationPasses(llvm::Module &M, uint32_t shader_opt, ::SM50_SHADER_OPT_ST
+ 
+   // Optimize the IR!
+   MPM.run(M, MAM);
++  RoundDoubleChoices(M);
+ }
+ 
+ void
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -451,6 +451,8 @@ initialize_vertex_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+       }
+       break;
+     }
++    case SemanticKind::ShadingRate:
++      break; // MGT: variable rate shading isn't offered, so what the shader asks for has no effect
+     default:
+       return unsupported(
+           "dxil: unsupported vertex shader output semantic " + std::to_string((uint32_t)element.semantic_kind)
+@@ -648,6 +650,8 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+       });
+       break;
+     }
++    case SemanticKind::ShadingRate:
++      break; // MGT: read as 0, one by one pixel, the only rate there is (EmitLoadInput)
+     default:
+       return unsupported(
+           "dxil: unsupported pixel shader input semantic " + std::to_string((uint32_t)element.semantic_kind)
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -587,10 +587,11 @@ Converter::TranslateTerminator(llvm::Instruction *Inst, llvm::BasicBlock *Return
+   }
+ 
+   auto *NewBB = ir.GetInsertBlock();
+-  SmallPtrSet<BasicBlock *, 4> Seen;
++  // MGT: a switch may lead to one block from several cases: its phis need an entry for each of them. Without, the module
++  // is malformed, and Apple's compiler crashes on it.
+   for (auto *Succ : successors(Inst->getParent())) {
+     auto Found = block_map_.find(Succ);
+-    if (Found == block_map_.end() || !Seen.insert(Succ).second)
++    if (Found == block_map_.end())
+       continue;
+     for (auto &InstInSucc : *Succ) {
+       auto *PHI = dyn_cast<PHINode>(&InstInSucc);
+@@ -2803,6 +2804,8 @@ Converter::EmitLoadInput(const CallInst &Call) {
+   const auto &signature = entry.inputs[*Element];
+   if (signature.start_row < 0 || signature.start_col < 0)
+     return unsupported("dxil: input signature element is not mapped");
++  if (signature.semantic_kind == SemanticKind::ShadingRate)
++    return (llvm::Value *)llvm::Constant::getNullValue(Call.getType()); // MGT: D3D12_SHADING_RATE_1X1
+   if (!ctx.resource.input.ptr_int4 || !ctx.resource.input.ptr_float4)
+     return unsupported("dxil: input register file is not available");
+ 
+@@ -2900,6 +2903,8 @@ Converter::EmitStoreOutput(const CallInst &Call) {
+   case SemanticKind::CullDistance:
+   case SemanticKind::PrimitiveID:
+     break;
++  case SemanticKind::ShadingRate:
++    return (llvm::Value *)nullptr; // MGT: variable rate shading isn't offered
+   case SemanticKind::Depth:
+   case SemanticKind::DepthLessEqual:
+   case SemanticKind::DepthGreaterEqual: {
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -393,13 +393,13 @@ public:
+   HRESULT STDMETHODCALLTYPE
+   CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState) {
+     debug_stats::PhaseTimer phase_timer(debug_stats::PhCreatePso);
+-    return dxmt::CreateGraphicsPipelineState(this, pDesc, riid, ppPipelineState);
++    return DebugChecked("CreateGraphicsPipelineState", nullptr, dxmt::CreateGraphicsPipelineState(this, pDesc, riid, ppPipelineState));
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState) {
+     debug_stats::PhaseTimer phase_timer(debug_stats::PhCreatePso);
+-    return dxmt::CreateComputePipelineState(this, pDesc, riid, ppPipelineState);
++    return DebugChecked("CreateComputePipelineState", nullptr, dxmt::CreateComputePipelineState(this, pDesc, riid, ppPipelineState));
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -1120,13 +1120,13 @@ public:
+     HRESULT hr = S_OK;
+     hr = ValidateHeapProperties(pHeapProps, HeapFlags, advertise_numa_);
+     if (FAILED(hr))
+-      return hr;
++      return DebugChecked("CreateCommittedResource (check)", pDesc, hr);
+     hr = ValidateResourceDescs(pDesc, pHeapProps);
+     if (FAILED(hr))
+-      return hr;
++      return DebugChecked("CreateCommittedResource (check)", pDesc, hr);
+     hr = ValidateResourceStates(InitialState, pHeapProps);
+     if (FAILED(hr))
+-      return hr;
++      return DebugChecked("CreateCommittedResource (check)", pDesc, hr);
+     switch (pDesc->Dimension) {
+     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+@@ -1168,13 +1168,13 @@ public:
+     HRESULT hr = S_OK;
+     hr = ValidateHeapProperties(&heap_desc.Properties, heap_desc.Flags, advertise_numa_);
+     if (FAILED(hr))
+-      return hr;
++      return DebugChecked("CreatePlacedResource (check)", pDesc, hr);
+     hr = ValidateResourceDescs(pDesc, &heap_desc.Properties);
+     if (FAILED(hr))
+-      return hr;
++      return DebugChecked("CreatePlacedResource (check)", pDesc, hr);
+     hr = ValidateResourceStates(InitialState, &heap_desc.Properties);
+     if (FAILED(hr))
+-      return hr;
++      return DebugChecked("CreatePlacedResource (check)", pDesc, hr);
+     switch (pDesc->Dimension) {
+     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+@@ -1788,7 +1788,7 @@ public:
+     }
+ 
+     if (desc_as.pShaderBytecode || desc_ms.pShaderBytecode)
+-      return dxmt::CreateMeshPipelineState(this, &desc_graphics, desc_as, desc_ms, riid, ppPipelineState);
++      return DebugChecked("CreateMeshPipelineState", nullptr, dxmt::CreateMeshPipelineState(this, &desc_graphics, desc_as, desc_ms, riid, ppPipelineState));
+ 
+     return CreateGraphicsPipelineState(&desc_graphics, riid, ppPipelineState);
+   }
+--- a/src/d3d12/d3d12_shader_cache.cpp
++++ b/src/d3d12/d3d12_shader_cache.cpp
+@@ -408,6 +408,7 @@ DefuseFma() {
+  * config.cpp.
+  */
+ constexpr uint32_t kCompilerCrashGuardRevision = 1;
++constexpr uint32_t kDXILRevision = 1;
+ 
+ bool
+ CompilerCrashGuard() {
+@@ -797,6 +798,31 @@ AsksTexture3DSize(const D3D12_SHADER_BYTECODE &bytecode) {
+   return false;
+ }
+ 
++// MGT: whether a shader is DXIL (Shader Model 6).
++static bool
++IsDXIL(const D3D12_SHADER_BYTECODE &bytecode) {
++  auto bytes = static_cast<const uint8_t *>(bytecode.pShaderBytecode);
++  size_t size = bytecode.BytecodeLength;
++  auto u32 = [&](size_t offset) {
++    uint32_t value;
++    memcpy(&value, bytes + offset, sizeof(value));
++    return value;
++  };
++  if (!bytes || size < 32 || memcmp(bytes, "DXBC", 4))
++    return false;
++  uint32_t chunk_count = u32(28);
++  if (chunk_count > 64 || 32 + size_t(chunk_count) * 4 > size)
++    return false;
++  for (uint32_t i = 0; i < chunk_count; i++) {
++    size_t chunk = u32(32 + i * 4);
++    if (chunk + 8 > size)
++      return false;
++    if (!memcmp(bytes + chunk, "DXIL", 4))
++      return true;
++  }
++  return false;
++}
++
+ // MGT: whether a shader has a rasterizer ordered view: its feature flags say so, or a declaration in its DXBC program.
+ static bool
+ HasOrderedView(const D3D12_SHADER_BYTECODE &bytecode) {
+@@ -871,6 +897,11 @@ HashShaderBytecode(Sha1HashState &state, const D3D12_SHADER_BYTECODE &bytecode)
+     state.update(uint32_t(0x64726775u)); // "ugrd"
+     state.update(kCompilerCrashGuardRevision);
+   }
++  // MGT: DXIL shaders converted before its switches, double constants and shading rates were right
++  if (CompilerCrashGuard() && IsDXIL(bytecode)) {
++    state.update(uint32_t(0x6c697864u)); // "dxil"
++    state.update(kDXILRevision);
++  }
+   if (VolumeSlices() && WritesTexture3D(bytecode)) {
+     state.update(uint32_t(0x6c6f7675u)); // "uvol"
+     state.update(kVolumeSlicesRevision);

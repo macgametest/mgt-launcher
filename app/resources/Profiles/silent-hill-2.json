@@ -1,0 +1,34 @@
+{
+  "id": "silent-hill-2",
+  "name": "Silent Hill 2",
+  "titles": [
+    "SILENT HILL 2 (2024)"
+  ],
+  "order": 70,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "2051029707",
+      "catalogId": "2051029707"
+    }
+  ],
+  "exeNames": [
+    "SHProto.exe",
+    "SHProto-Win64-Shipping.exe"
+  ],
+  "folderNames": [
+    "Silent Hill 2"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "The remake, 64-bit Direct3D 12, on D3DMetal. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings. At the first start it prepares its shaders.",
+  "shortNote": "The remake. Direct3D 12, with DLSS.",
+  "checkedByDefault": false
+}

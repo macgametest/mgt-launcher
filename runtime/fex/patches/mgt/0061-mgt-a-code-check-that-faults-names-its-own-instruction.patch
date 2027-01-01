@@ -1,0 +1,44 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: a code check that faults names its own instruction
+
+A check of the guest's code bytes that faulted (the code page was closed) was reported at the marked instruction before
+it, which then ran twice, and lost the upper halves of ymm registers that were not stored yet.
+---
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -887,7 +887,16 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         // It is potentially correctness bearing in that sense, but that is a
+         // side effect here and (if that behaviour is required) we should handle
+         // that more explicitly later.
+-        Thread->OpDispatcher->FlushRegisterCache(true);
++        // MGT: a block checked at its start whose decode did not end well keeps a check before every instruction, see below
++        const bool MGTCheckEach = !HbInlineUnit && Block.CheckAtBlockStart && Block.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS;
++        // MGT: a check of the code bytes before this instruction (EmitCodeCheck below) reads the guest's code page, which
++        // another thread may have closed since: that read is the instruction's fetch fault. So all of the guest's state is
++        // stored before it (the upper halves of ymm were kept back until the jump after the check, and lost), and the
++        // instruction gets a marker of its own. Without one the fault was reported at the last marked instruction before it,
++        // which had run already and ran once more after the page was opened (ARC Raiders).
++        const bool ChecksCode = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection || MGTCheckEach ||
++                                ((HbInlineUnit || Block.CheckAtBlockStart) && i == 0) || (HbInlineUnit && HbCheckAfterWrite);
++        Thread->OpDispatcher->FlushRegisterCache(!ChecksCode);
+ 
+         // An unmasked SSE/AVX exception traps on the host in the middle of the instruction's code and the fault's RIP
+         // is reconstructed from these markers, so every XMM instruction gets one when the traps can be armed
+@@ -898,7 +907,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+                                    (TableInfo->OpcodeDispatcher.OpDispatch == &IR::OpDispatchBuilder::DIVOp ||
+                                     TableInfo->OpcodeDispatcher.OpDispatch == &IR::OpDispatchBuilder::IDIVOp ||
+                                     TableInfo->OpcodeDispatcher.OpDispatch == &IR::OpDispatchBuilder::AAMOp);
+-        if (ExtendedDebugInfo || MayTrapFP || MayTrapDivide || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
++        if (ExtendedDebugInfo || MayTrapFP || MayTrapDivide || ChecksCode || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+           Thread->OpDispatcher->MarkGuestOpcode(InstAddress - GuestRIP);
+         }
+ 
+@@ -980,7 +989,6 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         // thread translated the same block again without end (a protected game whose code crosses into a page that
+         // is still closed: about 90,000 failed checks a second, no start). With a check before every instruction the
+         // instructions before it run, and the failed one starts a block of its own, as it does without this mode.
+-        const bool MGTCheckEach = !HbInlineUnit && Block.CheckAtBlockStart && Block.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS;
+         if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection || MGTCheckEach) {
+           EmitCodeCheck(InstAddress, DecodedInfo->InstSize, InstAddress);
+         } else if ((HbInlineUnit || Block.CheckAtBlockStart) && i == 0) {

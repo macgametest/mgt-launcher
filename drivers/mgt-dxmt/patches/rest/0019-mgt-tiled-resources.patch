@@ -1,0 +1,1906 @@
+Tiled resources, tier 2 (d3d12.tiledResources=False hides them), which DEATHLOOP needs: reserved textures and buffers on Metal's placement sparse resources, mapped by a Metal 4 queue in the order of the Direct3D queue. After Mullion (github.com/dttdrv/mullion, LGPL-2.1+), whose Metal findings (the tile past a buffer's end, sparse mip tails that keep nothing, aliased addresses) it uses. CheckAccessFullyMapped converts; shaders with it did not convert before, so no stored shader changes.
+
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -1567,6 +1567,14 @@
+     return EmitEval(Call, OpId);
+   case kOpMsad:
+     return EmitMSAD(Call);
++  case kOpCheckAccessFullyMapped: {
++    // MGT: the status is Metal's (BuildResRet): bit 0 is set where a texel read was not mapped. No shader with this
++    // converted before, so none that is in a cache changes.
++    auto Status = Get(Call.getArgOperand(1));
++    if (!Status)
++      return Status.takeError();
++    return ir.CreateICmpEQ(ir.CreateAnd(*Status, ir.getInt32(1)), ir.getInt32(0));
++  }
+   case kOpBfi:
+     return EmitBitfieldInsert(Call);
+   case kOpCBufferLoad:
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -23,6 +23,7 @@
+ #include "dxmt_format.hpp"
+ #include "d3d12_debug_dump.hpp"
+ #include "d3d12_shader_cache.hpp"
++#include "d3d12_tiling.hpp"
+ 
+ namespace dxmt {
+ 
+@@ -34,7 +35,55 @@
+ public:
+   MTLD3D12Buffer(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
+ 
++  // MGT: a reserved buffer (d3d12_tiling.hpp): none of what this driver does to small buffers for speed
+   HRESULT
++  InitializeReserved(const D3D12_RESOURCE_DESC *pDesc) {
++    desc_ = *pDesc;
++    heap_props_ = {D3D12_HEAP_TYPE_DEFAULT};
++    heap_flags_ = D3D12_HEAP_FLAG_NONE;
++    if (!desc_.Width || (desc_.Alignment && desc_.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) ||
++        (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
++      return E_INVALIDARG;
++    desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++    buffer = new Buffer(desc_.Width, device_->GetMTLDevice());
++    Flags<BufferAllocationFlag> flags;
++    if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
++      flags.set(BufferAllocationFlag::GpuWritable);
++    buffer->rename(buffer->allocate(flags, device_->sparse_page_size));
++    if (!buffer->current()->gpuAddress()) {
++      buffer = nullptr;
++      return E_OUTOFMEMORY;
++    }
++    versions_why = VersionWhyPrivate;
++    device_->RegisterResidencyAndVA(buffer->current());
++    tiling = std::make_shared<Tiling>(this);
++    device_->reserved_buffers.store(true, std::memory_order_release);
++    return S_OK;
++  }
++
++  // Metal makes no texture buffer over a sparse buffer. A view of whole 32-bit values is written as a structured one,
++  // whose memory the shader reads through its address (dxbc_converter_base's ReadPlainView); any other is a null view,
++  // and is named in the log.
++  bool
++  PlainViewOfReserved(DXGI_FORMAT ViewFormat, uint32_t BytesPerTexel, bool Written) {
++    bool plain = false;
++    switch (ViewFormat) {
++    case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
++    case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
++    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
++      plain = true;
++      break;
++    default:
++      break;
++    }
++    static std::atomic<int> logged{0};
++    if ((!plain || Written) && logged.fetch_add(1, std::memory_order_relaxed) < 20)
++      WARN("Tiled resources: a typed ", Written ? "UAV" : "SRV", " (format ", (int)ViewFormat, ") of a reserved buffer of ",
++           desc_.Width, " bytes: ", plain ? "read only, typed writes are dropped" : "not supported, reads give 0");
++    return plain;
++  }
++
++  HRESULT
+   Initialize(
+       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
+       const D3D12_CLEAR_VALUE *OptimizedClearValue, MTLD3D12Heap *pHeap, UINT64 Offset
+@@ -247,6 +296,8 @@
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+   GetHeapProperties(D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS *pFlags) {
++    if (tiling)
++      return E_INVALIDARG;
+     if (pHeapProps)
+       *pHeapProps = heap_props_;
+     if (pFlags)
+@@ -305,6 +356,11 @@
+     Slice.byteOffset = Format.BytesPerTexel * ViewDesc.Buffer.FirstElement;
+     Slice.byteLength = Format.BytesPerTexel * ViewDesc.Buffer.NumElements;
+ 
++    if (tiling) // MGT
++      return PlainViewOfReserved(ViewDesc.Format, Format.BytesPerTexel, false)
++                 ? Heap->AddShaderResourceView(Index, buffer.ptr(), Slice)
++                 : Heap->AddShaderResourceView(Index, &ViewDesc);
++
+     auto view = buffer->createView(view_descriptor);
+     return Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice);
+   };
+@@ -367,6 +423,11 @@
+     Slice.byteOffset = Format.BytesPerTexel * ViewDesc.Buffer.FirstElement;
+     Slice.byteLength = Format.BytesPerTexel * ViewDesc.Buffer.NumElements;
+ 
++    if (tiling) // MGT
++      return PlainViewOfReserved(ViewDesc.Format, Format.BytesPerTexel, true)
++                 ? Heap->AddUnorderedAccessView(Index, buffer.ptr(), Slice, nullptr, 0)
++                 : Heap->AddUnorderedAccessView(Index, &ViewDesc);
++
+     auto view = buffer->createView(view_descriptor);
+     return Heap->AddUnorderedAccessView(Index, buffer.ptr(), view, Slice);
+   };
+@@ -386,7 +447,21 @@
+       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
+       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    // MGT (from Mullion): a buffer's tiles are 64 KB runs of its bytes, all in its one subresource
++    if (!buffer || !buffer->current()->sparse_tile_count)
++      return NoTiling(TotalTileCount, PackedMipInfo, StandardTitleShape, SubresourceTilingCount);
++    const UINT tiles = UINT(buffer->current()->sparse_tile_count);
++    if (TotalTileCount)
++      *TotalTileCount = tiles;
++    if (PackedMipInfo)
++      *PackedMipInfo = {};
++    if (StandardTitleShape)
++      *StandardTitleShape = {D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES, 1, 1};
++    if (!SubresourceTilingCount)
++      return;
++    *SubresourceTilingCount = *SubresourceTilingCount && !FirstSubresourceTiling;
++    if (*SubresourceTilingCount && SubresourceTilings)
++      SubresourceTilings[0] = {tiles, 1, 1, 0};
+   };
+ };
+ 
+@@ -398,6 +473,18 @@
+ ) {
+   auto buffer = Com(new MTLD3D12Buffer(pDevice));
+   HRESULT hr = buffer->Initialize(pHeapProps, HeapFlags, pDesc, OptimizedClearValue, nullptr, 0);
++  if (FAILED(hr))
++    return hr;
++  if (!ppResource)
++    return S_FALSE;
++  return buffer->QueryInterface(riid, ppResource);
++}
++
++// MGT
++HRESULT
++CreateReservedBuffer(MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, REFIID riid, void **ppResource) {
++  auto buffer = Com(new MTLD3D12Buffer(pDevice));
++  HRESULT hr = buffer->InitializeReserved(pDesc);
+   if (FAILED(hr))
+     return hr;
+   if (!ppResource)
+--- a/src/d3d12/d3d12_buffer_versions.hpp
++++ b/src/d3d12/d3d12_buffer_versions.hpp
+@@ -124,7 +124,24 @@
+   std::multimap<uint64_t, Entry> eligible; // those with a version or put-off state, 64 KB at most
+   std::multimap<uint64_t, Entry> eligible_large; // the larger ones (put-off state only: few)
+   uint64_t max_len = 0, max_eligible_len = 0;
++  bool tiles_mapped = false; // MGT: tiles of reserved resources use its memory too
+ 
++  // MGT: from now on nothing placed in it is alone in its memory for sure
++  void
++  TilesMapped() {
++    std::lock_guard<dxmt::mutex> lock(mutex);
++    if (tiles_mapped)
++      return;
++    tiles_mapped = true;
++    for (auto *map : {&eligible, &eligible_large})
++      for (auto &[start, e] : *map) {
++        if (e.state)
++          e.state->Invalidate(VersionWhyAliased);
++        if (e.defer)
++          e.defer->Invalidate();
++      }
++  }
++
+   // Notes resource `owner` at [start, end). Ends the versions of every buffer whose range overlaps it and, when it
+   // has a version state itself, its own if it overlaps anything (or if that can't be told cheaply).
+   void
+@@ -144,7 +161,7 @@
+       if (it->second.end > start)
+         invalidate(it->second);
+     if (state || defer) {
+-      bool overlap = false;
++      bool overlap = tiles_mapped;
+       unsigned scanned = 0;
+       for (auto it = all.lower_bound(start > max_len ? start - max_len : 0); it != all.end() && it->first < end;
+            ++it) {
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1,3 +1,4 @@
++#include "d3d12_tiling.hpp"
+ #include "d3d12_raytracing.hpp"
+ #include "d3d12_state_object.hpp"
+ #include "airconv_ray.h"
+@@ -2093,7 +2094,81 @@
+       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
+       D3D12_TILE_COPY_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    // MGT (from Mullion): the buffer holds each tile as 64 KB of rows a full tile wide, in the region's order; packed
++    // tiles are undefined
++    auto res = static_cast<MTLD3D12Resource *>(tiled_resource);
++    if (!res || !res->tiling || !tile_region_start_coordinate || !tile_region_size || !buffer ||
++        !static_cast<MTLD3D12Resource *>(buffer)->buffer)
++      return;
++    if (!PreBlit())
++      return;
++    const Tiling &tiling = *res->tiling;
++    auto desc = res->GetDesc();
++    auto linear = static_cast<MTLD3D12Resource *>(buffer)->buffer->current()->buffer();
++    const bool in = flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE;
++    const UINT64 tile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
++    MTL_DXGI_FORMAT_DESC format{};
++    const UINT block = tiling.texture && SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc.Format, format)) &&
++                               (format.Flag & MTL_DXGI_FORMAT_BC)
++                           ? 4
++                           : 1;
++    auto &shape = tiling.shape;
++    for (UINT n = 0; n < tile_region_size->NumTiles; n++) {
++      const auto at = buffer_offset + n * tile;
++      const UINT index = tiling.index(*tile_region_start_coordinate, *tile_region_size, n);
++      if (index == Tiling::kNoTile)
++        continue;
++      auto place = tiling.place(index);
++      if (!tiling.texture) {
++        auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
++        auto tiled = res->buffer->current()->buffer();
++        const auto from = UINT64(place.origin.x) * tile;
++        cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
++        cmd.src = in ? linear : tiled;
++        cmd.src_offset = in ? at : from;
++        cmd.dst = in ? tiled : linear;
++        cmd.dst_offset = in ? from : at;
++        cmd.copy_length = std::min(tile, desc.Width - from);
++        continue;
++      }
++      if (place.level >= tiling.packed.NumStandardMips)
++        continue;
++      auto &texture = res->texture;
++      auto mip = [&](UINT size) { return std::max(size >> place.level, 1u); };
++      WMTOrigin origin{place.origin.x * shape.WidthInTexels, place.origin.y * shape.HeightInTexels,
++                       place.origin.z * shape.DepthInTexels};
++      WMTSize extent{
++          std::min<uint64_t>(shape.WidthInTexels, mip(texture->width()) - origin.x),
++          std::min<uint64_t>(shape.HeightInTexels, mip(texture->height()) - origin.y),
++          std::min<uint64_t>(shape.DepthInTexels, tiling.volume ? mip(texture->depth()) - origin.z : 1)
++      };
++      const uint32_t image = tile / shape.DepthInTexels, row = image / (shape.HeightInTexels / block);
++      if (in) {
++        auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
++        cmd.type = WMTBlitCommandCopyFromBufferToTexture;
++        cmd.src = linear;
++        cmd.src_offset = at;
++        cmd.bytes_per_row = row;
++        cmd.bytes_per_image = image;
++        cmd.size = extent;
++        cmd.dst = texture->current()->texture();
++        cmd.slice = place.slice;
++        cmd.level = place.level;
++        cmd.origin = origin;
++      } else {
++        auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
++        cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
++        cmd.src = texture->current()->texture();
++        cmd.slice = place.slice;
++        cmd.level = place.level;
++        cmd.origin = origin;
++        cmd.size = extent;
++        cmd.dst = linear;
++        cmd.offset = at;
++        cmd.bytes_per_row = row;
++        cmd.bytes_per_image = image;
++      }
++    }
+   };
+ 
+   void STDMETHODCALLTYPE ResolveSubresource(
+@@ -2264,6 +2339,15 @@
+       default:
+         // Aliasing, or a type this doesn't know: may concern any memory.
+         allocator_->NoteBarrier(0);
++        // MGT: a custom pass without work of its own is where the queue settles the caches of memory with two addresses
++        // (SettleAliases); one is enough for barriers with no pass between them
++        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING &&
++            device_->reserved_buffers.load(std::memory_order_acquire)) {
++          EndCommandListPass();
++          auto last = allocator_->encoder_last;
++          if (!last || last->type != EncoderType::Custom || static_cast<CustomEncoderData *>(last)->encode)
++            EncodeCustom(nullptr);
++        }
+         continue;
+       }
+       if (!resource) {
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -19,6 +19,7 @@
+ #include <algorithm>
+ #include <string>
+ #include <map>
++#include "d3d12_tiling.hpp"
+ #include "d3d12_shared.hpp"
+ #include "d3d12_debug_hitch.hpp"
+ #include "d3d12_debug_stats.hpp"
+@@ -420,6 +421,111 @@
+   // the Wait; the fence's GPU-only one with queueopt 4) and the value. Encoding thread only.
+   small_vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>, 4> pending_waits_;
+ 
++  /**
++   * MGT: tile mappings of reserved resources (d3d12_tiling.hpp; from Mullion). A Metal 4 queue makes them, in this
++   * queue's order: once the GPU is done with the work before, and before the work after is committed.
++   */
++  WMT::Reference<WMT::MTL4CommandQueue> mapping_queue_;
++  WMT::Reference<WMT::SharedEvent> mapped_;
++  uint64_t mapping_value_ = 0;
++  // the next command buffer waits for mapping_value_ on the GPU too (which orders the mapping memory across queues)
++  bool mapping_wait_ = false;
++
++  // MGT: an aliasing barrier while a reserved buffer has tiles. Such a buffer reaches its tiles' memory through GPU
++  // addresses of its own, and a placed resource over the same memory through others: a fence orders their passes, but
++  // caches keep what the first use through the other address left (Metal 4 has MTL4VisibilityOptionResourceAlias for
++  // it). The end of a command buffer and a wait for its event settle them (seen by Mullion; tests: d3d12_sparse_remap).
++  WMT::Reference<WMT::SharedEvent> alias_event_;
++  uint64_t alias_value_ = 0;
++
++  void
++  SettleAliases(WMT::Reference<WMT::CommandBuffer> &cmdbuf) {
++    if (!device_->buffer_tiles_mapped.load(std::memory_order_acquire))
++      return;
++    if (!alias_event_)
++      alias_event_ = device_->GetMTLDevice().newSharedEvent();
++    cmdbuf.encodeSignalEvent(alias_event_, ++alias_value_);
++    cmdbuf.commit();
++    cmdbuf = queue_.commandBuffer();
++    cmdbuf.encodeWaitForEvent(alias_event_, alias_value_);
++  }
++
++  using TileUpdate = std::function<void(WMT::MTL4CommandQueue)>;
++
++  void
++  MapTiles(TileUpdate &&update) {
++    Run([this, update = std::move(update)] {
++      if (!mapping_queue_) {
++        mapping_queue_ = device_->GetMTLDevice().newMTL4CommandQueue();
++        mapped_ = device_->GetMTLDevice().newSharedEvent();
++        if (!mapping_queue_ || !mapped_) {
++          ERR("Tiled resources: no Metal 4 queue");
++          mapping_queue_ = nullptr;
++          return;
++        }
++      }
++      // (a wait for another queue put off to the next command buffer comes before this too)
++      if (!pending_waits_.empty())
++        StartCommitting();
++      if (inflight_cmdbuf_count_.load(std::memory_order_acquire)) {
++        // the thread that lets the GPU go on may be waiting for room in this queue: held, as in HoldForSignal
++        auto held = [this](bool on) {
++          std::lock_guard<dxmt::mutex> lock(mutex_jobs_);
++          held_ = on;
++          cond_jobs_done_.notify_all();
++        };
++        const bool on_thread = OnEncodeThread();
++        if (on_thread)
++          held(true);
++        while (auto count = inflight_cmdbuf_count_.load(std::memory_order_acquire))
++          WaitWhileEqual(inflight_cmdbuf_count_, count);
++        if (on_thread)
++          held(false);
++      }
++      update(mapping_queue_);
++      mapping_queue_.signalEvent(mapped_, ++mapping_value_);
++      if (!mapped_.waitUntilSignaledValue(mapping_value_, 10000)) {
++        ERR("Tiled resources: Metal didn't finish a tile mapping within 10 seconds");
++        return;
++      }
++      // Metal's capture never sees the mapping queue's signal, so a captured command buffer would never be scheduled
++      static const bool capturable = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
++      mapping_wait_ = !capturable;
++    });
++  }
++
++  // Metal lets go of the memory a resource's unmapped tiles had when the resource next has a tile mapped: until then
++  // they read it, and take writes to it (seen of buffers, and of textures that shaders can write). A buffer has a tile
++  // past its end for this (BufferAllocation), mapped to the device's spare tile. A texture's mapped tile, copied onto
++  // itself, is such a mapping and changes none; with none mapped, its first tile is mapped to the spare tile and
++  // unmapped again, which leaves that one tile reading the spare one.
++  TileUpdate
++  SettleTiles(MTLD3D12Resource *resource) {
++    const Tiling &tiling = *resource->tiling;
++    WMT::Heap spare = device_->SpareTile(); // (the device keeps it)
++    if (!tiling.texture)
++      return [spare, buffer = Rc<BufferAllocation>(resource->buffer->current())](WMT::MTL4CommandQueue queue) {
++        queue.updateMappings(buffer->buffer(), false, spare, std::vector<WMTSparseBufferMapping>{
++            {WMTSparseMappingModeMap, buffer->sparse_tile_count, 1, 0}});
++      };
++    auto &mapped = resource->mapped_tiles;
++    auto bound = std::find(mapped.begin(), mapped.end(), true);
++    auto at = tiling.place(bound == mapped.end() ? 0 : UINT(bound - mapped.begin()));
++    Rc<TextureAllocation> texture = resource->texture->current();
++    if (bound != mapped.end())
++      return [texture, at](WMT::MTL4CommandQueue queue) {
++        queue.copyMappings(texture->texture(), texture->texture(), true, std::vector<WMTSparseTextureMappingCopy>{
++            {at.origin, at.size, at.level, at.slice, at.origin, at.level, at.slice}});
++      };
++    return [spare, texture, at](WMT::MTL4CommandQueue queue) {
++      for (auto mode : {WMTSparseMappingModeMap, WMTSparseMappingModeUnmap}) {
++        auto op = at;
++        op.mode = mode;
++        queue.updateMappings(texture->texture(), true, spare, std::vector<WMTSparseTextureMapping>{op});
++      }
++    };
++  }
++
+   bool
+   OnEncodeThread() const {
+     return encode_thread_id_.load(std::memory_order_relaxed) == GetCurrentThreadId();
+@@ -654,6 +760,9 @@
+       for (auto &[event, value] : queue->pending_waits_)
+         inflight.cmdbuf.encodeWaitForEvent(event, value);
+       queue->pending_waits_.clear();
++      if (queue->mapping_wait_) // MGT: MapTiles
++        inflight.cmdbuf.encodeWaitForEvent(queue->mapped_, queue->mapping_value_);
++      queue->mapping_wait_ = false;
+     };
+ 
+     ~CommittingScope() {
+@@ -730,7 +839,8 @@
+     desc_.NodeMask = 1; // typically 1 GPU only
+ 
+     auto metal_device = device_->GetMTLDevice();
+-    queue_ = metal_device.newCommandQueue(kCommandQueueSize);
++    // (MGT: with tiled resources a list may take more than one, SettleAliases)
++    queue_ = metal_device.newCommandQueue(kCommandQueueSize * (device_->sparse_page_size ? 16 : 1));
+     if (!queue_)
+       return E_FAIL;
+     queue_.addResidencySet(device_->GetGlobalResidencySet());
+@@ -825,7 +935,113 @@
+       const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts,
+       D3D12_TILE_MAPPING_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    // MGT (from Mullion): D3D12's regions and heap ranges, walked tile by tile together, become Metal operations over
++    // runs of tiles along x with consecutive heap tiles. Metal applies them in order, so a tile named twice keeps the
++    // last mapping.
++    auto res = static_cast<MTLD3D12Resource *>(resource);
++    if (!res || !res->tiling) {
++      WARN("UpdateTileMappings: not a reserved resource");
++      return;
++    }
++    const Tiling &tiling = *res->tiling;
++    auto target = static_cast<MTLD3D12Heap *>(heap);
++    const uint64_t heap_tiles =
++        target && target->heap ? target->GetDesc().SizeInBytes / D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES : 0;
++    D3D12_TILED_RESOURCE_COORDINATE coordinate{};
++    // no coordinates and no sizes: the whole resource; coordinates alone: a tile each
++    D3D12_TILE_REGION_SIZE size{};
++    size.NumTiles = region_start_coordinates ? 1 : tiling.total;
++    D3D12_TILE_RANGE_FLAGS range_flag = D3D12_TILE_RANGE_FLAG_NONE;
++    UINT range_size = ~0u, range_offset = 0;
++    std::vector<WMTSparseTextureMapping> operations;
++    auto &mapped = res->mapped_tiles;
++    bool outside = false, maps = false;
++    for (UINT region = 0, region_tile = 0, range = 0, range_tile = 0; region < region_count && range < range_count;) {
++      if (!range_tile) {
++        range_flag = range_flags ? range_flags[range] : D3D12_TILE_RANGE_FLAG_NONE;
++        // no counts: one range covers the regions, and several are a tile each
++        range_size = range_tile_counts ? range_tile_counts[range] : range_count == 1 ? ~0u : 1;
++        range_offset = heap_range_offsets ? heap_range_offsets[range] : 0;
++        if (!range_size) {
++          range++;
++          continue;
++        }
++      }
++      if (!region_tile) {
++        coordinate = region_start_coordinates ? region_start_coordinates[region] : coordinate;
++        size = region_sizes ? region_sizes[region] : size;
++        if (!size.NumTiles) {
++          region++;
++          continue;
++        }
++      }
++      const UINT tile = range_flag == D3D12_TILE_RANGE_FLAG_SKIP ? Tiling::kNoTile
++                                                                 : tiling.index(coordinate, size, region_tile);
++      if (tile != Tiling::kNoTile) {
++        auto op = tiling.place(tile);
++        op.heap_tile = range_flag == D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE ? range_offset : range_offset + range_tile;
++        op.mode = range_flag == D3D12_TILE_RANGE_FLAG_NULL ? WMTSparseMappingModeUnmap : WMTSparseMappingModeMap;
++        if (op.mode == WMTSparseMappingModeMap && op.heap_tile >= heap_tiles) {
++          op.mode = WMTSparseMappingModeUnmap;
++          outside = true;
++        }
++        maps |= op.mode == WMTSparseMappingModeMap;
++        if (tiling.texture)
++          mapped[tile] = op.mode == WMTSparseMappingModeMap;
++        auto *last = operations.empty() ? nullptr : &operations.back();
++        if (last && last->mode == op.mode && last->level == op.level && last->slice == op.slice &&
++            last->origin.y == op.origin.y && last->origin.z == op.origin.z &&
++            last->origin.x + last->size.width == op.origin.x &&
++            (op.mode == WMTSparseMappingModeUnmap || last->heap_tile + last->size.width == op.heap_tile))
++          last->size.width++;
++        else
++          operations.push_back(op);
++      } else if (range_flag != D3D12_TILE_RANGE_FLAG_SKIP) {
++        outside = true;
++      }
++      if (++range_tile == range_size)
++        range++, range_tile = 0;
++      if (++region_tile == size.NumTiles)
++        region++, region_tile = 0;
++    }
++    if (outside) {
++      static std::atomic<int> logged{0};
++      if (logged.fetch_add(1, std::memory_order_relaxed) < 5)
++        WARN("UpdateTileMappings: tiles outside the resource or the heap are left out");
++    }
++    // (a texture with all its memory has nothing to map in Metal)
++    if (operations.empty() || res->dense_tiles)
++      return;
++    if (maps)
++      target->placements->TilesMapped();
++    TileUpdate settle;
++    if (operations.back().mode == WMTSparseMappingModeUnmap)
++      settle = SettleTiles(res);
++    WMT::Reference<WMT::Heap> memory;
++    if (maps)
++      memory = target->heap;
++    if (maps && !tiling.texture)
++      device_->buffer_tiles_mapped.store(true, std::memory_order_release);
++    if (tiling.texture) {
++      MapTiles([texture = Rc<TextureAllocation>(res->texture->current()), memory, settle = std::move(settle),
++                operations = std::move(operations)](WMT::MTL4CommandQueue queue) {
++        queue.updateMappings(texture->texture(), true, memory, operations);
++        if (settle)
++          settle(queue);
++      });
++      return;
++    }
++    // a buffer's tiles are its x
++    std::vector<WMTSparseBufferMapping> ranges;
++    ranges.reserve(operations.size());
++    for (auto &op : operations)
++      ranges.push_back({op.mode, op.origin.x, op.size.width, op.heap_tile});
++    MapTiles([buffer = Rc<BufferAllocation>(res->buffer->current()), memory, settle = std::move(settle),
++              ranges = std::move(ranges)](WMT::MTL4CommandQueue queue) {
++      queue.updateMappings(buffer->buffer(), false, memory, ranges);
++      if (settle)
++        settle(queue);
++    });
+   };
+ 
+   void STDMETHODCALLTYPE CopyTileMappings(
+@@ -833,7 +1049,59 @@
+       ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
+       const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    // MGT (from Mullion)
++    auto src = static_cast<MTLD3D12Resource *>(src_resource), dst = static_cast<MTLD3D12Resource *>(dst_resource);
++    if (!src || !dst || !src->tiling || !dst->tiling || !dst_region_start_coordinate || !src_region_start_coordinate ||
++        !region_size || src->tiling->texture != dst->tiling->texture) {
++      WARN("CopyTileMappings: only between two reserved buffers or two reserved textures");
++      return;
++    }
++    const Tiling &source = *src->tiling, &destination = *dst->tiling;
++    std::vector<WMTSparseTextureMappingCopy> operations;
++    const auto mapped = src->mapped_tiles;
++    bool unmaps = false;
++    for (UINT n = 0; n < region_size->NumTiles; n++) {
++      const UINT from_tile = source.index(*src_region_start_coordinate, *region_size, n);
++      const UINT to_tile = destination.index(*dst_region_start_coordinate, *region_size, n);
++      if (from_tile == Tiling::kNoTile || to_tile == Tiling::kNoTile)
++        continue;
++      auto from = source.place(from_tile), to = destination.place(to_tile);
++      operations.push_back({from.origin, from.size, from.level, from.slice, to.origin, to.level, to.slice});
++      if (source.texture)
++        unmaps |= !(dst->mapped_tiles[to_tile] = mapped[from_tile]);
++    }
++    // regions of one resource may overlap, with the result of a copy through a temporary one. Metal copies the tiles
++    // in order, so a copy to later tiles goes from its last tile back, as memmove does
++    if (src == dst && region_size->NumTiles &&
++        destination.index(*dst_region_start_coordinate, *region_size, 0) >
++            source.index(*src_region_start_coordinate, *region_size, 0))
++      std::reverse(operations.begin(), operations.end());
++    // nor between textures of which either has all its memory: such a texture keeps its own
++    if (operations.empty() || src->dense_tiles || dst->dense_tiles)
++      return;
++    // a copy of a tile that is not mapped unmaps; which of a buffer's are is not kept
++    TileUpdate settle;
++    if (unmaps || !source.texture)
++      settle = SettleTiles(dst);
++    if (source.texture) {
++      MapTiles([from = Rc<TextureAllocation>(src->texture->current()), to = Rc<TextureAllocation>(dst->texture->current()),
++                settle = std::move(settle), operations = std::move(operations)](WMT::MTL4CommandQueue queue) {
++        queue.copyMappings(from->texture(), to->texture(), true, operations);
++        if (settle)
++          settle(queue);
++      });
++      return;
++    }
++    std::vector<WMTSparseBufferMappingCopy> ranges;
++    ranges.reserve(operations.size());
++    for (auto &op : operations)
++      ranges.push_back({op.origin.x, 1, op.destination_origin.x});
++    MapTiles([from = Rc<BufferAllocation>(src->buffer->current()), to = Rc<BufferAllocation>(dst->buffer->current()),
++              settle = std::move(settle), ranges = std::move(ranges)](WMT::MTL4CommandQueue queue) {
++      queue.copyMappings(from->buffer(), to->buffer(), false, ranges);
++      if (settle)
++        settle(queue);
++    });
+   };
+ 
+   // What ExecuteCommandLists needs of a command list, taken while it's called: the game may reset the list as soon
+@@ -3929,6 +4197,10 @@
+           close_open();
+           // (it's handed fence_ alone: fence_ has to cover everything first)
+           RelaxJoinPass(cmdbuf);
++          if (!static_cast<CustomEncoderData *>(current)->encode) { // MGT
++            SettleAliases(cmdbuf);
++            break;
++          }
+           debug_stats::Add(debug_stats::MetalOtherPasses);
+           static_cast<CustomEncoderData *>(current)->encode(cmdbuf, fence_);
+           prof("upscaling or frame generation input");
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -34,6 +34,7 @@
+ #include "d3d12_raytracing.hpp"
+ #include "d3d12_state_object.hpp"
+ #include "d3d12_shared.hpp"
++#include "d3d12_tiling.hpp"
+ #include "log/log.hpp"
+ #include <map>
+ #include "d3d10_1.h"
+@@ -210,6 +211,11 @@
+ 
+   D3D_FEATURE_LEVEL min_feature_level_;
+ 
++  // MGT: tiled resources
++  dxmt::mutex tiles_lock_;
++  WMT::Reference<WMT::Heap> spare_tile_;
++  std::map<std::array<uint64_t, 6>, std::pair<bool, std::pair<uint64_t, uint64_t>>> sparse_tails_;
++
+ public:
+   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL min_feature_level) :
+       adapter_(adapter),
+@@ -227,6 +233,13 @@
+       return E_FAIL;
+     }
+     format_inspector_.Inspect(GetMTLDevice());
++
++    // MGT: tiled resources, where a page size of Metal's has Direct3D's tiles of 64 KB (macOS 26.4)
++    static const bool tiled = Config::getInstance().getOption<bool>("d3d12.tiledResources", true);
++    if (tiled && GetMTLDevice().supportsPlacementSparse())
++      for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})
++        if (GetMTLDevice().sparseTileSizeInBytes(page) == D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES)
++          sparse_page_size = page;
+     
+     WMTDepthStencilInfo info{};
+     info.depth_compare_function = WMTCompareFunctionAlways;
+@@ -554,7 +567,9 @@
+       out->DoublePrecisionFloatShaderOps = FALSE;
+       out->OutputMergerLogicOp = TRUE; // done by Metal on the pipeline (see InitializePSO)
+       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
+-      out->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
++      // MGT: tier 3 is volumes on top, whose tiles Metal shapes unlike Direct3D
++      out->TiledResourcesTier =
++          sparse_page_size ? D3D12_TILED_RESOURCES_TIER_2 : D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+       // Tier 3 at every shader model, as every current PC GPU and D3DMetal report: the converter reads any heap entry
+       // through tables of any size and kind (unbounded CBV and UAV ranges included), and heaps have no size limit here.
+       // Tier 2 caps a shader-visible heap at 1,000,000 descriptors, and Unreal Engine 5 games that ask for a bigger
+@@ -785,7 +800,8 @@
+                     D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE |
+                     D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX |
+                     D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX;
+-      // No D3D12_FORMAT_SUPPORT2_TILED: the device reports no tiled resources tier.
++      if (sparse_page_size && any_bit_set(capability & FormatCapability::Sparse)) // MGT
++        support2 |= D3D12_FORMAT_SUPPORT2_TILED;
+       out->Support1 = (D3D12_FORMAT_SUPPORT1)support1;
+       out->Support2 = (D3D12_FORMAT_SUPPORT2)support2;
+       return S_OK;
+@@ -1177,7 +1193,17 @@
+       const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource
+   ) {
+-    return DebugChecked("CreateReservedResource", pDesc, E_NOTIMPL);
++    InitReturnPtr(resource);
++    // MGT: d3d12_tiling.hpp
++    if (!sparse_page_size)
++      return DebugChecked("CreateReservedResource", pDesc, E_NOTIMPL);
++    if (!pDesc)
++      return E_INVALIDARG;
++    if (pDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
++      return DebugChecked("CreateReservedTexture", pDesc, CreateReservedTexture(this, pDesc, InitialState, riid, resource));
++    if (OptimizedClearValue)
++      return E_INVALIDARG;
++    return DebugChecked("CreateReservedBuffer", pDesc, CreateReservedBuffer(this, pDesc, riid, resource));
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -1508,7 +1534,11 @@
+       D3D12_TILE_SHAPE *StandardTileShape, UINT *SubresourceTilingCount, UINT FirstSubresourceTiling,
+       D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    if (pResource)
++      static_cast<MTLD3D12Resource *>(pResource)->GetResourceTiling(
++          TotalTileCount, PackedMipInfo, StandardTileShape, SubresourceTilingCount, FirstSubresourceTiling,
++          SubresourceTilings
++      );
+   };
+ 
+   LUID *STDMETHODCALLTYPE
+@@ -1846,7 +1876,11 @@
+       const D3D12_CLEAR_VALUE *OptimizedClearValue, ID3D12ProtectedResourceSession *pSession, REFIID riid,
+       void **ppResource
+   ) {
+-    return NotImplementedOnce("CreateReservedResource1");
++    if (pSession) {
++      InitReturnPtr(ppResource);
++      return DXGI_ERROR_UNSUPPORTED;
++    }
++    return CreateReservedResource(pDesc, InitialState, OptimizedClearValue, riid, ppResource);
+   }
+ 
+   D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
+@@ -2233,6 +2267,45 @@
+     if (removed_count)
+       residency_set_.removeAllocations(removed, removed_count);
+     residency_set_.commit();
++  }
++
++  // MGT: tiled resources, both from Mullion
++  WMT::Heap
++  SpareTile() final {
++    std::unique_lock<dxmt::mutex> lock(tiles_lock_);
++    if (!spare_tile_) {
++      WMTHeapInfo info{};
++      info.sparse_page_size = sparse_page_size;
++      info.size = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
++      info.type = WMTHeapTypePlacementForTiles;
++      spare_tile_ = GetMTLDevice().newHeap(info);
++      RegisterResidency(spare_tile_);
++    }
++    return spare_tile_;
++  }
++
++  bool
++  SparseTailHolds(const WMTTextureInfo &Info, DXGI_FORMAT Format, std::pair<uint64_t, uint64_t> &Tail) final {
++    std::array<uint64_t, 6> key{uint64_t(Info.type), uint64_t(Info.pixel_format), Info.width, Info.height,
++                                uint64_t(Info.depth) << 32 | Info.array_length, Info.mipmap_level_count};
++    std::unique_lock<dxmt::mutex> lock(tiles_lock_);
++    if (auto found = sparse_tails_.find(key); found != sparse_tails_.end()) {
++      Tail = found->second.second;
++      return found->second.first;
++    }
++    MTL_DXGI_FORMAT_DESC format{};
++    const bool compressed =
++        SUCCEEDED(MTLQueryDXGIFormat(GetMTLDevice(), Format, format)) && (format.Flag & MTL_DXGI_FORMAT_BC);
++    const uint32_t block = compressed ? 4 : 1;
++    // (Alloy keeps a compressed format's bytes a block in BlockSize)
++    const uint32_t bytes = compressed ? format.BlockSize : format.BytesPerTexel;
++    bool holds = GetMTLDevice().sparseTailHolds(Info, sparse_page_size, block, block, bytes, Tail);
++    if (!holds)
++      WARN("Tiled resources: Metal keeps nothing in some small mips of a sparse ", Info.width, "x", Info.height,
++           " texture of format ", uint32_t(Format), " with ", (uint32_t)Info.mipmap_level_count, " mips, from mip ",
++           Tail.first, ": such textures hold all their memory");
++    sparse_tails_[key] = {holds, Tail};
++    return holds;
+   }
+ 
+   RayScenes &
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -111,6 +111,12 @@
+   uint8_t versions_why = VersionWhyNone;
+   // A buffer WriteBufferImmediate's writes into may be put off for (d3d12_buffer_versions.hpp), else null.
+   BufferDeferState *defers = nullptr;
++  // MGT: a reserved resource's tiles (d3d12_tiling.hpp), else null
++  std::shared_ptr<const struct Tiling> tiling;
++  // a reserved texture's tiles that are mapped, as the calls so far say
++  std::vector<bool> mapped_tiles;
++  // a reserved texture that holds all its memory, as Metal would lose what a sparse one's tail holds
++  bool dense_tiles = false;
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+   CreateShaderResourceView(const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) = 0;
+@@ -356,6 +362,17 @@
+   virtual InternalCommandLibrary& GetLib() = 0;
+ 
+   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
++
++  // MGT: tiled resources (d3d12_tiling.hpp): the page size whose tiles are Direct3D's 64 KB, 0 without them
++  WMTSparsePageSize sparse_page_size = WMTSparsePageSize(0);
++  // whether a reserved buffer exists, and whether one ever had a tile mapped (never false again): only then has an
++  // aliasing barrier caches to settle (MTLD3D12CommandQueueImpl::SettleAliases)
++  std::atomic<bool> reserved_buffers{false};
++  std::atomic<bool> buffer_tiles_mapped{false};
++  // a heap of one tile, never read for its contents
++  virtual WMT::Heap SpareTile() = 0;
++  // whether Metal keeps what a sparse texture's mip tail is given, and the tail's first mip and bytes
++  virtual bool SparseTailHolds(const WMTTextureInfo &Info, DXGI_FORMAT Format, std::pair<uint64_t, uint64_t> &Tail) = 0;
+ 
+   EventListener event_listener;
+ 
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -108,6 +108,11 @@
+     info.size = size_aligned + BufferTailBytes();
+     info.sparse_page_size = WMTSparsePageSize16;
+     info.type = WMTHeapTypePlacement;
++    // MGT: tiles of reserved resources may be mapped to it
++    if (device_->sparse_page_size) {
++      info.sparse_page_size = device_->sparse_page_size;
++      info.type = WMTHeapTypePlacementForTiles;
++    }
+ 
+     heap = device_->GetMTLDevice().newHeap(info);
+     if (!heap)
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_device.hpp"
++#include "d3d12_tiling.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "d3d12_shared.hpp"
+ #include "dxmt_format.hpp"
+@@ -453,6 +454,67 @@
+     return S_OK;
+   };
+ 
++  // MGT: a reserved texture (d3d12_tiling.hpp, from Mullion)
++  std::pair<uint64_t, uint64_t> tail_{}; // its mip tail's first mip and bytes
++  WMTSize tile_shape_{};                 // set for reserved textures alone
++
++  HRESULT
++  InitializeReserved(const D3D12_RESOURCE_DESC *pDesc) {
++    desc_ = *pDesc;
++    heap_props_ = {D3D12_HEAP_TYPE_DEFAULT};
++    heap_flags_ = D3D12_HEAP_FLAG_NONE;
++    auto device = device_->GetMTLDevice();
++    MTL_DXGI_FORMAT_DESC format;
++    if (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
++        desc_.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE ||
++        FAILED(MTLQueryDXGIFormat(device, desc_.Format, format)) || format.PlanarCount > 1)
++      return E_INVALIDARG;
++    WMTTextureInfo info;
++    if (HRESULT hr = PopulateWMTTextureInfo(device, info, desc_); FAILED(hr))
++      return hr;
++    if (!desc_.MipLevels)
++      desc_.MipLevels = info.mipmap_level_count;
++    if (!desc_.Alignment)
++      desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++    info.options = WMTResourceOptions(info.options | WMTResourceStorageModePrivate);
++
++    const auto page_size = device_->sparse_page_size;
++    const auto shape = device.sparseTileSize(info.type, info.pixel_format, info.sample_count, page_size);
++    if (!shape.width || !shape.height || !shape.depth)
++      return E_INVALIDARG;
++    if (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.DepthOrArraySize > 1) {
++      // tier 2 arrays can't have packed mips (D3D11.3 5.9.7.2)
++      auto extent = GetResourceExtent(desc_, info.mipmap_level_count - 1);
++      if (extent.right < shape.width || extent.bottom < shape.height)
++        return E_INVALIDARG;
++    }
++
++    texture = new Texture(info, device);
++    texture->setViewFormatGuard(debug_stats::TexOpt() & debug_stats::TexOptTypedNoFormatView);
++    pixel_format_view_ = info.usage & WMTTextureUsagePixelFormatView;
++    // where Metal would lose what the tail holds, the texture is an ordinary one, whose tiles the game maps all the same
++    dense_tiles = !device_->SparseTailHolds(info, desc_.Format, tail_);
++    Flags<TextureAllocationFlag> flags = {};
++    flags.set(TextureAllocationFlag::CpuInvisible);
++    texture->rename(dense_tiles ? texture->allocate(flags) : texture->allocate(flags, page_size));
++    if (!texture->current()->texture()) {
++      texture = nullptr;
++      return E_OUTOFMEMORY;
++    }
++    device_->RegisterResidency(texture->current()->texture());
++    if (dense_tiles) {
++      mem_kind_ = debug_stats::MkTexture;
++      mem_size_ = pageable_bytes = device.heapTextureSizeAndAlign(info).size;
++      debug_stats::MemAdd(mem_kind_, mem_size_);
++    } else {
++      tail_ = texture->current()->texture().sparseTail();
++    }
++    tile_shape_ = shape;
++    tiling = std::make_shared<Tiling>(this);
++    mapped_tiles.resize(tiling->total);
++    return S_OK;
++  }
++
+   // MGT: a texture another device made (d3d12_shared.cpp). Its Metal texture is as that device asked for it, so its
+   // format and usage are read from it, not worked out from `Desc`.
+   HRESULT
+@@ -634,6 +696,8 @@
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+   GetHeapProperties(D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS *pFlags) {
++    if (tiling) // MGT
++      return E_INVALIDARG;
+     if (pHeapProps)
+       *pHeapProps = heap_props_;
+     if (pFlags)
+@@ -1133,7 +1197,59 @@
+       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
+       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    // MGT (from Mullion): tiles as D3D12 numbers them: each array slice's standard mips in order, then its packed mips,
++    // which are Metal's mip tail. Shapes and the tail are Metal's.
++    if (!tile_shape_.width)
++      return NoTiling(TotalTileCount, PackedMipInfo, StandardTitleShape, SubresourceTilingCount);
++    const bool volume = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
++    const UINT mips = desc_.MipLevels, slices = volume ? 1 : desc_.DepthOrArraySize;
++    const D3D12_TILE_SHAPE shape{UINT(tile_shape_.width), UINT(tile_shape_.height), UINT(tile_shape_.depth)};
++    auto tiles = [&](UINT mip) {
++      auto extent = [&](uint64_t size, UINT tile) {
++        return UINT((std::max<uint64_t>(size >> mip, 1) + tile - 1) / tile);
++      };
++      return D3D12_SUBRESOURCE_TILING{
++          extent(desc_.Width, shape.WidthInTexels), UINT16(extent(desc_.Height, shape.HeightInTexels)),
++          UINT16(volume ? extent(desc_.DepthOrArraySize, shape.DepthInTexels) : 1), 0
++      };
++    };
++    auto count_of = [&](UINT mip) {
++      auto t = tiles(mip);
++      return t.WidthInTiles * t.HeightInTiles * t.DepthInTiles;
++    };
++    D3D12_PACKED_MIP_INFO packed{};
++    packed.NumStandardMips = UINT8(std::min<uint64_t>(tail_.first, mips));
++    packed.NumPackedMips = UINT8(mips - packed.NumStandardMips);
++    constexpr uint64_t kTile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
++    packed.NumTilesForPackedMips = packed.NumPackedMips ? UINT((tail_.second + kTile - 1) / kTile) : 0;
++    UINT per_slice = 0;
++    for (UINT mip = 0; mip < packed.NumStandardMips; mip++)
++      per_slice += count_of(mip);
++    // without packed mips the start is 0 (D3D12_PACKED_MIP_INFO)
++    packed.StartTileIndexInOverallResource = packed.NumPackedMips ? per_slice : 0;
++    per_slice += packed.NumTilesForPackedMips;
++    if (TotalTileCount)
++      *TotalTileCount = per_slice * slices;
++    if (PackedMipInfo)
++      *PackedMipInfo = packed;
++    if (StandardTitleShape)
++      *StandardTitleShape = shape;
++    if (!SubresourceTilingCount)
++      return;
++    const UINT all = mips * slices;
++    const UINT count = SubresourceTilings ? std::min(*SubresourceTilingCount, all - std::min(FirstSubresourceTiling, all)) : 0;
++    for (UINT i = 0; i < count; i++) {
++      UINT subresource = FirstSubresourceTiling + i, mip = subresource % mips, start = subresource / mips * per_slice;
++      if (mip >= packed.NumStandardMips) {
++        SubresourceTilings[i] = {0, 0, 0, D3D12_PACKED_TILE};
++        continue;
++      }
++      for (UINT m = 0; m < mip; m++)
++        start += count_of(m);
++      SubresourceTilings[i] = tiles(mip);
++      SubresourceTilings[i].StartTileIndexInOverallResource = start;
++    }
++    *SubresourceTilingCount = count;
+   };
+ };
+ 
+@@ -1145,6 +1261,21 @@
+ ) {
+   auto texture = Com(new MTLD3D12Texture(pDevice));
+   HRESULT hr = texture->Initialize(pHeapProps, HeapFlags, pDesc, InitialState, nullptr, 0);
++  if (FAILED(hr))
++    return hr;
++  if (!ppResource)
++    return S_FALSE;
++  return texture->QueryInterface(riid, ppResource);
++}
++
++// MGT
++HRESULT
++CreateReservedTexture(
++    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, REFIID riid,
++    void **ppResource
++) {
++  auto texture = Com(new MTLD3D12Texture(pDevice));
++  HRESULT hr = texture->InitializeReserved(pDesc);
+   if (FAILED(hr))
+     return hr;
+   if (!ppResource)
+--- /dev/null
++++ b/src/d3d12/d3d12_tiling.hpp
+@@ -0,0 +1,107 @@
++/*
++ * MGT: tiled (reserved) resources. From Mullion (LGPL-2.1+): its MTLD3D12 Tiling, tile mappings and tail check, fitted
++ * to this driver's queue.
++ *
++ * A reserved resource is a Metal placement sparse one: it has addresses, and memory only where a Metal 4 queue mapped
++ * tiles of a placement heap to it (MTLD3D12CommandQueue::UpdateTileMappings). Needs macOS 26.4 (supportsPlacementSparse);
++ * d3d12.tiledResources = False turns it off, and the device then says it has none, as before.
++ */
++#pragma once
++#include "d3d12_device.hpp"
++#include <vector>
++
++namespace dxmt {
++
++// what GetResourceTiling says of a resource that is not reserved
++inline void
++NoTiling(UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTileShape,
++         UINT *SubresourceTilingCount) {
++  if (TotalTileCount)
++    *TotalTileCount = 0;
++  if (PackedMipInfo)
++    *PackedMipInfo = {};
++  if (StandardTileShape)
++    *StandardTileShape = {};
++  if (SubresourceTilingCount)
++    *SubresourceTilingCount = 0;
++}
++
++// a resource's tiles as D3D12 numbers them (MTLD3D12Resource::GetResourceTiling); made once, with the resource
++struct Tiling {
++  static constexpr UINT kNoTile = ~0u;
++
++  std::vector<D3D12_SUBRESOURCE_TILING> subresources;
++  D3D12_PACKED_MIP_INFO packed{};
++  D3D12_TILE_SHAPE shape{};
++  UINT total = 0, mips = 1, per_slice = 0;
++  bool texture, volume;
++
++  Tiling(MTLD3D12Resource *pResource) {
++    D3D12_RESOURCE_DESC desc;
++    pResource->GetDesc(&desc);
++    texture = desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
++    volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
++    mips = texture ? desc.MipLevels : 1;
++    UINT slices = texture && !volume ? desc.DepthOrArraySize : 1;
++    UINT count = mips * slices;
++    subresources.resize(count);
++    pResource->GetResourceTiling(&total, &packed, &shape, &count, 0, subresources.data());
++    per_slice = total / slices;
++    // where a slice's packed tiles start, or its end without any
++    if (!packed.NumPackedMips)
++      packed.StartTileIndexInOverallResource = per_slice;
++  }
++
++  // the tile a region's `n`th tile is: in a box, walking x, then y, then z; otherwise the next ones in number.
++  // kNoTile where the region leaves the resource
++  UINT
++  index(const D3D12_TILED_RESOURCE_COORDINATE &c, const D3D12_TILE_REGION_SIZE &size, UINT n) const {
++    if (c.Subresource >= subresources.size())
++      return kNoTile;
++    auto &sub = subresources[c.Subresource];
++    UINT slice_start = c.Subresource / mips * per_slice, tile;
++    if (sub.StartTileIndexInOverallResource == D3D12_PACKED_TILE) {
++      tile = slice_start + packed.StartTileIndexInOverallResource + c.X + n;
++    } else {
++      UINT x = c.X, y = c.Y, z = c.Z;
++      if (size.UseBox) {
++        if (!size.Width || !size.Height)
++          return kNoTile;
++        x += n % size.Width, y += n / size.Width % size.Height, z += n / (size.Width * size.Height);
++        n = 0;
++      }
++      // an array's depth is the same mip of the next slices; a volume's is its own
++      if (!volume && c.Subresource + uint64_t(z) * mips >= subresources.size())
++        return kNoTile;
++      auto &at = volume ? sub : subresources[c.Subresource + z * mips];
++      tile = at.StartTileIndexInOverallResource + x + at.WidthInTiles * (y + (volume ? at.HeightInTiles * z : 0)) + n;
++    }
++    return tile < total ? tile : kNoTile;
++  }
++
++  // where a tile is in Metal's terms: level, slice and tile coordinates; packed tiles are the tail's, along x
++  WMTSparseTextureMapping
++  place(UINT tile) const {
++    UINT slice = tile / per_slice, r = tile % per_slice;
++    if (r >= packed.StartTileIndexInOverallResource)
++      return {0, {r - packed.StartTileIndexInOverallResource, 0, 0}, {1, 1, 1}, packed.NumStandardMips, slice};
++    if (!texture)
++      return {0, {r, 0, 0}, {1, 1, 1}, 0, 0};
++    UINT mip = 0;
++    while (mip + 1 < packed.NumStandardMips && subresources[mip + 1].StartTileIndexInOverallResource <= r)
++      mip++;
++    auto &sub = subresources[mip];
++    r -= sub.StartTileIndexInOverallResource;
++    return {0, {r % sub.WidthInTiles, r / sub.WidthInTiles % sub.HeightInTiles, r / (sub.WidthInTiles * sub.HeightInTiles)},
++            {1, 1, 1}, mip, slice};
++  }
++};
++
++HRESULT CreateReservedTexture(
++    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, REFIID riid,
++    void **ppResource
++);
++
++HRESULT CreateReservedBuffer(MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, REFIID riid, void **ppResource);
++
++} // namespace dxmt
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -73,6 +73,23 @@
+   mappedMemory_ = info_.memory.get_accessible_or_null();
+ }
+ 
++// MGT: from Mullion
++BufferAllocation::BufferAllocation(
++    WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size
++) :
++    info_(info),
++    flags_(flags) {
++  // whole tiles, which map one by one
++  const uint64_t tile = device.sparseTileSizeInBytes(page_size);
++  info_.length = align(info_.length, tile);
++  sparse_tile_count = info_.length / tile;
++  suballocation_size_ = info_.length;
++  fenceTrackers.resize(suballocation_count_);
++  // and a tile more, which stays mapped (MTLD3D12CommandQueueImpl::SettleTiles)
++  obj_ = device.newPlacementSparseBuffer(info_.length + tile, info_.options, page_size, gpuAddress_);
++  mappedMemory_ = nullptr;
++}
++
+ void
+ BufferAllocation::free() {
+   if (placed_buffer) {
+@@ -235,6 +252,16 @@
+   info.length = std::min<uint64_t>(length_ + allocation_tail_, limit);
+   info.options = WMTResourceHazardTrackingModeUntracked;
+   return new BufferAllocation(device_, info, flags);
++};
++
++Rc<BufferAllocation>
++Buffer::allocate(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size) {
++  WMTBufferInfo info;
++  info.memory.set(0);
++  info.length = length_;
++  info.options = WMTResourceOptions(WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate);
++  flags.set(BufferAllocationFlag::CpuInvisible);
++  return new BufferAllocation(device_, info, flags, page_size);
+ };
+ 
+ Rc<BufferAllocation>
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -157,8 +157,13 @@
+ 
+   DXMT_RESOURCE_RESIDENCY_STATE residencyState;
+   small_vector<GenericAccessTracker, 1> fenceTrackers;
++  // MGT: the tiles of a placement sparse buffer, 0 for others; one more follows them, for the queue's own use
++  uint64_t sparse_tile_count = 0;
+ 
+ private:
++  BufferAllocation(
++      WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size
++  );
+   BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags);
+   BufferAllocation(
+       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
+@@ -199,6 +204,9 @@
+   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset);
+   // Alloy: over memory the game already has (a D3D12 heap opened from an address); at most `limit` bytes of it.
+   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, void *memory, uint64_t limit);
++
++  // MGT: placement sparse, without memory of its own (tiled resources)
++  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size);
+ 
+   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
+ 
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -245,6 +245,15 @@
+ }
+ 
+ Rc<TextureAllocation>
++Texture::allocate(Flags<TextureAllocationFlag> flags, WMTSparsePageSize page_size) {
++  WMTTextureInfo info = info_; // copy
++  info.mach_port = 0;
++  info.options = WMTResourceOptions(WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate);
++  flags.set(TextureAllocationFlag::CpuInvisible);
++  return new TextureAllocation(this, device_.newPlacementSparseTexture(info, page_size), info, flags);
++}
++
++Rc<TextureAllocation>
+ Texture::import(mach_port_t mach_port) {
+   Flags<TextureAllocationFlag> flags;
+   WMTTextureInfo info;
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -294,6 +294,8 @@
+   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags);
+   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset = 0);
+   Rc<TextureAllocation> import(mach_port_t mach_port);
++  // MGT: placement sparse, without memory of its own (tiled resources)
++  Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMTSparsePageSize page_size);
+ 
+   TextureView &view(TextureViewKey key);
+   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -223,6 +223,14 @@
+ 
+ class Texture : public Resource {
+ public:
++  // a placement sparse texture's mip tail: its first mip, and its bytes
++  std::pair<uint64_t, uint64_t>
++  sparseTail() const {
++    uint64_t first_mip, bytes;
++    MTLTexture_sparseTail(handle, &first_mip, &bytes);
++    return {first_mip, bytes};
++  }
++
+   Reference<Texture>
+   newTextureView(
+       WMTPixelFormat format, WMTTextureType texture_type, uint16_t level_start, uint16_t level_count,
+@@ -729,6 +737,34 @@
+   }
+ };
+ 
++// maps tiles of placement sparse resources to tiles of placement heaps (Metal 4)
++class MTL4CommandQueue : public Object {
++public:
++  template <typename Operation>
++  void
++  updateMappings(Object resource, bool texture, Object heap, const std::vector<Operation> &operations) {
++    MTL4CommandQueue_updateMappings(handle, resource.handle, texture, heap.handle, operations.data(), operations.size());
++  }
++
++  template <typename Operation>
++  void
++  copyMappings(Object source, Object destination, bool texture, const std::vector<Operation> &operations) {
++    MTL4CommandQueue_copyMappings(
++        handle, source.handle, destination.handle, texture, operations.data(), operations.size()
++    );
++  }
++
++  void
++  signalEvent(Event event, uint64_t value) {
++    MTL4CommandQueue_event(handle, event.handle, value, false);
++  }
++
++  void
++  waitForEvent(Event event, uint64_t value) {
++    MTL4CommandQueue_event(handle, event.handle, value, true);
++  }
++};
++
+ class CommandQueue : public Object {
+ public:
+   CommandBuffer
+@@ -929,6 +965,46 @@
+   Reference<ResidencySet>
+   newResidencySet(uint64_t init_capacity, Error &error) {
+     return Reference<ResidencySet>(MTLDevice_newResidencySet(handle, init_capacity, &error.handle));
++  }
++
++  // MGT: tiled resources (from Mullion, LGPL-2.1+)
++  bool
++  supportsPlacementSparse() const {
++    return MTLDevice_supportsPlacementSparse(handle);
++  }
++
++  uint64_t
++  sparseTileSizeInBytes(WMTSparsePageSize page_size) const {
++    return MTLDevice_sparseTileSizeInBytes(handle, page_size);
++  }
++
++  // whether Metal keeps a placement sparse texture's tail (MTLDevice_sparseTailHolds), and the tail: first mip, bytes
++  bool
++  sparseTailHolds(
++      const WMTTextureInfo &info, WMTSparsePageSize page_size, uint32_t block_width, uint32_t block_height, uint32_t block_bytes,
++      std::pair<uint64_t, uint64_t> &tail
++  ) const {
++    return MTLDevice_sparseTailHolds(handle, &info, page_size, block_width, block_height, block_bytes, &tail.first, &tail.second);
++  }
++
++  WMTSize
++  sparseTileSize(WMTTextureType type, WMTPixelFormat format, uint32_t sample_count, WMTSparsePageSize page_size) const {
++    return MTLDevice_sparseTileSize(handle, type, format, sample_count, page_size);
++  }
++
++  Reference<Buffer>
++  newPlacementSparseBuffer(uint64_t length, WMTResourceOptions options, WMTSparsePageSize page_size, uint64_t &gpu_address) {
++    return Reference<Buffer>(MTLDevice_newPlacementSparseBuffer(handle, length, options, page_size, &gpu_address));
++  }
++
++  Reference<Texture>
++  newPlacementSparseTexture(WMTTextureInfo &info, WMTSparsePageSize page_size) {
++    return Reference<Texture>(MTLDevice_newPlacementSparseTexture(handle, &info, page_size));
++  }
++
++  Reference<MTL4CommandQueue>
++  newMTL4CommandQueue() {
++    return Reference<MTL4CommandQueue>(MTLDevice_newMTL4CommandQueue(handle));
+   }
+ 
+   Reference<Heap>
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3198,8 +3198,12 @@
+   MTLHeapDescriptor *desc = [[MTLHeapDescriptor alloc] init];
+   desc.resourceOptions = (MTLResourceOptions)info->options;
+   desc.sparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
+-  desc.type = (MTLHeapType)info->type;
++  desc.type = info->type == WMTHeapTypePlacementForTiles ? MTLHeapTypePlacement : (MTLHeapType)info->type;
+   desc.size = info->size;
++  // MGT: tiles of placement sparse resources may map to it (Mullion does the same)
++  if (info->type == WMTHeapTypePlacementForTiles)
++    if (@available(macOS 26.0, *))
++      desc.maxCompatiblePlacementSparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
+ 
+   params->ret = (obj_handle_t)[device newHeapWithDescriptor:desc];
+ 
+@@ -3711,6 +3715,263 @@
+   return STATUS_SUCCESS;
+ }
+ 
++/* MGT: tiled resources (from Mullion, LGPL-2.1+) */
++static NTSTATUS
++_MTLDevice_supportsPlacementSparse(void *obj) {
++  struct unixcall_generic_obj_uint64_ret *params = obj;
++  id<MTLDevice> device = (id<MTLDevice>)params->handle;
++  params->ret = 0;
++  if (@available(macOS 26.4, *))
++    params->ret = [device supportsPlacementSparse];
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLDevice_sparseTileSizeInBytes(void *obj) {
++  struct unixcall_generic_obj_uint64_ret *params = obj;
++  params->ret = [(id<MTLDevice>)params->handle sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)params->ret];
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLDevice_sparseTileSize(void *obj) {
++  struct unixcall_sparse_tile_size *params = obj;
++  MTLSize size = [(id<MTLDevice>)params->device sparseTileSizeWithTextureType:(MTLTextureType)params->type
++                                                                   pixelFormat:(MTLPixelFormat)params->format
++                                                                   sampleCount:params->sample_count
++                                                                sparsePageSize:(MTLSparsePageSize)params->page_size];
++  params->ret = (struct WMTSize){size.width, size.height, size.depth};
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLDevice_newPlacementSparseBuffer(void *obj) {
++  struct unixcall_new_placement_sparse_buffer *params = obj;
++  id<MTLBuffer> buffer = nil;
++  if (@available(macOS 26.0, *))
++    buffer = [(id<MTLDevice>)params->device newBufferWithLength:params->length
++                                                        options:(MTLResourceOptions)params->options
++                                        placementSparsePageSize:(MTLSparsePageSize)params->page_size];
++  params->ret = (obj_handle_t)buffer;
++  params->gpu_address = [buffer gpuAddress];
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLTexture_sparseTail(void *obj) {
++  struct unixcall_sparse_tail *params = obj;
++  id<MTLTexture> texture = (id<MTLTexture>)params->texture;
++  params->first_mip = [texture firstMipmapInTail];
++  params->bytes = [texture tailSizeInBytes];
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLDevice_sparseTailHolds(void *obj) {
++  struct unixcall_sparse_tail_holds *params = obj;
++  params->ret = 1;
++  params->first_mip = 0;
++  params->bytes = 0;
++  if (@available(macOS 26.0, *)) {
++    @autoreleasepool {
++      id<MTLDevice> device = (id<MTLDevice>)params->device;
++      struct WMTTextureInfo info = *(const struct WMTTextureInfo *)params->info.ptr;
++      MTLSparsePageSize page_size = (MTLSparsePageSize)params->page_size;
++      if (!page_size || info.sample_count > 1 || !params->block_bytes || !params->block_width || !params->block_height)
++        return STATUS_SUCCESS;
++      MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
++      fill_texture_descriptor(desc, &info);
++      desc.storageMode = MTLStorageModePrivate;
++      desc.placementSparsePageSize = page_size;
++      id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
++      [desc release];
++      if (!texture)
++        return STATUS_SUCCESS;
++      NSUInteger first = texture.firstMipmapInTail, mips = texture.mipmapLevelCount;
++      params->first_mip = first;
++      params->bytes = texture.tailSizeInBytes;
++      NSUInteger page = [device sparseTileSizeInBytesForSparsePageSize:page_size];
++      if (first >= mips || !params->bytes || !page) {
++        [texture release];
++        return STATUS_SUCCESS;
++      }
++      // the tail's pages, along x, as the queue maps a texture's packed tiles (Tiling::place)
++      NSUInteger pages = (params->bytes + page - 1) / page;
++      MTLHeapDescriptor *heap_desc = [[MTLHeapDescriptor alloc] init];
++      heap_desc.type = MTLHeapTypePlacement;
++      heap_desc.storageMode = MTLStorageModePrivate;
++      heap_desc.maxCompatiblePlacementSparsePageSize = page_size;
++      heap_desc.size = pages * page;
++      id<MTLHeap> heap = [device newHeapWithDescriptor:heap_desc];
++      [heap_desc release];
++      MTLResidencySetDescriptor *set_desc = [[MTLResidencySetDescriptor alloc] init];
++      id<MTLResidencySet> set = heap ? [device newResidencySetWithDescriptor:set_desc error:nil] : nil;
++      [set_desc release];
++      id<MTL4CommandQueue> mapper = set ? [device newMTL4CommandQueue] : nil;
++      id<MTLCommandQueue> queue = mapper ? [device newCommandQueue] : nil;
++      id<MTLSharedEvent> mapped = queue ? [device newSharedEvent] : nil;
++      // each tail mip's blocks, one after the other, every byte of a mip its own value
++      NSUInteger offsets[32] = {0}, rows[32] = {0}, images[32] = {0}, total = 0;
++      for (NSUInteger m = first; m < mips && m < 32; m++) {
++        NSUInteger w = MAX(1, info.width >> m), h = MAX(1, info.height >> m);
++        NSUInteger d = info.type == WMTTextureType3D ? MAX(1, info.depth >> m) : 1;
++        rows[m] = (w + params->block_width - 1) / params->block_width * params->block_bytes;
++        images[m] = (h + params->block_height - 1) / params->block_height * rows[m];
++        offsets[m] = total;
++        total += images[m] * d;
++      }
++      id<MTLBuffer> upload = mapped ? [device newBufferWithLength:total options:MTLResourceStorageModeShared] : nil;
++      id<MTLBuffer> readback = upload ? [device newBufferWithLength:total options:MTLResourceStorageModeShared] : nil;
++      if (readback) {
++        [set addAllocation:heap];
++        [set commit];
++        MTL4UpdateSparseTextureMappingOperation op = {};
++        op.mode = MTLSparseTextureMappingModeMap;
++        op.textureRegion = MTLRegionMake3D(0, 0, 0, pages, 1, 1);
++        op.textureLevel = first;
++        op.textureSlice = 0;
++        op.heapOffset = 0;
++        [mapper updateTextureMappings:texture heap:heap operations:&op count:1];
++        [mapper signalEvent:mapped value:1];
++        id<MTLCommandBuffer> cmdbuf = [queue commandBuffer];
++        [cmdbuf useResidencySet:set];
++        [cmdbuf encodeWaitForEvent:mapped value:1];
++        for (int pass = 0; pass < 2; pass++) {
++          id<MTLBlitCommandEncoder> blit = [cmdbuf blitCommandEncoder];
++          for (NSUInteger m = first; m < mips && m < 32; m++) {
++            NSUInteger w = MAX(1, info.width >> m), h = MAX(1, info.height >> m);
++            NSUInteger d = info.type == WMTTextureType3D ? MAX(1, info.depth >> m) : 1;
++            if (!pass) {
++              memset((char *)upload.contents + offsets[m], 0x40 + (int)m, images[m] * d);
++              [blit copyFromBuffer:upload sourceOffset:offsets[m] sourceBytesPerRow:rows[m] sourceBytesPerImage:images[m]
++                        sourceSize:MTLSizeMake(w, h, d) toTexture:texture destinationSlice:0 destinationLevel:m
++                 destinationOrigin:MTLOriginMake(0, 0, 0)];
++            } else {
++              [blit copyFromTexture:texture sourceSlice:0 sourceLevel:m sourceOrigin:MTLOriginMake(0, 0, 0)
++                         sourceSize:MTLSizeMake(w, h, d) toBuffer:readback destinationOffset:offsets[m]
++             destinationBytesPerRow:rows[m] destinationBytesPerImage:images[m]];
++            }
++          }
++          [blit endEncoding];
++        }
++        [cmdbuf commit];
++        [cmdbuf waitUntilCompleted];
++        if (cmdbuf.status == MTLCommandBufferStatusCompleted) {
++          const unsigned char *bytes = readback.contents;
++          for (NSUInteger m = first; m < mips && m < 32 && params->ret; m++) {
++            NSUInteger d = info.type == WMTTextureType3D ? MAX(1, info.depth >> m) : 1;
++            for (NSUInteger i = 0; i < images[m] * d; i++)
++              if (bytes[offsets[m] + i] != (unsigned char)(0x40 + m)) {
++                params->ret = 0;
++                break;
++              }
++          }
++        }
++      }
++      [readback release];
++      [upload release];
++      [mapped release];
++      [queue release];
++      [mapper release];
++      [set release];
++      [heap release];
++      [texture release];
++    }
++  }
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLDevice_newMTL4CommandQueue(void *obj) {
++  struct unixcall_generic_obj_uint64_ret *params = obj;
++  params->ret = 0;
++  if (@available(macOS 26.0, *))
++    params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newMTL4CommandQueue];
++  return STATUS_SUCCESS;
++}
++
++/* the WMTSparse* operations are Metal's MTL4 sparse mapping operations, field for field. a sizeof is answered at
++ * compile time, on any macOS, so these need no availability check */
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunguarded-availability-new"
++_Static_assert(sizeof(struct WMTSparseBufferMapping) == sizeof(MTL4UpdateSparseBufferMappingOperation), "");
++_Static_assert(sizeof(struct WMTSparseTextureMapping) == sizeof(MTL4UpdateSparseTextureMappingOperation), "");
++_Static_assert(sizeof(struct WMTSparseBufferMappingCopy) == sizeof(MTL4CopySparseBufferMappingOperation), "");
++_Static_assert(sizeof(struct WMTSparseTextureMappingCopy) == sizeof(MTL4CopySparseTextureMappingOperation), "");
++#pragma clang diagnostic pop
++
++static NTSTATUS
++_MTL4CommandQueue_updateMappings(void *obj) {
++  struct unixcall_mtl4_mappings *params = obj;
++  if (@available(macOS 26.0, *)) {
++    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)params->queue;
++    if (params->texture)
++      [queue updateTextureMappings:(id<MTLTexture>)params->resource
++                              heap:(id<MTLHeap>)params->other
++                        operations:params->operations.ptr
++                             count:params->count];
++    else
++      [queue updateBufferMappings:(id<MTLBuffer>)params->resource
++                             heap:(id<MTLHeap>)params->other
++                       operations:params->operations.ptr
++                            count:params->count];
++  }
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTL4CommandQueue_copyMappings(void *obj) {
++  struct unixcall_mtl4_mappings *params = obj;
++  if (@available(macOS 26.0, *)) {
++    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)params->queue;
++    if (params->texture)
++      [queue copyTextureMappingsFromTexture:(id<MTLTexture>)params->resource
++                                  toTexture:(id<MTLTexture>)params->other
++                                 operations:params->operations.ptr
++                                      count:params->count];
++    else
++      [queue copyBufferMappingsFromBuffer:(id<MTLBuffer>)params->resource
++                                 toBuffer:(id<MTLBuffer>)params->other
++                               operations:params->operations.ptr
++                                    count:params->count];
++  }
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTL4CommandQueue_event(void *obj) {
++  struct unixcall_mtl4_event *params = obj;
++  if (@available(macOS 26.0, *)) {
++    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)params->queue;
++    id<MTLEvent> event = (id<MTLEvent>)params->event;
++    bool wait = params->wait;
++    uint64_t value = params->value;
++    if (wait)
++      [queue waitForEvent:event value:value];
++    else
++      [queue signalEvent:event value:value];
++  }
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLDevice_newPlacementSparseTexture(void *obj) {
++  struct unixcall_new_placement_sparse_texture *params = obj;
++  struct WMTTextureInfo *info = params->info.ptr;
++  params->ret = 0;
++  if (@available(macOS 26.0, *)) {
++    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
++    fill_texture_descriptor(desc, info);
++    desc.placementSparsePageSize = (MTLSparsePageSize)params->page_size;
++    id<MTLTexture> ret = [(id<MTLDevice>)params->device newTextureWithDescriptor:desc];
++    params->ret = (obj_handle_t)ret;
++    info->gpu_resource_id = [ret gpuResourceID]._impl;
++    info->mach_port = 0;
++    [desc release];
++  }
++  return STATUS_SUCCESS;
++}
++
+ const void *__wine_unix_call_funcs[] = {
+     &_NSObject_retain,
+     &_NSObject_release,
+@@ -3870,6 +4131,17 @@
+     &thunk_MGTRayShaderCompile,
+     &_MTLDevice_newRayPipelineState,
+     &_MTLLibrary_newBinaryFunction,
++    &_MTLDevice_supportsPlacementSparse,
++    &_MTLDevice_sparseTileSizeInBytes,
++    &_MTLDevice_sparseTileSize,
++    &_MTLDevice_newPlacementSparseBuffer,
++    &_MTLDevice_newPlacementSparseTexture,
++    &_MTLTexture_sparseTail,
++    &_MTLDevice_sparseTailHolds,
++    &_MTLDevice_newMTL4CommandQueue,
++    &_MTL4CommandQueue_updateMappings,
++    &_MTL4CommandQueue_copyMappings,
++    &_MTL4CommandQueue_event,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -4037,5 +4309,16 @@
+     &thunk32_MGTUnsupported,
+     &_MTLDevice_newRayPipelineState,
+     &_MTLLibrary_newBinaryFunction,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
++    &thunk32_MGTUnsupported,
+ };
+ #endif
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2151,6 +2151,7 @@
+   WMTHeapTypeAutomatic = 0,
+   WMTHeapTypePlacement = 1,
+   WMTHeapTypeSparse = 2,
++  WMTHeapTypePlacementForTiles = 3, // MGT: a placement heap placement sparse resources' tiles map to
+ };
+ enum WMTSparsePageSize : uint32_t {
+   WMTSparsePageSize16 = 101,
+@@ -2320,5 +2321,90 @@
+     obj_handle_t library, const char *name, const struct WMTFunctionConstant *constants, uint32_t num_constants,
+     obj_handle_t *err_out
+ );
++
++/* MGT: tiled resources (from Mullion, LGPL-2.1+): placement sparse resources, whose tiles a Metal 4 queue maps to tiles of placement heaps. the
++   operations mirror Metal's MTL4 sparse mapping operations field for field */
++
++enum WMTSparseMappingMode {
++  WMTSparseMappingModeMap = 0,
++  WMTSparseMappingModeUnmap = 1,
++};
++
++struct WMTSparseBufferMapping {
++  uint64_t mode;
++  uint64_t first_tile;
++  uint64_t tile_count;
++  uint64_t heap_tile;
++};
++
++struct WMTSparseTextureMapping {
++  uint64_t mode;
++  struct WMTOrigin origin; // in tiles
++  struct WMTSize size;
++  uint64_t level;
++  uint64_t slice;
++  uint64_t heap_tile;
++};
++
++struct WMTSparseBufferMappingCopy {
++  uint64_t first_tile;
++  uint64_t tile_count;
++  uint64_t destination_tile;
++};
++
++struct WMTSparseTextureMappingCopy {
++  struct WMTOrigin origin; // in tiles
++  struct WMTSize size;
++  uint64_t level;
++  uint64_t slice;
++  struct WMTOrigin destination_origin;
++  uint64_t destination_level;
++  uint64_t destination_slice;
++};
++
++WINEMETAL_API bool MTLDevice_supportsPlacementSparse(obj_handle_t device);
++
++WINEMETAL_API uint64_t MTLDevice_sparseTileSizeInBytes(obj_handle_t device, enum WMTSparsePageSize page_size);
++
++WINEMETAL_API struct WMTSize MTLDevice_sparseTileSize(
++    obj_handle_t device, enum WMTTextureType type, enum WMTPixelFormat format, uint32_t sample_count,
++    enum WMTSparsePageSize page_size
++);
++
++WINEMETAL_API obj_handle_t MTLDevice_newPlacementSparseBuffer(
++    obj_handle_t device, uint64_t length, enum WMTResourceOptions options, enum WMTSparsePageSize page_size,
++    uint64_t *gpu_address
++);
++
++/* as MTLDevice_newTexture, without memory of its own */
++WINEMETAL_API obj_handle_t MTLDevice_newPlacementSparseTexture(
++    obj_handle_t device, struct WMTTextureInfo *info, enum WMTSparsePageSize page_size
++);
++
++/* the first mip in the texture's tail, and the tail's size */
++WINEMETAL_API void MTLTexture_sparseTail(obj_handle_t texture, uint64_t *first_mip, uint64_t *bytes);
++// whether Metal keeps what is copied into each mip of the tail of a placement sparse texture described by `info`, in
++// its first slice: a test on the GPU, on a heap and queues of its own, which the call waits for. `block_*` are the
++// format's texel block, in texels and bytes. it also gives the tail: its first mip, and its bytes. Metal (macOS 27.2,
++// tier 2) keeps nothing in some tail mips of some block compressed textures whose height is not a power of two, such
++// as mips 6 and 7 of a 2048x1080 BC6H or BC7 texture, however the tail is mapped
++WINEMETAL_API bool MTLDevice_sparseTailHolds(
++    obj_handle_t device, const struct WMTTextureInfo *info, enum WMTSparsePageSize page_size, uint32_t block_width, uint32_t block_height,
++    uint32_t block_bytes, uint64_t *first_mip, uint64_t *bytes
++);
++
++WINEMETAL_API obj_handle_t MTLDevice_newMTL4CommandQueue(obj_handle_t device);
++
++/* `resource` is a buffer or a texture, and `operations` its WMTSparse*Mapping array; a null heap only unmaps */
++WINEMETAL_API void MTL4CommandQueue_updateMappings(
++    obj_handle_t queue, obj_handle_t resource, bool texture, obj_handle_t heap, const void *operations, uint64_t count
++);
++
++WINEMETAL_API void MTL4CommandQueue_copyMappings(
++    obj_handle_t queue, obj_handle_t source, obj_handle_t destination, bool texture, const void *operations,
++    uint64_t count
++);
++
++WINEMETAL_API void MTL4CommandQueue_event(obj_handle_t queue, obj_handle_t event, uint64_t value, bool wait);
+ 
+ #endif
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1452,3 +1452,115 @@
+     *err_out = params.ret_error;
+   return params.ret;
+ }
++
++/* MGT: tiled resources (from Mullion, LGPL-2.1+) */
++
++WINEMETAL_API bool
++MTLDevice_supportsPlacementSparse(obj_handle_t device) {
++  struct unixcall_generic_obj_uint64_ret params;
++  params.handle = device;
++  params.ret = 0;
++  UNIX_CALL(158, &params);
++  return params.ret;
++}
++
++WINEMETAL_API uint64_t
++MTLDevice_sparseTileSizeInBytes(obj_handle_t device, enum WMTSparsePageSize page_size) {
++  struct unixcall_generic_obj_uint64_ret params;
++  params.handle = device;
++  params.ret = page_size;
++  UNIX_CALL(159, &params);
++  return params.ret;
++}
++
++WINEMETAL_API struct WMTSize
++MTLDevice_sparseTileSize(
++    obj_handle_t device, enum WMTTextureType type, enum WMTPixelFormat format, uint32_t sample_count,
++    enum WMTSparsePageSize page_size
++) {
++  struct unixcall_sparse_tile_size params = {device, type, format, sample_count, page_size};
++  UNIX_CALL(160, &params);
++  return params.ret;
++}
++
++WINEMETAL_API obj_handle_t
++MTLDevice_newPlacementSparseBuffer(
++    obj_handle_t device, uint64_t length, enum WMTResourceOptions options, enum WMTSparsePageSize page_size,
++    uint64_t *gpu_address
++) {
++  struct unixcall_new_placement_sparse_buffer params = {device, length, options, page_size};
++  UNIX_CALL(161, &params);
++  *gpu_address = params.gpu_address;
++  return params.ret;
++}
++
++WINEMETAL_API void
++MTLTexture_sparseTail(obj_handle_t texture, uint64_t *first_mip, uint64_t *bytes) {
++  struct unixcall_sparse_tail params = {texture};
++  UNIX_CALL(163, &params);
++  *first_mip = params.first_mip;
++  *bytes = params.bytes;
++}
++
++WINEMETAL_API bool
++MTLDevice_sparseTailHolds(
++    obj_handle_t device, const struct WMTTextureInfo *info, enum WMTSparsePageSize page_size, uint32_t block_width, uint32_t block_height,
++    uint32_t block_bytes, uint64_t *first_mip, uint64_t *bytes
++) {
++  struct unixcall_sparse_tail_holds params = {0};
++  params.device = device;
++  WMT_MEMPTR_SET(params.info, info);
++  params.page_size = page_size;
++  params.block_width = block_width;
++  params.block_height = block_height;
++  params.block_bytes = block_bytes;
++  UNIX_CALL(164, &params);
++  *first_mip = params.first_mip;
++  *bytes = params.bytes;
++  return params.ret;
++}
++
++WINEMETAL_API obj_handle_t
++MTLDevice_newMTL4CommandQueue(obj_handle_t device) {
++  struct unixcall_generic_obj_uint64_ret params;
++  params.handle = device;
++  params.ret = 0;
++  UNIX_CALL(165, &params);
++  return params.ret;
++}
++
++WINEMETAL_API void
++MTL4CommandQueue_updateMappings(
++    obj_handle_t queue, obj_handle_t resource, bool texture, obj_handle_t heap, const void *operations, uint64_t count
++) {
++  struct unixcall_mtl4_mappings params = {queue, resource, heap, texture};
++  WMT_MEMPTR_SET(params.operations, (void *)operations);
++  params.count = count;
++  UNIX_CALL(166, &params);
++}
++
++WINEMETAL_API void
++MTL4CommandQueue_copyMappings(
++    obj_handle_t queue, obj_handle_t source, obj_handle_t destination, bool texture, const void *operations,
++    uint64_t count
++) {
++  struct unixcall_mtl4_mappings params = {queue, source, destination, texture};
++  WMT_MEMPTR_SET(params.operations, (void *)operations);
++  params.count = count;
++  UNIX_CALL(167, &params);
++}
++
++WINEMETAL_API void
++MTL4CommandQueue_event(obj_handle_t queue, obj_handle_t event, uint64_t value, bool wait) {
++  struct unixcall_mtl4_event params = {queue, event, value, wait};
++  UNIX_CALL(168, &params);
++}
++
++WINEMETAL_API obj_handle_t
++MTLDevice_newPlacementSparseTexture(obj_handle_t device, struct WMTTextureInfo *info, enum WMTSparsePageSize page_size) {
++  struct unixcall_new_placement_sparse_texture params = {device};
++  WMT_MEMPTR_SET(params.info, info);
++  params.page_size = page_size;
++  UNIX_CALL(162, &params);
++  return params.ret;
++}
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -481,6 +481,66 @@
+   uint64_t count;
+ };
+ 
++/* MGT: tiled resources (from Mullion, LGPL-2.1+) */
++struct unixcall_sparse_tile_size {
++  obj_handle_t device;
++  uint32_t type;
++  uint32_t format;
++  uint32_t sample_count;
++  uint32_t page_size;
++  struct WMTSize ret;
++};
++
++struct unixcall_new_placement_sparse_buffer {
++  obj_handle_t device;
++  uint64_t length;
++  uint64_t options;
++  uint64_t page_size;
++  obj_handle_t ret;
++  uint64_t gpu_address;
++};
++
++struct unixcall_sparse_tail {
++  obj_handle_t texture;
++  uint64_t first_mip;
++  uint64_t bytes;
++};
++
++struct unixcall_sparse_tail_holds {
++  obj_handle_t device;
++  struct WMTConstMemoryPointer info;
++  uint32_t block_width;
++  uint32_t block_height;
++  uint32_t block_bytes;
++  uint32_t ret;
++  uint64_t page_size;
++  uint64_t first_mip;
++  uint64_t bytes;
++};
++
++struct unixcall_mtl4_mappings {
++  obj_handle_t queue;
++  obj_handle_t resource;
++  obj_handle_t other; // the heap, or the copy's destination
++  uint64_t texture;
++  struct WMTMemoryPointer operations;
++  uint64_t count;
++};
++
++struct unixcall_mtl4_event {
++  obj_handle_t queue;
++  obj_handle_t event;
++  uint64_t value;
++  uint64_t wait;
++};
++
++struct unixcall_new_placement_sparse_texture {
++  obj_handle_t device;
++  struct WMTMemoryPointer info;
++  uint64_t page_size;
++  obj_handle_t ret;
++};
++
+ #pragma pack(pop)
+ 
+ #endif

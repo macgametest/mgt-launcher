@@ -1,0 +1,31 @@
+Fixed ids: what the game sees of the driver does not change with a rebuild or a macOS update.
+
+- VkPhysicalDeviceDriverProperties.driverID: VK_DRIVER_ID_MESA_KOSMICKRISP (28), the registered id of the driver
+  these games ran on before (was VK_DRIVER_ID_MOLTENVK).
+- driverVersion: 26.3.1 (KosmicKrisp's Mesa version), not the Mac's AGX driver version.
+- driverInfo: "idtech-metal", not the AGX version.
+The UUIDs (pipeline cache, device, driver) are fixed text in the renderer already and stay as they are.
+
+--- a/src/render/rn_device.m
++++ b/src/render/rn_device.m
+@@ -146,7 +146,7 @@
+     id<MTLDevice> d = RN_OBJ(id<MTLDevice>, rn_gpu.mtl);
+     memset(p, 0, sizeof *p);
+     p->apiVersion = VK_API_VERSION_1_2;
+-    p->driverVersion = agx_version();
++    p->driverVersion = VK_MAKE_VERSION(26, 3, 1);   // fixed (KosmicKrisp's Mesa 26.3.1): not the Mac's AGX, which macOS updates change
+     p->vendorID = 0x106B;   // Apple
+     p->deviceID = 1;
+     p->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+@@ -233,9 +233,9 @@
+         break; }
+     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
+         VkPhysicalDeviceDriverProperties *p = (void *)s;
+-        p->driverID = VK_DRIVER_ID_MOLTENVK;   // nearest registered ID for "on Metal"; nothing vendor-specific follows from it
++        p->driverID = VK_DRIVER_ID_MESA_KOSMICKRISP;   // fixed: the id of the KosmicKrisp these games ran on before
+         snprintf(p->driverName, sizeof p->driverName, "Apple");           // the performance overlay: the line under the API
+-        snprintf(p->driverInfo, sizeof p->driverInfo, "%s", agx_name());  // and "Driver %s"
++        snprintf(p->driverInfo, sizeof p->driverInfo, "idtech-metal");    // and "Driver %s": fixed, not the Mac's AGX version
+         p->conformanceVersion = (VkConformanceVersion){1, 2, 0, 0};
+         break; }
+     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {

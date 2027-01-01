@@ -1,0 +1,27 @@
+From 359ff6b391ee9517aa6fecbd628c450e623c9b12 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:04 +0300
+Subject: [PATCH 11/80] main Wine
+ 1010-ntdll-Skip-reserved-areas-that-the-alignment-rounds-past
+
+Carried unchanged from our earlier Wine series, patch 1010-ntdll-Skip-reserved-areas-that-the-alignment-rounds-past.patch.
+---
+ dlls/ntdll/unix/virtual.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index c5f625f6..bbcbef48 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2007,7 +2007,7 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size,
+         for (area = find_mem_area( end ); end > limit_low; end = mem_area_end( --area ))
+         {
+             if (mem_area_state( area ) != AREA_RESERVED) continue;
+-            start = ROUND_ADDR( (char *)mem_area_base( area ) + align_mask, align_mask );
++            start = ROUND_ADDR( (char *)max( mem_area_base( area ), limit_low ) + align_mask, align_mask );
+             if (start >= end || (char *)end - (char *)start < size) continue;
+             ptr = ROUND_ADDR( (char *)end - size, align_mask );
+             break;
+-- 
+2.54.0 (Apple Git-157)
+

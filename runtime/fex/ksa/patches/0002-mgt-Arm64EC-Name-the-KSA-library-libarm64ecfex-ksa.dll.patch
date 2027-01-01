@@ -1,0 +1,22 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: Arm64EC: Name the KSA-only library libarm64ecfex-ksa.dll inside the file too
+
+KSA ONLY (patches/fex-ksa-one, scripts/build-fex-ksa.sh; fex-ksa 0041 carried unchanged). Wine looks a DLL that carries its builtin mark up in its own
+library folders by the name in the DLL's export directory, not by the file's name (ntdll/unix/loader.c,
+find_builtin_dll with exp_name), and only uses the file it was given when no builtin of that name exists. With the
+runtime's name inside, a copy named libarm64ecfex-ksa.dll in a setup's system32 was reported as loaded while the
+runtime's own libarm64ecfex.dll was mapped (seen in the process's memory map, 2026-11-20). The linker takes the
+name from the output file's name (a LIBRARY line in the .def file is not used), so the target gets its own.
+---
+diff -ruN a/Source/Windows/ARM64EC/CMakeLists.txt b/Source/Windows/ARM64EC/CMakeLists.txt
+--- a/Source/Windows/ARM64EC/CMakeLists.txt
++++ b/Source/Windows/ARM64EC/CMakeLists.txt
+@@ -4,6 +4,8 @@
+   libarm64ecfex.def
+   $<TARGET_OBJECTS:FEXCore_object>)
+ 
++# MGT, KSA-only build: its own name inside the file too (the linker takes it from the output name)
++set_target_properties(arm64ecfex PROPERTIES OUTPUT_NAME arm64ecfex-ksa)
+ patch_library_wine(arm64ecfex)
+ 
+ target_include_directories(arm64ecfex PRIVATE

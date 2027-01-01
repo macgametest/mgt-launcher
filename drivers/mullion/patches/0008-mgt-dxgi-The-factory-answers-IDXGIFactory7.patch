@@ -1,0 +1,74 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: dxgi: The factory answers IDXGIFactory7
+
+Mullion's DXGI factory answered up to IDXGIFactory6 and refused IDXGIFactory7 (dxgi1_6.h, Windows 10 1809: the
+factory of every Windows since then; its two methods register and unregister an event for a change of the adapter
+list). Programs ask for the interface itself as a sign of a Windows recent enough for the DirectX 12 Agility SDK
+(Windows 10 1909 or later). GTA V Enhanced on Mullion, with the same AMD card it passes with on MGT-Proton, stopped
+before its window with ERR_SYS_SYSREQ_GPU: "Your video card does not meet the system requirements ... ensure your
+Windows installation supports DirectX 12 Agility SDK, or update your graphics driver"; Mullion's log of that run
+(MULLION_LOG_PATH, 2026-11-28) holds one refusal only: "DXGIFactory: Unknown interface query
+a4966eed-76db-44da-84c1-ee9a7afb20a8", IDXGIFactory7. DXVK's factory (MGT-Proton) answers it, with both methods
+returning E_NOTIMPL; the game passes there, so it needs only the interface.
+
+Here the factory answers IDXGIFactory7. The adapter list never changes (one GPU, nothing added or removed), so
+RegisterAdaptersChangedEvent keeps the event with a cookie and never signals it, as Windows does while no adapter
+changes (a missing event or cookie pointer: DXGI_ERROR_INVALID_CALL); UnregisterAdaptersChangedEvent forgets the
+cookie and answers S_OK. Upstream main 27b499b (2026-11-28) has the same refusal.
+Test without a game: the factory gives IDXGIFactory7, an event
+registers with a cookie, is not signaled, and unregisters.
+---
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+index e77a65a8cfa68217c7762c1c232be12601beb3dc..1511e583dd49d88db302ad98291eb49e771924c1 100644
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -125,7 +125,7 @@ public:
+   }
+ };
+ 
+-class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory6> {
++class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory7> {
+ 
+ public:
+   MTLDXGIFactory(UINT Flags, bool Extended) : flags_(Flags), extended_(Extended) {};
+@@ -142,7 +142,8 @@ public:
+         riid == __uuidof(IDXGIFactory) || (riid == __uuidof(IDXGIFactory1) && extended_) ||
+         riid == __uuidof(IDXGIFactory2) || riid == __uuidof(IDXGIFactory2) ||
+         riid == __uuidof(IDXGIFactory3) || riid == __uuidof(IDXGIFactory4) ||
+-        riid == __uuidof(IDXGIFactory5) || riid == __uuidof(IDXGIFactory6)) {
++        riid == __uuidof(IDXGIFactory5) || riid == __uuidof(IDXGIFactory6) ||
++        riid == __uuidof(IDXGIFactory7)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -493,7 +494,30 @@ public:
+     return adapter->QueryInterface(riid, ppvAdapter);
+   };
+ 
++  // MGT: IDXGIFactory7 (dxgi1_6.h, Windows 10 1809). The adapter list never changes here (one GPU, nothing added or
++  // removed), so a registered event is kept with its cookie and never signaled, as on Windows while no adapter
++  // changes. Programs also ask for the interface itself as a sign of a Windows recent enough for the DirectX 12
++  // Agility SDK (1909 or later): GTA V Enhanced, refused it, stops with "Your video card does not meet the system
++  // requirements ... ensure your Windows installation supports DirectX 12 Agility SDK".
++  HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE hEvent, DWORD *pdwCookie) final {
++    if (!hEvent || !pdwCookie)
++      return DXGI_ERROR_INVALID_CALL;
++    std::lock_guard lock(adapters_changed_mutex_);
++    *pdwCookie = ++adapters_changed_cookie_;
++    adapters_changed_.emplace(*pdwCookie, hEvent);
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE UnregisterAdaptersChangedEvent(DWORD dwCookie) final {
++    std::lock_guard lock(adapters_changed_mutex_);
++    adapters_changed_.erase(dwCookie);
++    return S_OK;
++  }
++
+ private:
++  inline static mullion::mutex adapters_changed_mutex_;
++  inline static std::unordered_map<DWORD, HANDLE> adapters_changed_;
++  inline static DWORD adapters_changed_cookie_ = 0;
+   UINT flags_;
+   bool extended_;
+ };

@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Thu, 24 Dec 2026 18:30:00 +0300
+Subject: [PATCH] mgt xgameruntime: the user's voice chat devices
+
+XUserRegisterForDefaultAudioEndpointUtf16Changed, its Unregister and XUserGetDefaultAudioEndpointUtf16 were stubs that
+returned E_NOTIMPL. PlayFab Party registers when a title starts voice chat and goes no further when that fails: DOOM
+Eternal never got the list of voices that read chat aloud, and its settings screen showed "Loading..." until the
+game's own time limit of about 15 seconds, at every visit.
+
+The device is now the default communications device of the PC, as on Windows. Registering works; the callback is never
+called, because Wine names no other default device while a program runs.
+
+---
+--- a/dlls/xgameruntime/xuser.c
++++ b/dlls/xgameruntime/xuser.c
+@@ -23,6 +23,7 @@
+ #define WIN32_NO_STATUS
+ #include "private.h"
+ #include "unixlib.h"
++#include <mmdeviceapi.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(gdkc);
+ 
+@@ -1491,22 +1492,64 @@
+     return FALSE;
+ }
+ 
++/* The user's default voice chat devices: on Windows the PC's default communications devices. PlayFab Party registers for
++ * their changes when a title starts voice chat, and does nothing more when that is refused. Wine names no
++ * other default device while a program runs, so the callback is never called. */
+ static HRESULT WINAPI x_user_device_XUserGetDefaultAudioEndpointUtf16( IXUserDeviceImpl2 *iface, XUserLocalId user, XUserDefaultAudioEndpointKind defaultAudioEndpointKind, SIZE_T endpointIdUtf16Count, WCHAR *endpointIdUtf16, SIZE_T *endpointIdUtf16Used )
+ {
+-    FIXME( "iface %p, user %p, defaultAudioEndpointKind %d, endpointIdUtf16Count %Iu, endpointIdUtf16 %p, endpointIdUtf16Used %p stub!\n", iface, &user, defaultAudioEndpointKind, endpointIdUtf16Count, endpointIdUtf16, endpointIdUtf16Used );
+-    return E_NOTIMPL;
++    static const GUID clsid_enumerator = {0xbcde0395,0xe52f,0x467c,{0x8e,0x3d,0xc4,0x57,0x92,0x91,0x69,0x2e}};
++    static const GUID iid_enumerator = {0xa95664d2,0x9614,0x4f35,{0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6}};
++    IMMDeviceEnumerator *enumerator = NULL;
++    IMMDevice *device = NULL;
++    WCHAR *id = NULL;
++    HRESULT hr, init;
++    SIZE_T count;
++
++    TRACE( "iface %p, kind %d, count %Iu, id %p, used %p.\n", iface, defaultAudioEndpointKind, endpointIdUtf16Count, endpointIdUtf16, endpointIdUtf16Used );
++
++    if (endpointIdUtf16Used) *endpointIdUtf16Used = 0;
++    if (!endpointIdUtf16 || !endpointIdUtf16Count) return E_INVALIDARG;
++    if (defaultAudioEndpointKind != XUserDefaultAudioEndpointKind_CommunicationRender &&
++        defaultAudioEndpointKind != XUserDefaultAudioEndpointKind_CommunicationCapture) return E_INVALIDARG;
++
++    init = CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    hr = CoCreateInstance( &clsid_enumerator, NULL, CLSCTX_INPROC_SERVER, &iid_enumerator, (void **)&enumerator );
++    if (SUCCEEDED( hr ))
++        hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint( enumerator,
++                 defaultAudioEndpointKind == XUserDefaultAudioEndpointKind_CommunicationRender ? eRender : eCapture, eCommunications, &device );
++    if (SUCCEEDED( hr )) hr = IMMDevice_GetId( device, &id );
++    if (SUCCEEDED( hr ))
++    {
++        count = wcslen( id ) + 1;
++        if (count > endpointIdUtf16Count) hr = HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
++        else
++        {
++            memcpy( endpointIdUtf16, id, count * sizeof(WCHAR) );
++            if (endpointIdUtf16Used) *endpointIdUtf16Used = count;
++        }
++    }
++    CoTaskMemFree( id );
++    if (device) IMMDevice_Release( device );
++    if (enumerator) IMMDeviceEnumerator_Release( enumerator );
++    if (SUCCEEDED( init )) CoUninitialize();
++    TRACE( "returning %#lx.\n", hr );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI x_user_device_XUserRegisterForDefaultAudioEndpointUtf16Changed( IXUserDeviceImpl2 *iface, XTaskQueueHandle queue, void *context, XUserDefaultAudioEndpointUtf16ChangedCallback *callback, XTaskQueueRegistrationToken *token )
+ {
+-    FIXME( "iface %p, queue %p, context %p, callback %p, token %p stub!\n", iface, queue, context, callback, token );
+-    return E_NOTIMPL;
++    static LONG64 next;
++
++    TRACE( "iface %p, queue %p, context %p, callback %p, token %p.\n", iface, queue, context, callback, token );
++    if (!callback || !token) return E_INVALIDARG;
++    token->token = InterlockedIncrement64( &next );
++    return S_OK;
+ }
+ 
+ static BOOLEAN WINAPI x_user_device_XUserUnregisterForDefaultAudioEndpointUtf16Changed( IXUserDeviceImpl2 *iface, XTaskQueueRegistrationToken token, BOOLEAN wait )
+ {
+-    FIXME( "iface %p, token %p, wait %d stub!\n", iface, &token, wait );
+-    return FALSE;
++    TRACE( "iface %p, wait %d.\n", iface, wait );
++    return !!token.token;
+ }
+ 
+ static HRESULT WINAPI x_user_device_XUserFindControllerForUserWithUiAsync( IXUserDeviceImpl2 *iface, XUserHandle user, XAsyncBlock *async )

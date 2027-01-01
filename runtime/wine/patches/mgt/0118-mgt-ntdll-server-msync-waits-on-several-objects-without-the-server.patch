@@ -1,0 +1,2309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Thu, 17 Dec 2026 20:00:00 +0300
+Subject: [PATCH] mgt ntdll, server: msync wakes every waiter, and waits on several objects without the server
+
+Built on the msync of 0067 to 0073 (MetalSharp-Wine's WFUSync). What was wrong there and how it is now:
+
+- A semaphore woke a sleeper only when its count went from 0 to 1. A second release before the first sleeper had taken
+  its count woke nobody, and a thread slept beside a count of its own. Every release wakes now.
+- A wait on several objects slept in the wineserver, and every signal of such an object went there too. Each object now
+  has a list in shared memory of the threads that wait on it with others (63 of them; more use the server's list as
+  before), and whoever signals the object wakes them itself.
+- An object's state was changed under a lock in shared memory. A thread ended while it held the lock left the object
+  locked for good and every other thread spinning. The state and its serial now change in one 16-byte compare-and-swap;
+  only a wait for all of several objects still locks them, with signals blocked.
+- Waits with an absolute end never ended: the ticks from 1601 to 1970 were more than an int holds.
+- A wait looks at the object for up to 10 us before it sleeps; a thread that keeps looking in vain does so only at every
+  32nd wait. Deadlines are on the kernel's own clock. The handle cache is read without a lock.
+- A thread that is ended gives its place in the lists back (server/thread.c).
+- With a wineserver from before this patch (its shared memory is smaller) msync is not used: all waits go through the
+  server, with one err:msync line.
+
+Still through the server: alertable waits, and waits that include threads, processes or timers.
+---
+ dlls/ntdll/unix/msync.c | 1417
+ dlls/ntdll/unix/sync.c | 15
+ server/msync.c | 147
+ server/msync.h | 1
+ server/semaphore.c | 7
+ server/thread.c | 6
+ 6 files changed, 789 insertions(+), 804 deletions(-)
+
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -23,12 +23,15 @@
+ #include <limits.h>
+ #include <pthread.h>
+ #include <sched.h>
++#include <signal.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <sys/time.h>
+ #include <sys/types.h>
++#include <time.h>
+ #include <unistd.h>
+ #ifdef __APPLE__
+ # include <AvailabilityMacros.h>
+@@ -46,6 +49,7 @@
+ #include "wine/unixlib.h"
+ #include "wine/debug.h"
+ 
++#include "unix_private.h"
+ #include "msync.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(msync);
+@@ -53,8 +57,10 @@
+ #define MSYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct msync_cache_entry))
+ #define MSYNC_CACHE_ENTRIES     128
+ #define MSYNC_TICKS_PER_SEC     10000000LL
+-#define MSYNC_TICKS_1601_TO_1970 ((369 * 365 + 89) * 86400 * MSYNC_TICKS_PER_SEC)
+-#define MSYNC_SPIN_LIMIT        32
++#define MSYNC_TICKS_1601_TO_1970 ((369 * 365 + 89) * 86400LL * MSYNC_TICKS_PER_SEC)  /* more than an int holds */
++#ifndef MSYNC_SPIN_NS
++#define MSYNC_SPIN_NS           10000
++#endif
+ /* Waits without a timeout wake up this often to re-check that the object is still theirs to wait on in
+  * process. Handing such a wait to the server instead put every wait longer than this (a game's main thread
+  * pacing its frames) and then every signal of its object on the server; only mutex waits still do, since
+@@ -80,6 +86,29 @@
+ extern int __ulock_wake( uint32_t operation, void *addr, uint64_t wake_value );
+ #endif
+ 
++/* The shared memory, laid out the same way in server/msync.c:
++ *   states    one per object or wait slot, 16 bytes
++ *   waiters   one per state: the threads that wait on this object together with others, by their wait slot, and how
++ *             many threads sleep on the object's own state. Whoever signals the object reads it and wakes them itself.
++ *   slot_objs one block per wait slot: the objects its thread is listed at, so that the server can take a thread that
++ *             ended off those lists
++ * The lists take and give their entries with single atomic operations: a thread that is suspended or ends anywhere in
++ * here never holds up another one. */
++#define MSYNC_MAP_GRANULE       0x10000
++#define MSYNC_WAITERS_OFFSET    0x1000000
++#define MSYNC_SLOT_OBJS_OFFSET  0x11000000
++#define MSYNC_SHM_SIZE          0x12000000
++#define MSYNC_MAX_STATES        (MSYNC_WAITERS_OFFSET / 16)
++#define MSYNC_LIST_SLOTS        63  /* many: all worker threads of a game often wait on one common event as well */
++#define MSYNC_LISTED            1u        /* in msync_waiters.counts: one listed thread */
++#define MSYNC_SLEEPER           0x10000u  /* in msync_waiters.counts: one thread asleep on the state */
++
++struct msync_waiters
++{
++    unsigned int   counts;
++    unsigned int   slots[MSYNC_LIST_SLOTS];
++};
++
+ struct msync_shared_state
+ {
+     int            low;
+@@ -91,22 +120,19 @@
+ 
+ struct msync_cache_entry
+ {
++    unsigned int seq;  /* odd while the entry changes (under msync_cache_lock); readers take no lock */
+     HANDLE handle;
+     int valid;
+     int local_event;
+     int local_mutex;
+     int local_semaphore;
+-    int signal_unsafe;
+     struct msync_fast_state state;
+ };
+ 
+ static struct msync_cache_entry *msync_cache[MSYNC_CACHE_ENTRIES];
+ static unsigned char *msync_handle_kinds[MSYNC_CACHE_ENTRIES];
+ static unsigned char msync_handle_kinds_initial[MSYNC_CACHE_BLOCK_SIZE];
+-static unsigned char *msync_signal_unsafe_indexes;
+-static unsigned int msync_signal_unsafe_indexes_count;
+-static void **msync_pages;
+-static unsigned int msync_pages_count;
++static void *msync_pages[MSYNC_SHM_SIZE / MSYNC_MAP_GRANULE];
+ #ifdef __APPLE__
+ static os_unfair_lock msync_cache_lock = OS_UNFAIR_LOCK_INIT;
+ #else
+@@ -116,10 +142,15 @@
+ static int msync_shared_fd = -1;
+ static __thread unsigned int msync_wait_slot_idx;
+ static __thread struct msync_shared_state *msync_wait_slot;
+-static long page_size;
++static __thread unsigned int *msync_wait_slot_objs;
+ 
++/* A thread that is ended or suspended while it holds a lock would hold up all the others, so that waits until it has
++ * let go: signals stay blocked in between. */
++static __thread sigset_t msync_saved_signals;
++
+ static void lock_msync_cache(void)
+ {
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &msync_saved_signals );
+ #ifdef __APPLE__
+     os_unfair_lock_lock( &msync_cache_lock );
+ #else
+@@ -134,6 +165,7 @@
+ #else
+     pthread_mutex_unlock( &msync_cache_mutex );
+ #endif
++    pthread_sigmask( SIG_SETMASK, &msync_saved_signals, NULL );
+ }
+ 
+ int do_msync(void)
+@@ -147,14 +179,6 @@
+     }
+ 
+     return do_msync_env_cached;
+-}
+-
+-/* Shared state is mapped in fixed 64K granules, independent of the host page size: the
+- * wineserver may run with 16K pages while entitled clients run with 4K pages. Must match
+- * MSYNC_MAP_GRANULE in server/msync.c. */
+-static long get_page_size(void)
+-{
+-    return 0x10000;
+ }
+ 
+ static BOOL msync_handle_to_index( HANDLE handle, unsigned int *entry, unsigned int *idx )
+@@ -189,8 +213,11 @@
+ 
+     if (!msync_handle_to_index( handle, &block, &idx )) return FALSE;
+     if (!msync_cache[block])
+-        msync_cache[block] = calloc( MSYNC_CACHE_BLOCK_SIZE, sizeof(**msync_cache) );
+-    if (!msync_cache[block]) return FALSE;
++    {
++        struct msync_cache_entry *entries = calloc( MSYNC_CACHE_BLOCK_SIZE, sizeof(**msync_cache) );
++        if (!entries) return FALSE;
++        __atomic_store_n( &msync_cache[block], entries, __ATOMIC_RELEASE );
++    }
+ 
+     *entry = &msync_cache[block][idx];
+     return TRUE;
+@@ -236,66 +263,62 @@
+     return __atomic_load_n( &msync_handle_kinds[block][idx], __ATOMIC_ACQUIRE );
+ }
+ 
+-static BOOL msync_shm_idx_signal_unsafe( unsigned int shm_idx )
+-{
+-    if (!shm_idx || shm_idx >= msync_signal_unsafe_indexes_count) return FALSE;
+-    return __atomic_load_n( &msync_signal_unsafe_indexes[shm_idx], __ATOMIC_ACQUIRE );
+-}
+-
+-static struct msync_shared_state *map_msync_state( unsigned int shm_idx, int fd )
+-{
+-    unsigned int page, offset;
+-    void **new_pages;
+-    void *ptr;
+-
+-    if (!shm_idx)
+-    {
+-        TRACE( "invalid index %u\n", shm_idx );
+-        return NULL;
+-    }
+-    if (fd < 0)
+-    {
+-        TRACE( "fallback shm_idx %u has no shared fd\n", shm_idx );
+-        return NULL;
+-    }
+-
+-    page = (shm_idx * sizeof(struct msync_shared_state)) / get_page_size();
+-    offset = (shm_idx * sizeof(struct msync_shared_state)) % get_page_size();
+-    if (offset + sizeof(struct msync_shared_state) > get_page_size())
+-    {
+-        TRACE( "invalid index %u crosses page boundary\n", shm_idx );
+-        return NULL;
+-    }
+-
+-    if (page >= msync_pages_count)
+-    {
+-        unsigned int new_count = msync_pages_count ? msync_pages_count * 2 : 16;
+-
+-        while (page >= new_count) new_count *= 2;
+-        if (!(new_pages = realloc( msync_pages, new_count * sizeof(*msync_pages) )))
+-        {
+-            TRACE( "fallback shm_idx %u page %u page-cache allocation failed\n", shm_idx, page );
+-            return NULL;
+-        }
+-        memset( new_pages + msync_pages_count, 0, (new_count - msync_pages_count) * sizeof(*msync_pages) );
+-        msync_pages = new_pages;
+-        msync_pages_count = new_count;
+-    }
++/* Shared memory is mapped in fixed 64K granules, independent of the host page size: the wineserver may run with 16K
++ * pages while entitled clients run with 4K pages. */
++static void *msync_shm_ptr( unsigned int offset, int fd )
++{
++    unsigned int page = offset / MSYNC_MAP_GRANULE;
++    void *ptr, *expected = NULL;
+ 
+-    if (!msync_pages[page])
++    if (page >= ARRAY_SIZE(msync_pages)) return NULL;
++    if (!(ptr = __atomic_load_n( &msync_pages[page], __ATOMIC_ACQUIRE )))
+     {
+-        ptr = mmap( NULL, get_page_size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)page * get_page_size() );
++        if (fd < 0) return NULL;
++        ptr = mmap( NULL, MSYNC_MAP_GRANULE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)page * MSYNC_MAP_GRANULE );
+         if (ptr == MAP_FAILED)
+         {
+-            TRACE( "fallback shm_idx %u page %u mmap failed errno %d\n", shm_idx, page, errno );
++            TRACE( "fallback page %u mmap failed errno %d\n", page, errno );
+             return NULL;
+         }
+-        msync_pages[page] = ptr;
++        if (!__atomic_compare_exchange_n( &msync_pages[page], &expected, ptr, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
++        {
++            munmap( ptr, MSYNC_MAP_GRANULE );
++            ptr = expected;
++        }
+     }
++    return (char *)ptr + offset % MSYNC_MAP_GRANULE;
++}
+ 
+-    return (struct msync_shared_state *)((char *)msync_pages[page] + offset);
++static struct msync_shared_state *map_msync_state( unsigned int shm_idx, int fd )
++{
++    if (!shm_idx || shm_idx >= MSYNC_MAX_STATES) return NULL;
++    return msync_shm_ptr( shm_idx * sizeof(struct msync_shared_state), fd );
+ }
+ 
++static struct msync_waiters *get_msync_waiters( unsigned int shm_idx )
++{
++    return msync_shm_ptr( MSYNC_WAITERS_OFFSET + shm_idx * sizeof(struct msync_waiters), msync_shared_fd );
++}
++
++static void msync_entry_begin( struct msync_cache_entry *entry )
++{
++    __atomic_store_n( &entry->seq, entry->seq + 1, __ATOMIC_RELAXED );
++    __atomic_thread_fence( __ATOMIC_SEQ_CST );
++}
++
++static void msync_entry_end( struct msync_cache_entry *entry )
++{
++    __atomic_store_n( &entry->seq, entry->seq + 1, __ATOMIC_RELEASE );
++}
++
++static void msync_entry_clear( struct msync_cache_entry *entry )
++{
++    unsigned int seq = entry->seq;
++
++    memset( entry, 0, sizeof(*entry) );
++    entry->seq = seq;
++}
++
+ void msync_mark_local_event( HANDLE handle )
+ {
+     struct msync_cache_entry *entry;
+@@ -305,9 +328,11 @@
+     lock_msync_cache();
+     if (get_msync_cache_entry( handle, &entry ))
+     {
+-        if (entry->handle && entry->handle != handle) memset( entry, 0, sizeof(*entry) );
++        msync_entry_begin( entry );
++        if (entry->handle && entry->handle != handle) msync_entry_clear( entry );
+         entry->handle = handle;
+         entry->local_event = 1;
++        msync_entry_end( entry );
+         msync_set_handle_kind( handle, MSYNC_KIND_EVENT );
+     }
+     else TRACE( "fallback handle %p local event marker allocation failed\n", handle );
+@@ -338,9 +363,11 @@
+     lock_msync_cache();
+     if (get_msync_cache_entry( handle, &entry ))
+     {
+-        if (entry->handle && entry->handle != handle) memset( entry, 0, sizeof(*entry) );
++        msync_entry_begin( entry );
++        if (entry->handle && entry->handle != handle) msync_entry_clear( entry );
+         entry->handle = handle;
+         entry->local_mutex = 1;
++        msync_entry_end( entry );
+         msync_set_handle_kind( handle, MSYNC_KIND_MUTEX );
+     }
+     else TRACE( "fallback handle %p local mutex marker allocation failed\n", handle );
+@@ -356,9 +383,11 @@
+     lock_msync_cache();
+     if (get_msync_cache_entry( handle, &entry ))
+     {
+-        if (entry->handle && entry->handle != handle) memset( entry, 0, sizeof(*entry) );
++        msync_entry_begin( entry );
++        if (entry->handle && entry->handle != handle) msync_entry_clear( entry );
+         entry->handle = handle;
+         entry->local_semaphore = 1;
++        msync_entry_end( entry );
+         msync_set_handle_kind( handle, MSYNC_KIND_SEMAPHORE );
+     }
+     else TRACE( "fallback handle %p local semaphore marker allocation failed\n", handle );
+@@ -390,82 +419,45 @@
+     return ret;
+ }
+ 
+-static NTSTATUS get_local_event_state_locked( HANDLE handle, ACCESS_MASK access,
+-                                              struct msync_cache_entry **entry )
++/* A copy of what is known about a handle to an object of this type, taken without a lock: signals and waits of all
++ * threads come through here. */
++static NTSTATUS msync_get_state( HANDLE handle, int type, ACCESS_MASK access, struct msync_fast_state *state )
+ {
+-    struct msync_cache_entry *cache;
++    struct msync_cache_entry *block, *entry;
++    unsigned int block_idx, idx, seq, tries = 0;
++    int local;
+ 
+-    if (!get_msync_cache_entry( handle, &cache )) return STATUS_NOT_IMPLEMENTED;
+-    if (!cache->local_event || !cache->valid || cache->handle != handle || !cache->state.ptr)
+-        return STATUS_NOT_IMPLEMENTED;
+-    if (cache->state.type != INPROC_SYNC_EVENT)
+-    {
+-        TRACE( "fallback event handle %p wrong type %d\n", handle, cache->state.type );
+-        return STATUS_OBJECT_TYPE_MISMATCH;
+-    }
+-    if ((cache->state.access & access) != access)
+-    {
+-        TRACE( "fallback event handle %p access %#x missing %#x\n", handle, cache->state.access, access );
+-        return STATUS_ACCESS_DENIED;
+-    }
++    if (!msync_handle_to_index( handle, &block_idx, &idx )) return STATUS_NOT_IMPLEMENTED;
++    if (!(block = __atomic_load_n( &msync_cache[block_idx], __ATOMIC_ACQUIRE ))) return STATUS_NOT_IMPLEMENTED;
++    entry = &block[idx];
+ 
+-    *entry = cache;
+-    return STATUS_SUCCESS;
+-}
+-
+-static NTSTATUS get_local_semaphore_state_locked( HANDLE handle, ACCESS_MASK access,
+-                                                  struct msync_cache_entry **entry )
+-{
+-    struct msync_cache_entry *cache;
+-
+-    if (!get_msync_cache_entry( handle, &cache )) return STATUS_NOT_IMPLEMENTED;
+-    if (!cache->local_semaphore || !cache->valid || cache->handle != handle || !cache->state.ptr)
+-        return STATUS_NOT_IMPLEMENTED;
+-    if (cache->state.type != INPROC_SYNC_SEMAPHORE)
++    for (;;)
+     {
+-        TRACE( "fallback semaphore handle %p wrong type %d\n", handle, cache->state.type );
+-        return STATUS_OBJECT_TYPE_MISMATCH;
++        seq = __atomic_load_n( &entry->seq, __ATOMIC_ACQUIRE );
++        if (!(seq & 1))
++        {
++            local = type == INPROC_SYNC_EVENT ? entry->local_event :
++                    type == INPROC_SYNC_SEMAPHORE ? entry->local_semaphore : entry->local_mutex;
++            local = local && entry->valid && entry->handle == handle;
++            *state = entry->state;
++            __atomic_thread_fence( __ATOMIC_ACQUIRE );
++            if (__atomic_load_n( &entry->seq, __ATOMIC_RELAXED ) == seq) break;
++        }
++        if (++tries == 1000) return STATUS_NOT_IMPLEMENTED;  /* its writer is suspended: the server knows as well */
+     }
+-    if ((cache->state.access & access) != access)
+-    {
+-        TRACE( "fallback semaphore handle %p access %#x missing %#x\n", handle, cache->state.access, access );
+-        return STATUS_ACCESS_DENIED;
+-    }
+ 
+-    *entry = cache;
++    if (!local || !state->ptr) return STATUS_NOT_IMPLEMENTED;
++    if (state->type != type) return STATUS_OBJECT_TYPE_MISMATCH;
++    if ((state->access & access) != access) return STATUS_ACCESS_DENIED;
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS get_local_mutex_state_locked( HANDLE handle, ACCESS_MASK access,
+-                                              struct msync_cache_entry **entry )
+-{
+-    struct msync_cache_entry *cache;
+-
+-    if (!get_msync_cache_entry( handle, &cache )) return STATUS_NOT_IMPLEMENTED;
+-    if (!cache->local_mutex || !cache->valid || cache->handle != handle || !cache->state.ptr)
+-        return STATUS_NOT_IMPLEMENTED;
+-    if (cache->state.type != INPROC_SYNC_MUTEX)
+-    {
+-        TRACE( "fallback mutex handle %p wrong type %d\n", handle, cache->state.type );
+-        return STATUS_OBJECT_TYPE_MISMATCH;
+-    }
+-    if ((cache->state.access & access) != access)
+-    {
+-        TRACE( "fallback mutex handle %p access %#x missing %#x\n", handle, cache->state.access, access );
+-        return STATUS_ACCESS_DENIED;
+-    }
+-
+-    *entry = cache;
+-    return STATUS_SUCCESS;
+-}
+-
+ void msync_cache_inproc_sync( HANDLE handle, int type, unsigned int access, unsigned int shm_idx, int fd )
+ {
+     unsigned int entry_idx, idx;
+     int local_event = 0;
+     int local_mutex = 0;
+     int local_semaphore = 0;
+-    int signal_unsafe = 0;
+     struct msync_shared_state *shared;
+     struct msync_cache_entry *entry;
+ 
+@@ -489,34 +481,49 @@
+     }
+ 
+     lock_msync_cache();
+-    if (!(shared = map_msync_state( shm_idx, fd )))
++    if (msync_shared_fd < 0)
+     {
++        struct stat st;
++
++        /* a wineserver of another version that still runs: its memory is laid out differently. Without any state here
++         * all waits and signals go through it, which is slow but right. */
++        if (fstat( fd, &st ) || st.st_size < MSYNC_SHM_SIZE)
++        {
++            static BOOL told;
++            if (!told) ERR( "the running wineserver is of another version, msync is not used\n" );
++            told = TRUE;
++            unlock_msync_cache();
++            return;
++        }
++        __atomic_store_n( &msync_shared_fd, dup( fd ), __ATOMIC_RELEASE );
++    }
++    if (!(shared = map_msync_state( shm_idx, fd )) || !get_msync_waiters( shm_idx ))
++    {
+         unlock_msync_cache();
+         return;
+     }
+-    if (msync_shared_fd < 0) msync_shared_fd = dup( fd );
+ 
+     if (get_msync_cache_entry( handle, &entry ))
+     {
++        msync_entry_begin( entry );
+         if (entry->handle == handle)
+         {
+             local_event = entry->local_event;
+             local_mutex = entry->local_mutex;
+             local_semaphore = entry->local_semaphore;
+-            signal_unsafe = entry->signal_unsafe;
+         }
+-        else memset( entry, 0, sizeof(*entry) );
++        else msync_entry_clear( entry );
+         entry->handle = handle;
+         entry->local_event = local_event;
+         entry->local_mutex = local_mutex;
+         entry->local_semaphore = local_semaphore;
+-        entry->signal_unsafe = signal_unsafe || msync_shm_idx_signal_unsafe( shm_idx );
+         entry->state.type = type;
+         entry->state.access = access;
+         entry->state.shm_idx = shm_idx;
+         entry->state.ptr = shared;
+         entry->state.generation = shared->generation;
+         entry->valid = 1;
++        msync_entry_end( entry );
+         msync_set_handle_kind( handle, msync_type_to_kind( type ) );
+     }
+     else TRACE( "fallback handle %p shm_idx %u MSync cache allocation failed\n", handle, shm_idx );
+@@ -535,7 +542,9 @@
+     lock_msync_cache();
+     if (msync_cache[entry] && msync_cache[entry][idx].handle == handle)
+     {
+-        memset( &msync_cache[entry][idx], 0, sizeof(msync_cache[entry][idx]) );
++        msync_entry_begin( &msync_cache[entry][idx] );
++        msync_entry_clear( &msync_cache[entry][idx] );
++        msync_entry_end( &msync_cache[entry][idx] );
+     }
+     unlock_msync_cache();
+ }
+@@ -544,25 +553,8 @@
+ {
+     if (!do_msync()) return;
+     if (status == STATUS_NOT_IMPLEMENTED) msync_set_handle_kind( handle, MSYNC_KIND_UNSUPPORTED );
+-}
+-
+-static BOOL msync_address_wait_supported(void)
+-{
+-#ifdef __APPLE__
+-    return TRUE;
+-#else
+-    return FALSE;
+-#endif
+ }
+ 
+-static int compare_timespec( const struct timespec *left, const struct timespec *right );
+-
+-static unsigned long long timespec_diff_ns( const struct timespec *end, const struct timespec *start )
+-{
+-    if (compare_timespec( end, start ) <= 0) return 0;
+-    return (unsigned long long)(end->tv_sec - start->tv_sec) * 1000000000ULL + end->tv_nsec - start->tv_nsec;
+-}
+-
+ static void ns_to_timespec( unsigned long long ns, struct timespec *timeout )
+ {
+     timeout->tv_sec = ns / 1000000000ULL;
+@@ -632,6 +624,38 @@
+     return __atomic_load_n( &state->type, __ATOMIC_SEQ_CST ) & MSYNC_TYPE_MASK;
+ }
+ 
++/* A whole state, to change it in one atomic step: nothing is ever half changed, and a thread that ends or is
++ * suspended at any point leaves nothing locked. */
++union msync_snapshot
++{
++    struct msync_shared_state state;
++    unsigned long long        half[2];
++    unsigned __int128         whole;
++};
++
++/* Reads a state of this type. The halves may be of two moments: msync_change then fails. FALSE: one for the server. */
++static BOOL msync_read( struct msync_shared_state *state, unsigned short type, unsigned short not_flags,
++                        union msync_snapshot *old )
++{
++    unsigned long long *half = (unsigned long long *)state;
++    unsigned int attempts = 0;
++
++    for (;;)
++    {
++        old->half[1] = __atomic_load_n( &half[1], __ATOMIC_SEQ_CST );
++        old->half[0] = __atomic_load_n( &half[0], __ATOMIC_SEQ_CST );
++        if ((old->state.type & MSYNC_TYPE_MASK) != type || (old->state.type & not_flags)) return FALSE;
++        if (!(old->state.type & MSYNC_STATE_LOCKED)) return TRUE;
++        if (!(++attempts % 64)) sched_yield();
++    }
++}
++
++static BOOL msync_change( struct msync_shared_state *state, union msync_snapshot *old, const union msync_snapshot *new )
++{
++    return __atomic_compare_exchange_n( (unsigned __int128 *)state, &old->whole, new->whole, FALSE,
++                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST );
++}
++
+ static BOOL msync_try_lock_state( struct msync_shared_state *state, unsigned short expected_type )
+ {
+     unsigned short type = __atomic_load_n( &state->type, __ATOMIC_SEQ_CST );
+@@ -674,21 +698,6 @@
+     return !!(__atomic_load_n( &state->type, __ATOMIC_SEQ_CST ) & MSYNC_SERVER_WAITERS);
+ }
+ 
+-static BOOL msync_has_multi_waiters( struct msync_shared_state *state )
+-{
+-    return !!(__atomic_load_n( &state->type, __ATOMIC_SEQ_CST ) & MSYNC_MULTI_WAITERS);
+-}
+-
+-static BOOL msync_entry_signal_hotpath_enabled( const char *op, HANDLE handle,
+-                                                  struct msync_cache_entry *entry )
+-{
+-    if (!entry->signal_unsafe && !msync_shm_idx_signal_unsafe( entry->state.shm_idx )) return TRUE;
+-    entry->signal_unsafe = 1;
+-    TRACE( "fallback %s handle %p shm_idx %u; object used by multi-wait\n",
+-           op, handle, entry->state.shm_idx );
+-    return FALSE;
+-}
+-
+ static BOOL msync_handle_kind_matches( HANDLE handle, unsigned char kind )
+ {
+     return msync_get_handle_kind( handle ) == kind;
+@@ -714,299 +723,176 @@
+ #endif
+ }
+ 
+-static void msync_wake_waiters( unsigned int shm_idx )
++static BOOL msync_wake_slot( unsigned int slot_idx )
+ {
+-    SERVER_START_REQ( wake_msync_waiters )
++    struct msync_shared_state *slot = map_msync_state( slot_idx, msync_shared_fd );
++
++    if (!slot || !msync_atomic_compare_exchange( &slot->low, 1, 0 )) return FALSE;
++    msync_wake_address( &slot->low, FALSE );
++    return TRUE;
++}
++
++/* Wakes up to count threads listed at an object. A thread that is awake already does not count: it looks at all of its
++ * objects once more before it sleeps, and when it leaves it passes on what it did not take (msync_unlist). */
++static void msync_wake_listed( struct msync_waiters *waiters, unsigned int count )
++{
++    unsigned int i, slot_idx;
++
++    for (i = 0; i < MSYNC_LIST_SLOTS && count; i++)
+     {
+-        req->shm_idx = shm_idx;
+-        wine_server_call( req );
++        if (!(slot_idx = __atomic_load_n( &waiters->slots[i], __ATOMIC_SEQ_CST ))) continue;
++        if (msync_wake_slot( slot_idx )) count--;
+     }
+-    SERVER_END_REQ;
+ }
+ 
++/* Wakes whoever waits on an object that was just signaled for count threads (UINT_MAX: all of them). The state was
++ * changed before, and a waiter counts itself before it looks at the state a last time, so one of the two sees the other. */
++static void msync_wake( const struct msync_fast_state *fast, unsigned int count )
++{
++    struct msync_shared_state *state = fast->ptr;
++    struct msync_waiters *waiters = get_msync_waiters( fast->shm_idx );
++    unsigned int counts = waiters ? __atomic_load_n( &waiters->counts, __ATOMIC_SEQ_CST ) : MSYNC_SLEEPER;
++
++    if (counts >= MSYNC_SLEEPER) msync_wake_address( &state->low, count > 1 );
++    if (counts % MSYNC_SLEEPER) msync_wake_listed( waiters, count );
++}
++
+ NTSTATUS msync_set_event( HANDLE handle, LONG *prev_state )
+ {
+-    struct msync_cache_entry *entry;
+-    struct msync_shared_state *state;
+-    unsigned int generation;
+-    int previous;
++    struct msync_fast_state fast;
++    union msync_snapshot old, new;
+     NTSTATUS ret;
+ 
+     if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
+     if (!msync_handle_kind_matches( handle, MSYNC_KIND_EVENT )) return STATUS_NOT_IMPLEMENTED;
+-
+-    lock_msync_cache();
+-    if ((ret = get_local_event_state_locked( handle, EVENT_MODIFY_STATE, &entry )))
++    if ((ret = msync_get_state( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &fast ))) return ret;
++    do
+     {
+-        unlock_msync_cache();
+-        return ret;
+-    }
+-    state = entry->state.ptr;
+-    generation = entry->state.generation;
+-    if (!msync_entry_signal_hotpath_enabled( "event set", handle, entry ))
+-    {
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (msync_has_server_waiters( state ))
+-    {
+-        TRACE( "fallback event set handle %p has server waiters\n", handle );
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    unlock_msync_cache();
++        if (!msync_read( fast.ptr, INPROC_SYNC_EVENT, MSYNC_SERVER_WAITERS | MSYNC_MULTI_WAITERS, &old ) ||
++            old.state.generation != fast.generation)
++        {
++            TRACE( "fallback event set handle %p stale or server-owned state\n", handle );
++            return STATUS_NOT_IMPLEMENTED;
++        }
++        new = old;
++        new.state.low = 1;
++    } while (!msync_change( fast.ptr, &old, &new ));
+ 
+-    if (!msync_lock_state( state, INPROC_SYNC_EVENT ))
+-    {
+-        TRACE( "fallback event set handle %p stale or server-owned state\n", handle );
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != generation ||
+-        msync_has_server_waiters( state ))
+-    {
+-        msync_unlock_state( state );
+-        TRACE( "fallback event set handle %p stale or server-owned state\n", handle );
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    previous = __atomic_exchange_n( &state->low, 1, __ATOMIC_SEQ_CST );
+-    if (prev_state) *prev_state = previous;
+-    msync_unlock_state( state );
+-    if (!previous) msync_wake_address( &state->low, state->high != 0 );
+-    if (!previous && msync_has_multi_waiters( state ))
+-        msync_wake_waiters( entry->state.shm_idx );
++    if (prev_state) *prev_state = old.state.low;
++    if (!old.state.low) msync_wake( &fast, old.state.high ? UINT_MAX : 1 );
+     return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS msync_reset_event( HANDLE handle, LONG *prev_state )
+ {
+-    struct msync_cache_entry *entry;
+-    struct msync_shared_state *state;
+-    unsigned int generation;
+-    int previous;
++    struct msync_fast_state fast;
++    union msync_snapshot old, new;
+     NTSTATUS ret;
+ 
+     if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
+     if (!msync_handle_kind_matches( handle, MSYNC_KIND_EVENT )) return STATUS_NOT_IMPLEMENTED;
+-
+-    lock_msync_cache();
+-    if ((ret = get_local_event_state_locked( handle, EVENT_MODIFY_STATE, &entry )))
++    if ((ret = msync_get_state( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &fast ))) return ret;
++    do
+     {
+-        unlock_msync_cache();
+-        return ret;
+-    }
+-    state = entry->state.ptr;
+-    generation = entry->state.generation;
+-    if (!msync_entry_signal_hotpath_enabled( "event reset", handle, entry ))
+-    {
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (msync_has_server_waiters( state ))
+-    {
+-        TRACE( "fallback event reset handle %p has server waiters\n", handle );
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    unlock_msync_cache();
++        if (!msync_read( fast.ptr, INPROC_SYNC_EVENT, MSYNC_SERVER_WAITERS | MSYNC_MULTI_WAITERS, &old ) ||
++            old.state.generation != fast.generation)
++        {
++            TRACE( "fallback event reset handle %p stale or server-owned state\n", handle );
++            return STATUS_NOT_IMPLEMENTED;
++        }
++        new = old;
++        new.state.low = 0;
++    } while (!msync_change( fast.ptr, &old, &new ));
+ 
+-    if (!msync_lock_state( state, INPROC_SYNC_EVENT ))
+-    {
+-        TRACE( "fallback event reset handle %p stale or server-owned state\n", handle );
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != generation ||
+-        msync_has_server_waiters( state ))
+-    {
+-        msync_unlock_state( state );
+-        TRACE( "fallback event reset handle %p stale or server-owned state\n", handle );
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    previous = __atomic_exchange_n( &state->low, 0, __ATOMIC_SEQ_CST );
+-    if (prev_state) *prev_state = previous;
+-    msync_unlock_state( state );
++    if (prev_state) *prev_state = old.state.low;
+     return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS msync_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info )
+ {
+-    struct msync_cache_entry *entry;
++    struct msync_fast_state fast;
+     struct msync_shared_state *state;
+     NTSTATUS ret;
+ 
+     if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
+-
+-    lock_msync_cache();
+-    if (!(ret = get_local_event_state_locked( handle, EVENT_QUERY_STATE, &entry )))
+-    {
+-        state = entry->state.ptr;
+-        info->EventType = state->high ? NotificationEvent : SynchronizationEvent;
+-        info->EventState = msync_atomic_load( &state->low );
+-    }
+-    unlock_msync_cache();
+-
+-    return ret;
++    if ((ret = msync_get_state( handle, INPROC_SYNC_EVENT, EVENT_QUERY_STATE, &fast ))) return ret;
++    state = fast.ptr;
++    info->EventType = state->high ? NotificationEvent : SynchronizationEvent;
++    info->EventState = msync_atomic_load( &state->low );
++    return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS msync_release_mutex( HANDLE handle, LONG *prev_count )
+ {
+-    struct msync_cache_entry *entry;
+-    struct msync_shared_state *state;
+-    unsigned int generation;
++    struct msync_fast_state fast;
++    union msync_snapshot old, new;
+     int tid = GetCurrentThreadId();
+-    int count;
+     NTSTATUS ret;
+ 
+     if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
+     if (!msync_handle_kind_matches( handle, MSYNC_KIND_MUTEX )) return STATUS_NOT_IMPLEMENTED;
+-
+-    lock_msync_cache();
+-    if ((ret = get_local_mutex_state_locked( handle, 0, &entry )))
++    if ((ret = msync_get_state( handle, INPROC_SYNC_MUTEX, 0, &fast ))) return ret;
++    do
+     {
+-        unlock_msync_cache();
+-        return ret;
+-    }
+-    state = entry->state.ptr;
+-    generation = entry->state.generation;
+-    if (msync_has_server_waiters( state ))
+-    {
+-        TRACE( "fallback mutex release handle %p has server waiters\n", handle );
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    unlock_msync_cache();
+-
+-    if (!msync_lock_state( state, INPROC_SYNC_MUTEX ))
+-    {
+-        TRACE( "fallback mutex release handle %p stale or server-owned state\n", handle );
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != generation ||
+-        msync_has_server_waiters( state ))
+-    {
+-        msync_unlock_state( state );
+-        TRACE( "fallback mutex release handle %p stale or server-owned state\n", handle );
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-
+-    if (__atomic_load_n( &state->low, __ATOMIC_SEQ_CST ) != tid ||
+-        !(count = __atomic_load_n( &state->high, __ATOMIC_SEQ_CST )))
+-    {
+-        msync_unlock_state( state );
+-        return STATUS_MUTANT_NOT_OWNED;
+-    }
+-
+-    if (prev_count) *prev_count = 1 - count;
+-    if (count > 1)
+-    {
+-        __atomic_store_n( &state->high, count - 1, __ATOMIC_SEQ_CST );
+-        msync_unlock_state( state );
+-        return STATUS_SUCCESS;
+-    }
++        if (!msync_read( fast.ptr, INPROC_SYNC_MUTEX, MSYNC_SERVER_WAITERS | MSYNC_MULTI_WAITERS, &old ) ||
++            old.state.generation != fast.generation)
++        {
++            TRACE( "fallback mutex release handle %p stale or server-owned state\n", handle );
++            return STATUS_NOT_IMPLEMENTED;
++        }
++        new = old;
++        if (old.state.low != tid || !old.state.high) return STATUS_MUTANT_NOT_OWNED;
++        if (!--new.state.high) new.state.low = 0;
++    } while (!msync_change( fast.ptr, &old, &new ));
+ 
+-    __atomic_store_n( &state->high, 0, __ATOMIC_SEQ_CST );
+-    __atomic_store_n( &state->low, 0, __ATOMIC_SEQ_CST );
+-    msync_unlock_state( state );
+-    msync_wake_address( &state->low, FALSE );
+-    if (msync_has_multi_waiters( state ))
+-        msync_wake_waiters( entry->state.shm_idx );
++    if (prev_count) *prev_count = 1 - old.state.high;
++    if (!new.state.low) msync_wake( &fast, 1 );
+     return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS msync_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *info )
+ {
+-    struct msync_cache_entry *entry;
+-    struct msync_shared_state *state;
+-    int owner, count;
++    struct msync_fast_state fast;
++    union msync_snapshot old;
+     NTSTATUS ret;
+ 
+     if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
+     if (!msync_handle_kind_matches( handle, MSYNC_KIND_MUTEX )) return STATUS_NOT_IMPLEMENTED;
+-
+-    lock_msync_cache();
+-    if (!(ret = get_local_mutex_state_locked( handle, MUTANT_QUERY_STATE, &entry )))
+-    {
+-        state = entry->state.ptr;
+-        if (!msync_lock_state( state, INPROC_SYNC_MUTEX ))
+-            ret = STATUS_NOT_IMPLEMENTED;
+-        else
+-        {
+-            owner = __atomic_load_n( &state->low, __ATOMIC_SEQ_CST );
+-            count = owner < 0 ? 0 : __atomic_load_n( &state->high, __ATOMIC_SEQ_CST );
+-            info->CurrentCount = 1 - count;
+-            info->OwnedByCaller = owner == (int)GetCurrentThreadId();
+-            info->AbandonedState = owner < 0;
+-            msync_unlock_state( state );
+-        }
+-    }
+-    unlock_msync_cache();
+-
+-    return ret;
++    if ((ret = msync_get_state( handle, INPROC_SYNC_MUTEX, MUTANT_QUERY_STATE, &fast ))) return ret;
++    if (!msync_read( fast.ptr, INPROC_SYNC_MUTEX, MSYNC_SERVER_WAITERS, &old )) return STATUS_NOT_IMPLEMENTED;
++    info->CurrentCount = 1 - (old.state.low < 0 ? 0 : old.state.high);
++    info->OwnedByCaller = old.state.low == (int)GetCurrentThreadId();
++    info->AbandonedState = old.state.low < 0;
++    return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS msync_release_semaphore( HANDLE handle, ULONG count, ULONG *previous )
+ {
+-    struct msync_cache_entry *entry;
+-    struct msync_shared_state *state;
+-    unsigned int generation;
+-    int old_count, new_count;
++    struct msync_fast_state fast;
++    union msync_snapshot old, new;
+     NTSTATUS ret;
+ 
+     if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
+     if (!msync_handle_kind_matches( handle, MSYNC_KIND_SEMAPHORE )) return STATUS_NOT_IMPLEMENTED;
+-
+-    lock_msync_cache();
+-    if ((ret = get_local_semaphore_state_locked( handle, SEMAPHORE_MODIFY_STATE, &entry )))
+-    {
+-        unlock_msync_cache();
+-        return ret;
+-    }
+-    state = entry->state.ptr;
+-    generation = entry->state.generation;
+-    if (!msync_entry_signal_hotpath_enabled( "semaphore release", handle, entry ))
+-    {
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (msync_has_server_waiters( state ))
+-    {
+-        TRACE( "fallback semaphore release handle %p has server waiters\n", handle );
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    unlock_msync_cache();
+-
+-    if (!msync_lock_state( state, INPROC_SYNC_SEMAPHORE ))
+-    {
+-        TRACE( "fallback semaphore release handle %p stale or server-owned state\n", handle );
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != generation ||
+-        msync_has_server_waiters( state ))
+-    {
+-        msync_unlock_state( state );
+-        TRACE( "fallback semaphore release handle %p stale or server-owned state\n", handle );
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-
++    if ((ret = msync_get_state( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_MODIFY_STATE, &fast ))) return ret;
+     do
+     {
+-        old_count = __atomic_load_n( &state->low, __ATOMIC_SEQ_CST );
+-        if ((ULONG)old_count + count < (ULONG)old_count || (ULONG)old_count + count > (ULONG)state->high)
++        if (!msync_read( fast.ptr, INPROC_SYNC_SEMAPHORE, MSYNC_SERVER_WAITERS | MSYNC_MULTI_WAITERS, &old ) ||
++            old.state.generation != fast.generation)
+         {
+-            TRACE( "semaphore release handle %p count %u current %d max %d exceeds limit\n",
+-                   handle, count, old_count, state->high );
+-            msync_unlock_state( state );
+-            return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++            TRACE( "fallback semaphore release handle %p stale or server-owned state\n", handle );
++            return STATUS_NOT_IMPLEMENTED;
+         }
+-        new_count = old_count + count;
+-    } while (!__atomic_compare_exchange_n( &state->low, &old_count, new_count, FALSE,
+-                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
++        new = old;
++        if ((ULONG)old.state.low + count < count || (ULONG)old.state.low + count > (ULONG)old.state.high)
++            return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++        new.state.low += count;
++    } while (!msync_change( fast.ptr, &old, &new ));
+ 
+-    if (previous) *previous = old_count;
+-    msync_unlock_state( state );
+-    if (!old_count) msync_wake_address( &state->low, count > 1 );
+-    if (!old_count && msync_has_multi_waiters( state ))
+-        msync_wake_waiters( entry->state.shm_idx );
++    if (previous) *previous = old.state.low;
++    /* Wake at every release, not only from 0 to 1: a thread woken by the release before may not have taken its
++     * count yet, and the next sleeper would sleep on beside a count of its own (until MSYNC_BLOCKING_FALLBACK_NS). */
++    msync_wake( &fast, count );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -1016,43 +902,32 @@
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+-static NTSTATUS consume_auto_event_state( struct msync_shared_state *state )
+-{
+-    if (!msync_atomic_load( &state->low )) return STATUS_TIMEOUT;
+-    if (state->high) return STATUS_NOT_IMPLEMENTED;
+-    if (!msync_atomic_compare_exchange( &state->low, 1, 0 )) return STATUS_TIMEOUT;
+-    return STATUS_WAIT_0;
+-}
+-
+ static NTSTATUS consume_event_state( struct msync_shared_state *state )
+ {
+-    NTSTATUS ret;
++    union msync_snapshot old, new;
+ 
+-    if (!msync_lock_state( state, INPROC_SYNC_EVENT )) return STATUS_NOT_IMPLEMENTED;
+-    ret = !msync_atomic_load( &state->low ) ? STATUS_TIMEOUT :
+-          state->high ? STATUS_WAIT_0 : consume_auto_event_state( state );
+-    msync_unlock_state( state );
+-    return ret;
++    do
++    {
++        if (!msync_read( state, INPROC_SYNC_EVENT, MSYNC_SERVER_WAITERS, &old )) return STATUS_NOT_IMPLEMENTED;
++        if (!old.state.low) return STATUS_TIMEOUT;
++        if (old.state.high) return STATUS_WAIT_0;
++        new = old;
++        new.state.low = 0;
++    } while (!msync_change( state, &old, &new ));
++    return STATUS_WAIT_0;
+ }
+ 
+ static NTSTATUS consume_semaphore_state( struct msync_shared_state *state )
+ {
+-    int count;
++    union msync_snapshot old, new;
+ 
+-    if (!msync_lock_state( state, INPROC_SYNC_SEMAPHORE )) return STATUS_NOT_IMPLEMENTED;
+-
+     do
+     {
+-        count = msync_atomic_load( &state->low );
+-        if (count <= 0)
+-        {
+-            msync_unlock_state( state );
+-            return STATUS_TIMEOUT;
+-        }
+-    } while (!__atomic_compare_exchange_n( &state->low, &count, count - 1, FALSE,
+-                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+-
+-    msync_unlock_state( state );
++        if (!msync_read( state, INPROC_SYNC_SEMAPHORE, MSYNC_SERVER_WAITERS, &old )) return STATUS_NOT_IMPLEMENTED;
++        if (old.state.low <= 0) return STATUS_TIMEOUT;
++        new = old;
++        new.state.low--;
++    } while (!msync_change( state, &old, &new ));
+     return STATUS_WAIT_0;
+ }
+ 
+@@ -1087,11 +962,16 @@
+ 
+ static NTSTATUS consume_mutex_state( struct msync_shared_state *state, int tid )
+ {
++    union msync_snapshot old, new;
+     NTSTATUS ret;
+ 
+-    if (!msync_lock_state( state, INPROC_SYNC_MUTEX )) return STATUS_NOT_IMPLEMENTED;
+-    ret = consume_mutex_state_locked( state, tid );
+-    msync_unlock_state( state );
++    do
++    {
++        if (!msync_read( state, INPROC_SYNC_MUTEX, MSYNC_SERVER_WAITERS, &old )) return STATUS_NOT_IMPLEMENTED;
++        new = old;
++        ret = consume_mutex_state_locked( &new.state, tid );  /* on the copy */
++        if (ret != STATUS_WAIT_0 && ret != STATUS_ABANDONED) return ret;
++    } while (!msync_change( state, &old, &new ));
+     return ret;
+ }
+ 
+@@ -1102,20 +982,29 @@
+     lock_msync_cache();
+     if (get_msync_cache_entry( handle, &entry ) && entry->handle == handle &&
+         entry->valid && entry->state.ptr == state)
++    {
++        msync_entry_begin( entry );
+         entry->state.generation = __atomic_load_n( &state->generation, __ATOMIC_SEQ_CST );
++        msync_entry_end( entry );
++    }
+     unlock_msync_cache();
+ }
+ 
+-static void get_relative_timeout_abs( const LARGE_INTEGER *timeout, struct timespec *abstime )
++static unsigned long long msync_now_ns(void)
+ {
+-    LONGLONG ticks = -timeout->QuadPart;
+-    struct timeval now;
+-    LONGLONG nsec;
++#ifdef __APPLE__
++    return clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
++#else
++    struct timespec ts;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return ts.tv_sec * 1000000000ull + ts.tv_nsec;
++#endif
++}
+ 
+-    gettimeofday( &now, NULL );
+-    nsec = (LONGLONG)now.tv_usec * 1000 + (ticks % MSYNC_TICKS_PER_SEC) * 100;
+-    abstime->tv_sec = now.tv_sec + ticks / MSYNC_TICKS_PER_SEC + nsec / 1000000000;
+-    abstime->tv_nsec = nsec % 1000000000;
++/* when a wait with this relative timeout ends */
++static unsigned long long msync_deadline( const LARGE_INTEGER *timeout )
++{
++    return msync_now_ns() + (unsigned long long)-timeout->QuadPart * 100;
+ }
+ 
+ /* The waits below take relative timeouts. An absolute one (100 ns ticks since 1601) becomes the time left
+@@ -1133,361 +1022,161 @@
+     return relative;
+ }
+ 
+-static void get_now_abs( struct timespec *now )
++static NTSTATUS consume_state( struct msync_shared_state *state, unsigned short type, int tid )
+ {
+-    struct timeval tv;
+-
+-    gettimeofday( &tv, NULL );
+-    now->tv_sec = tv.tv_sec;
+-    now->tv_nsec = tv.tv_usec * 1000;
++    switch (type)
++    {
++    case INPROC_SYNC_EVENT:     return consume_event_state( state );
++    case INPROC_SYNC_SEMAPHORE: return consume_semaphore_state( state );
++    case INPROC_SYNC_MUTEX:     return consume_mutex_state( state, tid );
++    default:                    return STATUS_NOT_IMPLEMENTED;
++    }
+ }
+ 
+-static int compare_timespec( const struct timespec *left, const struct timespec *right )
++/* could a thread take this object now? A look only, nothing is taken. */
++static BOOL msync_state_ready( struct msync_shared_state *state, unsigned short type, int tid )
+ {
+-    if (left->tv_sec != right->tv_sec) return left->tv_sec < right->tv_sec ? -1 : 1;
+-    if (left->tv_nsec != right->tv_nsec) return left->tv_nsec < right->tv_nsec ? -1 : 1;
+-    return 0;
+-}
++    int low = msync_atomic_load( &state->low );
+ 
+-static BOOL msync_adaptive_spin( unsigned int *attempts )
+-{
+-    if (*attempts >= MSYNC_SPIN_LIMIT) return FALSE;
+-
+-    (*attempts)++;
+-    return TRUE;
++    if (type == INPROC_SYNC_MUTEX) return low <= 0 || low == tid;
++    return type == INPROC_SYNC_EVENT ? low != 0 : low > 0;
+ }
+ 
+-NTSTATUS msync_wait_event( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
++/* A short look at the objects before a thread sleeps: the partner is often about to signal, and sleeping and being
++ * woken costs more than this. */
++static BOOL msync_spin( struct msync_shared_state **states, const unsigned short *types, DWORD count, int tid )
+ {
+-    LARGE_INTEGER relative_timeout;
+-    struct msync_cache_entry *entry;
+-    struct msync_shared_state *state;
+-    struct timespec deadline;
+-    unsigned int attempts = 0;
+-    unsigned int generation;
+-    unsigned char kind;
+-    NTSTATUS ret;
++    static __thread unsigned int misses, skip;
++    unsigned long long end = 0;
++    unsigned int i, n;
+ 
+-    if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
+-    timeout = msync_relative_timeout( timeout, &relative_timeout );
+-
+-    kind = msync_get_handle_kind( handle );
+-    if (kind && kind != MSYNC_KIND_EVENT) return STATUS_NOT_IMPLEMENTED;
+-    if (alertable)
+-        return kind == MSYNC_KIND_EVENT ? STATUS_NOT_IMPLEMENTED
+-                                          : STATUS_NOT_IMPLEMENTED;
+-    if (timeout && timeout->QuadPart > 0)
+-        return kind == MSYNC_KIND_EVENT ? STATUS_NOT_IMPLEMENTED
+-                                          : STATUS_NOT_IMPLEMENTED;
+-
+-    lock_msync_cache();
+-    if ((ret = get_local_event_state_locked( handle, SYNCHRONIZE, &entry )))
++    /* a thread that keeps looking in vain looks less and less often, at every 32nd wait in the end */
++    if (skip)
+     {
+-        unlock_msync_cache();
+-        if (ret == STATUS_NOT_IMPLEMENTED && kind == MSYNC_KIND_EVENT)
+-            return STATUS_NOT_IMPLEMENTED;
+-        return ret;
++        skip--;
++        return FALSE;
+     }
+-    state = entry->state.ptr;
+-    generation = entry->state.generation;
+-    if (!msync_entry_signal_hotpath_enabled( "event wait", handle, entry ))
++    for (n = 0; ; n++)
+     {
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (msync_has_server_waiters( state ))
+-    {
+-        TRACE( "fallback event wait handle %p has server waiters\n", handle );
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (!msync_address_wait_supported())
+-    {
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    unlock_msync_cache();
+-
+-    if ((ret = consume_event_state( state )) == STATUS_WAIT_0)
+-    {
+-        return ret;
+-    }
+-    if (timeout && !timeout->QuadPart)
+-    {
+-        return STATUS_TIMEOUT;
+-    }
+-
+-    if (timeout) get_relative_timeout_abs( timeout, &deadline );
+-
+-    for (;;)
+-    {
+-        struct timespec now, wait_timeout;
+-        struct timespec *wait_timeout_ptr = NULL;
+-        unsigned long long ns;
+-
+-        if (msync_adaptive_spin( &attempts )) continue;
+-        if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != generation ||
+-            msync_state_type( state ) != INPROC_SYNC_EVENT ||
+-            msync_has_server_waiters( state ))
++        for (i = 0; i < count; i++)
+         {
+-            TRACE( "fallback event wait handle %p stale or server-owned state\n", handle );
+-            return STATUS_NOT_IMPLEMENTED;
++            if (!msync_state_ready( states[i], types[i], tid )) continue;
++            misses = 0;
++            return TRUE;
+         }
+-        if ((ret = consume_event_state( state )) == STATUS_WAIT_0) break;
+-        if (timeout)
++#ifdef __aarch64__
++        __asm__ __volatile__( "isb" );
++#endif
++        if (n % 8) continue;
++        if (!end) end = msync_now_ns() + MSYNC_SPIN_NS;
++        else if (msync_now_ns() >= end)
+         {
+-            get_now_abs( &now );
+-            ns = timespec_diff_ns( &deadline, &now );
+-            if (!ns)
+-            {
+-                return STATUS_TIMEOUT;
+-            }
+-            ns_to_timespec( ns, &wait_timeout );
+-            wait_timeout_ptr = &wait_timeout;
++            if (misses < 5) misses++;
++            skip = (1u << misses) - 1;
++            return FALSE;
+         }
+-        else
+-        {
+-            ns_to_timespec( MSYNC_BLOCKING_FALLBACK_NS, &wait_timeout );
+-            wait_timeout_ptr = &wait_timeout;
+-        }
+-        ret = msync_wait_address( &state->low, 0, wait_timeout_ptr );
+-        if (ret == STATUS_TIMEOUT)
+-        {
+-            if (!timeout) continue;  /* re-validate the state, then keep waiting here */
+-            break;
+-        }
+-        if (ret == STATUS_NOT_IMPLEMENTED)
+-            return STATUS_NOT_IMPLEMENTED;
+-        if (ret != STATUS_SUCCESS) return ret;
+     }
+-
+-    return ret;
+ }
+ 
+-NTSTATUS msync_wait_mutex( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
++/* the same before a wait for all of them: as long as the first one that is missing does not come, the others do not matter */
++static void msync_spin_all( struct msync_shared_state **states, const unsigned short *types, DWORD count )
+ {
+-    LARGE_INTEGER relative_timeout;
+-    struct msync_cache_entry *entry;
+-    struct msync_shared_state *state;
+-    struct timespec deadline;
+-    unsigned int attempts = 0;
+-    unsigned int generation;
+-    unsigned char kind;
+     int tid = GetCurrentThreadId();
+-    NTSTATUS ret;
++    DWORD i;
+ 
+-    if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
+-    timeout = msync_relative_timeout( timeout, &relative_timeout );
++    for (i = 0; i < count; i++) if (!msync_spin( &states[i], &types[i], 1, tid )) return;
++}
+ 
+-    kind = msync_get_handle_kind( handle );
+-    if (kind && kind != MSYNC_KIND_MUTEX) return STATUS_NOT_IMPLEMENTED;
+-    if (alertable)
+-        return kind == MSYNC_KIND_MUTEX ? STATUS_NOT_IMPLEMENTED
+-                                          : STATUS_NOT_IMPLEMENTED;
+-    if (timeout && timeout->QuadPart > 0)
+-        return kind == MSYNC_KIND_MUTEX ? STATUS_NOT_IMPLEMENTED
+-                                          : STATUS_NOT_IMPLEMENTED;
++/* how long to sleep: until the deadline (0: none), but never longer than the safety limit. FALSE when it is over. */
++static BOOL msync_sleep_time( unsigned long long deadline, struct timespec *sleep )
++{
++    unsigned long long now, ns = MSYNC_BLOCKING_FALLBACK_NS;
+ 
+-    lock_msync_cache();
+-    if ((ret = get_local_mutex_state_locked( handle, SYNCHRONIZE, &entry )))
++    if (deadline)
+     {
+-        unlock_msync_cache();
+-        if (ret == STATUS_NOT_IMPLEMENTED && kind == MSYNC_KIND_MUTEX)
+-            return STATUS_NOT_IMPLEMENTED;
+-        return ret;
++        if ((now = msync_now_ns()) >= deadline) return FALSE;
++        ns = min( ns, deadline - now );
+     }
+-    state = entry->state.ptr;
+-    generation = entry->state.generation;
+-    if (msync_has_server_waiters( state ))
+-    {
+-        TRACE( "fallback mutex wait handle %p has server waiters\n", handle );
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (!msync_address_wait_supported())
+-    {
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    unlock_msync_cache();
++    ns_to_timespec( ns, sleep );
++    return TRUE;
++}
+ 
+-    ret = consume_mutex_state( state, tid );
+-    if (ret == STATUS_WAIT_0 || ret == STATUS_ABANDONED)
+-    {
+-        if (ret == STATUS_ABANDONED) msync_refresh_cache_generation( handle, state );
+-        return ret;
+-    }
+-    if (ret != STATUS_TIMEOUT) return ret;
+-    if (timeout && !timeout->QuadPart)
+-    {
+-        return STATUS_TIMEOUT;
+-    }
++/* one wait on one object of this type; every way to sleep on an object's own state is in here */
++static NTSTATUS msync_wait_single( HANDLE handle, int type, BOOLEAN alertable, const LARGE_INTEGER *timeout )
++{
++    LARGE_INTEGER relative_timeout;
++    struct msync_fast_state fast;
++    struct msync_shared_state *state;
++    struct msync_waiters *waiters;
++    struct timespec sleep;
++    unsigned long long deadline = 0;
++    unsigned short types = type;
++    unsigned char kind;
++    int value = 0, tid = GetCurrentThreadId();
++    NTSTATUS ret;
+ 
+-    if (timeout) get_relative_timeout_abs( timeout, &deadline );
++    if (!do_msync() || alertable) return STATUS_NOT_IMPLEMENTED;
++    kind = msync_get_handle_kind( handle );
++    if (kind && kind != msync_type_to_kind( type )) return STATUS_NOT_IMPLEMENTED;
++    timeout = msync_relative_timeout( timeout, &relative_timeout );
++    if ((ret = msync_get_state( handle, type, SYNCHRONIZE, &fast ))) return ret;
++    state = fast.ptr;
++    if (msync_has_server_waiters( state )) return STATUS_NOT_IMPLEMENTED;
+ 
+-    for (;;)
++    if ((ret = consume_state( state, type, tid )) == STATUS_TIMEOUT)
+     {
+-        struct timespec now, wait_timeout;
+-        struct timespec *wait_timeout_ptr = NULL;
+-        unsigned long long ns;
+-        int owner;
++        if (timeout && !timeout->QuadPart) return STATUS_TIMEOUT;
++        if (timeout) deadline = msync_deadline( timeout );
++        msync_spin( &state, &types, 1, tid );
+ 
+-        if (msync_adaptive_spin( &attempts )) continue;
+-        if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != generation ||
+-            msync_state_type( state ) != INPROC_SYNC_MUTEX ||
+-            msync_has_server_waiters( state ))
++        if (!(waiters = get_msync_waiters( fast.shm_idx ))) return STATUS_NOT_IMPLEMENTED;
++        __atomic_add_fetch( &waiters->counts, MSYNC_SLEEPER, __ATOMIC_SEQ_CST );
++        for (;;)
+         {
+-            TRACE( "fallback mutex wait handle %p stale or server-owned state\n", handle );
+-            return STATUS_NOT_IMPLEMENTED;
+-        }
+-        ret = consume_mutex_state( state, tid );
+-        if (ret == STATUS_WAIT_0 || ret == STATUS_ABANDONED)
+-        {
+-            if (ret == STATUS_ABANDONED) msync_refresh_cache_generation( handle, state );
+-            break;
+-        }
+-        if (ret != STATUS_TIMEOUT) return ret;
+-        if (timeout)
+-        {
+-            get_now_abs( &now );
+-            ns = timespec_diff_ns( &deadline, &now );
+-            if (!ns)
++            if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != fast.generation ||
++                msync_state_type( state ) != type || msync_has_server_waiters( state ))
+             {
+-                return STATUS_TIMEOUT;
++                TRACE( "fallback wait handle %p stale or server-owned state\n", handle );
++                ret = STATUS_NOT_IMPLEMENTED;
++                break;
+             }
+-            ns_to_timespec( ns, &wait_timeout );
+-            wait_timeout_ptr = &wait_timeout;
++            if (type == INPROC_SYNC_MUTEX) value = msync_atomic_load( &state->low );
++            if ((ret = consume_state( state, type, tid )) != STATUS_TIMEOUT) break;
++            if (!msync_sleep_time( deadline, &sleep )) break;
++            if ((ret = msync_wait_address( &state->low, value, &sleep )) == STATUS_NOT_IMPLEMENTED) break;
++            /* only the server sees an owner die and abandon its mutex */
++            if (ret == STATUS_TIMEOUT && type == INPROC_SYNC_MUTEX && !deadline)
++            {
++                ret = STATUS_NOT_IMPLEMENTED;
++                break;
++            }
+         }
+-        else
+-        {
+-            ns_to_timespec( MSYNC_BLOCKING_FALLBACK_NS, &wait_timeout );
+-            wait_timeout_ptr = &wait_timeout;
+-        }
+-
+-        owner = msync_atomic_load( &state->low );
+-        ret = msync_wait_address( &state->low, owner, wait_timeout_ptr );
+-        if (ret == STATUS_TIMEOUT)
+-        {
+-            if (!timeout) return STATUS_NOT_IMPLEMENTED;  /* only the server sees an owner die and abandon it */
+-            return STATUS_TIMEOUT;
+-        }
+-        if (ret == STATUS_NOT_IMPLEMENTED)
+-            return STATUS_NOT_IMPLEMENTED;
+-        if (ret != STATUS_SUCCESS) return ret;
++        __atomic_sub_fetch( &waiters->counts, MSYNC_SLEEPER, __ATOMIC_SEQ_CST );
++        /* a wake that came while this thread gave up belongs to the next sleeper */
++        if (ret != STATUS_WAIT_0 && msync_state_ready( state, type, 0 )) msync_wake( &fast, 1 );
+     }
+-
++    if (ret == STATUS_ABANDONED) msync_refresh_cache_generation( handle, state );
+     return ret;
+ }
+ 
+-NTSTATUS msync_wait_semaphore( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
++NTSTATUS msync_wait_event( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+-    LARGE_INTEGER relative_timeout;
+-    struct msync_cache_entry *entry;
+-    struct msync_shared_state *state;
+-    struct timespec deadline;
+-    unsigned int attempts = 0;
+-    unsigned int generation;
+-    unsigned char kind;
+-    NTSTATUS ret;
++    return msync_wait_single( handle, INPROC_SYNC_EVENT, alertable, timeout );
++}
+ 
+-    if (!do_msync()) return STATUS_NOT_IMPLEMENTED;
+-    timeout = msync_relative_timeout( timeout, &relative_timeout );
++NTSTATUS msync_wait_mutex( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
++{
++    return msync_wait_single( handle, INPROC_SYNC_MUTEX, alertable, timeout );
++}
+ 
+-    kind = msync_get_handle_kind( handle );
+-    if (kind && kind != MSYNC_KIND_SEMAPHORE) return STATUS_NOT_IMPLEMENTED;
+-    if (alertable)
+-        return kind == MSYNC_KIND_SEMAPHORE ? STATUS_NOT_IMPLEMENTED
+-                                              : STATUS_NOT_IMPLEMENTED;
+-    if (timeout && timeout->QuadPart > 0)
+-        return kind == MSYNC_KIND_SEMAPHORE ? STATUS_NOT_IMPLEMENTED
+-                                              : STATUS_NOT_IMPLEMENTED;
+-
+-    lock_msync_cache();
+-    if ((ret = get_local_semaphore_state_locked( handle, SYNCHRONIZE, &entry )))
+-    {
+-        unlock_msync_cache();
+-        if (ret == STATUS_NOT_IMPLEMENTED && kind == MSYNC_KIND_SEMAPHORE)
+-            return STATUS_NOT_IMPLEMENTED;
+-        return ret;
+-    }
+-    state = entry->state.ptr;
+-    generation = entry->state.generation;
+-    if (!msync_entry_signal_hotpath_enabled( "semaphore wait", handle, entry ))
+-    {
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (msync_has_server_waiters( state ))
+-    {
+-        TRACE( "fallback semaphore wait handle %p has server waiters\n", handle );
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (!msync_address_wait_supported())
+-    {
+-        unlock_msync_cache();
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    unlock_msync_cache();
+-
+-    if ((ret = consume_semaphore_state( state )) == STATUS_WAIT_0)
+-    {
+-        return ret;
+-    }
+-    if (timeout && !timeout->QuadPart)
+-    {
+-        return STATUS_TIMEOUT;
+-    }
+-
+-    if (timeout) get_relative_timeout_abs( timeout, &deadline );
+-
+-    for (;;)
+-    {
+-        struct timespec now, wait_timeout;
+-        struct timespec *wait_timeout_ptr = NULL;
+-        unsigned long long ns;
+-
+-        if (msync_adaptive_spin( &attempts )) continue;
+-        if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != generation ||
+-            msync_state_type( state ) != INPROC_SYNC_SEMAPHORE ||
+-            msync_has_server_waiters( state ))
+-        {
+-            TRACE( "fallback semaphore wait handle %p stale or server-owned state\n", handle );
+-            return STATUS_NOT_IMPLEMENTED;
+-        }
+-        if ((ret = consume_semaphore_state( state )) == STATUS_WAIT_0) break;
+-        if (timeout)
+-        {
+-            get_now_abs( &now );
+-            ns = timespec_diff_ns( &deadline, &now );
+-            if (!ns)
+-            {
+-                return STATUS_TIMEOUT;
+-            }
+-            ns_to_timespec( ns, &wait_timeout );
+-            wait_timeout_ptr = &wait_timeout;
+-        }
+-        else
+-        {
+-            ns_to_timespec( MSYNC_BLOCKING_FALLBACK_NS, &wait_timeout );
+-            wait_timeout_ptr = &wait_timeout;
+-        }
+-        ret = msync_wait_address( &state->low, 0, wait_timeout_ptr );
+-        if (ret == STATUS_TIMEOUT)
+-        {
+-            if (!timeout) continue;  /* re-validate the state, then keep waiting here */
+-            break;
+-        }
+-        if (ret == STATUS_NOT_IMPLEMENTED)
+-            return STATUS_NOT_IMPLEMENTED;
+-        if (ret != STATUS_SUCCESS) return ret;
+-    }
+-
+-    return ret;
++NTSTATUS msync_wait_semaphore( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
++{
++    return msync_wait_single( handle, INPROC_SYNC_SEMAPHORE, alertable, timeout );
+ }
+ 
+ static NTSTATUS get_msync_wait_slot(void)
+ {
++    struct msync_shared_state *slot;
+     NTSTATUS ret = STATUS_SUCCESS;
+ 
+     if (msync_wait_slot) return STATUS_SUCCESS;
+@@ -1507,13 +1196,74 @@
+     if (ret) return ret;
+     if (!msync_wait_slot_idx) return STATUS_NOT_IMPLEMENTED;
+ 
+-    lock_msync_cache();
+-    msync_wait_slot = map_msync_state( msync_wait_slot_idx, msync_shared_fd );
+-    unlock_msync_cache();
++    if (!(slot = map_msync_state( msync_wait_slot_idx, msync_shared_fd ))) return STATUS_NOT_IMPLEMENTED;
++    /* the server left the number of the slot's block there, counted from 1 */
++    if (slot->high) msync_wait_slot_objs = msync_shm_ptr( MSYNC_SLOT_OBJS_OFFSET + (slot->high - 1) * 64 * sizeof(int),
++                                                          msync_shared_fd );
++    msync_wait_slot = slot;
++    return STATUS_SUCCESS;
++}
+ 
+-    return msync_wait_slot ? STATUS_SUCCESS : STATUS_NOT_IMPLEMENTED;
++/* Takes the thread off the lists of its objects. An object that is signaled and still has threads listed may have
++ * spent its wake on this thread: pass it on. */
++static void msync_unlist( const unsigned int *shm_idxs, struct msync_shared_state **states,
++                          const unsigned short *types, DWORD count )
++{
++    struct msync_waiters *waiters;
++    unsigned int expected, i, j;
++
++    for (i = 0; i < count; i++)
++    {
++        if (!(waiters = get_msync_waiters( shm_idxs[i] ))) continue;
++        for (j = 0; j < MSYNC_LIST_SLOTS; j++)
++        {
++            expected = msync_wait_slot_idx;
++            if (__atomic_load_n( &waiters->slots[j], __ATOMIC_RELAXED ) != expected) continue;
++            if (!__atomic_compare_exchange_n( &waiters->slots[j], &expected, 0, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
++                continue;
++            __atomic_sub_fetch( &waiters->counts, MSYNC_LISTED, __ATOMIC_SEQ_CST );
++            break;
++        }
++        __atomic_store_n( &msync_wait_slot_objs[i], 0, __ATOMIC_RELEASE );
++    }
++    for (i = 0; i < count; i++)
++    {
++        if (!msync_state_ready( states[i], types[i], 0 )) continue;
++        if (!(waiters = get_msync_waiters( shm_idxs[i] ))) continue;
++        if (__atomic_load_n( &waiters->counts, __ATOMIC_SEQ_CST ) % MSYNC_SLEEPER) msync_wake_listed( waiters, 1 );
++    }
+ }
+ 
++/* Lists the thread at its objects. FALSE when a list is full: that wait goes through the server's own list. */
++static BOOL msync_list( const unsigned int *shm_idxs, struct msync_shared_state **states,
++                        const unsigned short *types, DWORD count )
++{
++    struct msync_waiters *waiters;
++    unsigned int expected, i, j;
++
++    for (i = 0; i < count; i++)
++    {
++        if ((waiters = get_msync_waiters( shm_idxs[i] )))
++        {
++            __atomic_store_n( &msync_wait_slot_objs[i], shm_idxs[i], __ATOMIC_SEQ_CST );
++            __atomic_add_fetch( &waiters->counts, MSYNC_LISTED, __ATOMIC_SEQ_CST );
++            for (j = 0; j < MSYNC_LIST_SLOTS; j++)
++            {
++                expected = 0;
++                if (__atomic_load_n( &waiters->slots[j], __ATOMIC_RELAXED )) continue;
++                if (__atomic_compare_exchange_n( &waiters->slots[j], &expected, msync_wait_slot_idx, FALSE,
++                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) break;
++            }
++            if (j < MSYNC_LIST_SLOTS) continue;
++            __atomic_sub_fetch( &waiters->counts, MSYNC_LISTED, __ATOMIC_SEQ_CST );
++            __atomic_store_n( &msync_wait_slot_objs[i], 0, __ATOMIC_RELEASE );
++        }
++        msync_unlist( shm_idxs, states, types, i );
++        return FALSE;
++    }
++    return TRUE;
++}
++
+ static NTSTATUS register_msync_wait( const unsigned int *shm_idxs, unsigned int count )
+ {
+     NTSTATUS ret;
+@@ -1549,6 +1299,17 @@
+     int abandoned = 0;
+     int tid = GetCurrentThreadId();
+     NTSTATUS ret = STATUS_NOT_IMPLEMENTED;
++    sigset_t saved;
++
++    /* mostly one is missing: no lock to see that */
++    for (i = 0; i < count; i++)
++    {
++        if (msync_state_type( states[i] ) != types[i] ||
++            __atomic_load_n( &states[i]->generation, __ATOMIC_SEQ_CST ) != generations[i])
++            return STATUS_NOT_IMPLEMENTED;
++        if (!msync_state_ready( states[i], types[i], tid )) ret = STATUS_TIMEOUT;
++    }
++    if (ret == STATUS_TIMEOUT) return ret;
+ 
+     for (i = 0; i < count; i++)
+     {
+@@ -1561,6 +1322,8 @@
+         }
+     }
+ 
++    /* this is the one place that locks states, more than one at a time; see lock_msync_cache about the signals */
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &saved );
+     for (i = 0; i < count; i++)
+     {
+         DWORD index = order[i];
+@@ -1574,7 +1337,6 @@
+ 
+         if (__atomic_load_n( &states[index]->generation, __ATOMIC_SEQ_CST ) != generations[index])
+             goto done;
+-        if (types[index] == INPROC_SYNC_EVENT && states[index]->high) goto done;
+     }
+ 
+     for (i = 0; i < count; i++)
+@@ -1593,7 +1355,10 @@
+ 
+     for (i = 0; i < count; i++)
+     {
+-        if (types[i] == INPROC_SYNC_EVENT) states[i]->low = 0;
++        if (types[i] == INPROC_SYNC_EVENT)
++        {
++            if (!states[i]->high) states[i]->low = 0;
++        }
+         else if (types[i] == INPROC_SYNC_SEMAPHORE) states[i]->low--;
+         else
+         {
+@@ -1607,6 +1372,7 @@
+ 
+ done:
+     while (locked) msync_unlock_state( states[order[--locked]] );
++    pthread_sigmask( SIG_SETMASK, &saved, NULL );
+     return ret;
+ }
+ 
+@@ -1685,15 +1451,94 @@
+         if (types[i] == INPROC_SYNC_MUTEX) msync_refresh_cache_generation( handles[i], states[i] );
+ }
+ 
++/* Waits for one of the objects, listed at all of them. */
++static NTSTATUS msync_wait_any_listed( const HANDLE *handles, struct msync_shared_state **states,
++                                       const unsigned int *shm_idxs, const unsigned int *generations,
++                                       const unsigned short *types, DWORD count, unsigned long long deadline )
++{
++    struct timespec sleep;
++    BOOL mutex = FALSE;
++    NTSTATUS ret;
++    DWORD i;
++
++    for (i = 0; i < count; i++)
++    {
++        if (types[i] == INPROC_SYNC_MUTEX) mutex = TRUE;
++        if (msync_has_server_waiters( states[i] )) return STATUS_NOT_IMPLEMENTED;
++    }
++
++    __atomic_store_n( &msync_wait_slot->low, 1, __ATOMIC_SEQ_CST );
++    if (!msync_list( shm_idxs, states, types, count )) return STATUS_NOT_IMPLEMENTED;
++    for (;;)
++    {
++        if ((ret = consume_waitany_states( handles, states, generations, types, count )) != STATUS_TIMEOUT) break;
++        if (!msync_sleep_time( deadline, &sleep )) break;
++        if ((ret = msync_wait_address( &msync_wait_slot->low, 1, &sleep )) == STATUS_NOT_IMPLEMENTED) break;
++        if (ret == STATUS_TIMEOUT && mutex && !deadline)  /* see msync_wait_single */
++        {
++            ret = STATUS_NOT_IMPLEMENTED;
++            break;
++        }
++        for (i = 0; i < count; i++) if (msync_has_server_waiters( states[i] )) break;
++        if (i < count)
++        {
++            ret = STATUS_NOT_IMPLEMENTED;
++            break;
++        }
++        __atomic_store_n( &msync_wait_slot->low, 1, __ATOMIC_SEQ_CST );
++    }
++    msync_unlist( shm_idxs, states, types, count );
++    return ret;
++}
++
++/* Waits for all of the objects at once. While one of them is not signaled nothing can be taken, so the thread sleeps at
++ * that one only and then looks at all of them again: not a wake for every object, and never one that takes nothing. */
++static NTSTATUS msync_wait_all_listed( struct msync_shared_state **states, const unsigned int *shm_idxs,
++                                       const unsigned int *generations, const unsigned short *types, DWORD count,
++                                       unsigned long long deadline )
++{
++    unsigned int tries = 0;
++    struct timespec sleep;
++    int tid = GetCurrentThreadId();
++    NTSTATUS ret;
++    DWORD i;
++
++    for (;;)
++    {
++        ret = try_wait_all_local( states, shm_idxs, generations, types, count );
++        if (ret != STATUS_TIMEOUT) return ret;
++        for (i = 0; i < count; i++) if (!msync_state_ready( states[i], types[i], tid )) break;
++        if (i == count)  /* changed in between */
++        {
++            if (++tries == 100) return STATUS_NOT_IMPLEMENTED;
++            continue;
++        }
++        if (msync_has_server_waiters( states[i] )) return STATUS_NOT_IMPLEMENTED;
++
++        __atomic_store_n( &msync_wait_slot->low, 1, __ATOMIC_SEQ_CST );
++        if (!msync_list( &shm_idxs[i], &states[i], &types[i], 1 )) return STATUS_NOT_IMPLEMENTED;
++        ret = STATUS_SUCCESS;
++        if (!msync_state_ready( states[i], types[i], tid ) &&
++            __atomic_load_n( &states[i]->generation, __ATOMIC_SEQ_CST ) == generations[i])
++        {
++            if (!msync_sleep_time( deadline, &sleep )) ret = STATUS_TIMEOUT;
++            else if (msync_wait_address( &msync_wait_slot->low, 1, &sleep ) == STATUS_TIMEOUT &&
++                     types[i] == INPROC_SYNC_MUTEX && !deadline) ret = STATUS_NOT_IMPLEMENTED;
++        }
++        msync_unlist( &shm_idxs[i], &states[i], &types[i], 1 );
++        if (ret) return ret;
++    }
++}
++
+ NTSTATUS msync_wait_multiple( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                                 BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+     LARGE_INTEGER relative_timeout;
+-    struct msync_cache_entry *entry;
++    struct msync_fast_state fast;
+     struct msync_shared_state *states[64];
+     unsigned int shm_idxs[64], generations[64];
+     unsigned short types[64];
+-    struct timespec deadline;
++    unsigned long long deadline = 0;
+     DWORD i;
+     NTSTATUS ret;
+ 
+@@ -1734,13 +1579,6 @@
+         TRACE( "fallback multiple wait unsupported count %lu\n", (unsigned long)count );
+         return STATUS_NOT_IMPLEMENTED;
+     }
+-    if (type == WaitAny && !msync_address_wait_supported())
+-    {
+-        TRACE( "fallback waitany address wait unsupported\n" );
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-
+-    lock_msync_cache();
+     for (i = 0; i < count; i++)
+     {
+         struct msync_shared_state *state;
+@@ -1749,13 +1587,13 @@
+         switch (kind)
+         {
+         case MSYNC_KIND_EVENT:
+-            ret = get_local_event_state_locked( handles[i], SYNCHRONIZE, &entry );
++            ret = msync_get_state( handles[i], INPROC_SYNC_EVENT, SYNCHRONIZE, &fast );
+             break;
+         case MSYNC_KIND_SEMAPHORE:
+-            ret = get_local_semaphore_state_locked( handles[i], SYNCHRONIZE, &entry );
++            ret = msync_get_state( handles[i], INPROC_SYNC_SEMAPHORE, SYNCHRONIZE, &fast );
+             break;
+         case MSYNC_KIND_MUTEX:
+-            ret = get_local_mutex_state_locked( handles[i], SYNCHRONIZE, &entry );
++            ret = msync_get_state( handles[i], INPROC_SYNC_MUTEX, SYNCHRONIZE, &fast );
+             break;
+         default:
+             if (TRACE_ON(msync))
+@@ -1772,7 +1610,6 @@
+         }
+         if (ret)
+         {
+-            unlock_msync_cache();
+             if (ret == STATUS_NOT_IMPLEMENTED)
+             {
+                 TRACE( "fallback multiple wait handle %p kind %u not cached (%lu of %lu)\n", handles[i], kind,
+@@ -1781,31 +1618,28 @@
+             }
+             return ret;
+         }
+-        state = entry->state.ptr;
+-        if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != entry->state.generation)
++        state = fast.ptr;
++        if (__atomic_load_n( &state->generation, __ATOMIC_SEQ_CST ) != fast.generation)
+         {
+-            if (entry->state.type == INPROC_SYNC_MUTEX &&
++            if (fast.type == INPROC_SYNC_MUTEX &&
+                 msync_state_type( state ) == INPROC_SYNC_MUTEX && msync_atomic_load( &state->low ) < 0)
+-                entry->state.generation = __atomic_load_n( &state->generation, __ATOMIC_SEQ_CST );
++                fast.generation = __atomic_load_n( &state->generation, __ATOMIC_SEQ_CST );
+             else
+             {
+                 TRACE( "fallback multiple wait handle %p has stale generation\n", handles[i] );
+-                unlock_msync_cache();
+                 return STATUS_NOT_IMPLEMENTED;
+             }
+         }
+         if (type == WaitAll ? msync_has_wine_server_waiters( state ) : msync_has_server_waiters( state ))
+         {
+             TRACE( "fallback multiple wait handle %p has server waiters\n", handles[i] );
+-            unlock_msync_cache();
+             return STATUS_NOT_IMPLEMENTED;
+         }
+         states[i] = state;
+-        shm_idxs[i] = entry->state.shm_idx;
+-        generations[i] = entry->state.generation;
+-        types[i] = entry->state.type;
++        shm_idxs[i] = fast.shm_idx;
++        generations[i] = fast.generation;
++        types[i] = fast.type;
+     }
+-    unlock_msync_cache();
+ 
+     if (type == WaitAll)
+     {
+@@ -1821,8 +1655,18 @@
+         if (ret == STATUS_TIMEOUT && timeout && !timeout->QuadPart)
+         {
+             return ret;
++        }
++
++        if (ret == STATUS_TIMEOUT && !get_msync_wait_slot() && msync_wait_slot_objs)
++        {
++            if (timeout) deadline = msync_deadline( timeout );
++            msync_spin_all( states, types, count );
++            ret = msync_wait_all_listed( states, shm_idxs, generations, types, count, deadline );
++            if (ret == STATUS_ABANDONED_WAIT_0) refresh_waitall_mutex_generations( handles, states, types, count );
++            if (ret != STATUS_NOT_IMPLEMENTED) return ret;
+         }
+ 
++        /* the rest goes through the server: the same object twice, a full list, an object the server waits on */
+         for (i = 0; i < count; i++)
+         {
+             entries[i * 3] = shm_idxs[i];
+@@ -1847,13 +1691,13 @@
+ 
+         if ((ret = get_msync_wait_slot()))
+             return ret == STATUS_NOT_IMPLEMENTED ? STATUS_NOT_IMPLEMENTED : ret;
+-        if (timeout) get_relative_timeout_abs( timeout, &deadline );
++        if (timeout && !deadline) deadline = msync_deadline( timeout );
+ 
+         for (;;)
+         {
+-            struct timespec now, wait_timeout;
++            struct timespec wait_timeout;
+             struct timespec *wait_timeout_ptr = NULL;
+-            unsigned long long ns;
++            unsigned long long now, ns;
+ 
+             ret = try_wait_all_msync( entries, count, msync_wait_slot_idx );
+             if (msync_waitall_ret_satisfied( ret, count ))
+@@ -1869,8 +1713,8 @@
+ 
+             if (timeout)
+             {
+-                get_now_abs( &now );
+-                ns = timespec_diff_ns( &deadline, &now );
++                now = msync_now_ns();
++                ns = deadline > now ? deadline - now : 0;
+                 if (!ns)
+                 {
+                     unregister_msync_wait();
+@@ -1913,13 +1757,20 @@
+ 
+     if ((ret = get_msync_wait_slot()))
+         return ret == STATUS_NOT_IMPLEMENTED ? STATUS_NOT_IMPLEMENTED : ret;
+-    if (timeout) get_relative_timeout_abs( timeout, &deadline );
++    if (timeout) deadline = msync_deadline( timeout );
++    if (msync_wait_slot_objs)
++    {
++        msync_spin( states, types, count, GetCurrentThreadId() );
++        ret = msync_wait_any_listed( handles, states, shm_idxs, generations, types, count, deadline );
++        if (ret != STATUS_NOT_IMPLEMENTED) return ret;
++    }
++    /* a full list or a changed object: the server's own list */
+ 
+     for (;;)
+     {
+-        struct timespec now, wait_timeout;
++        struct timespec wait_timeout;
+         struct timespec *wait_timeout_ptr = NULL;
+-        unsigned long long ns;
++        unsigned long long now, ns;
+ 
+         if ((ret = register_msync_wait( shm_idxs, count )))
+             return ret == STATUS_NOT_IMPLEMENTED ? STATUS_NOT_IMPLEMENTED : ret;
+@@ -1935,8 +1786,8 @@
+ 
+         if (timeout)
+         {
+-            get_now_abs( &now );
+-            ns = timespec_diff_ns( &deadline, &now );
++            now = msync_now_ns();
++            ns = deadline > now ? deadline - now : 0;
+             if (!ns)
+             {
+                 unregister_msync_wait();
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -970,14 +970,23 @@
+             if (ret) return ret;
+             release_inproc_sync( syncs[0] );
+         }
+-        else if (do_msync() && count > 1 && type == WaitAny)
++        else if (do_msync() && count > 1 && count <= ARRAY_SIZE(syncs))
+         {
+             int i;
+ 
+             for (i = 0; i < count; i++)
+             {
+-                if (!msync_handle_is_local_event( handles[i] )) return STATUS_NOT_IMPLEMENTED;
+-                ret = get_inproc_sync( handles[i], INPROC_SYNC_EVENT, SYNCHRONIZE, &stack[i], &syncs[i] );
++                enum inproc_sync_type sync_type;
++
++                if (msync_handle_is_local_event( handles[i] )) sync_type = INPROC_SYNC_EVENT;
++                else if (msync_handle_is_local_semaphore( handles[i] )) sync_type = INPROC_SYNC_SEMAPHORE;
++                else if (msync_handle_is_local_mutex( handles[i] )) sync_type = INPROC_SYNC_MUTEX;
++                else
++                {
++                    while (i--) release_inproc_sync( syncs[i] );
++                    return STATUS_NOT_IMPLEMENTED;
++                }
++                ret = get_inproc_sync( handles[i], sync_type, SYNCHRONIZE, &stack[i], &syncs[i] );
+                 if (ret)
+                 {
+                     while (i--) release_inproc_sync( syncs[i] );
+--- a/server/msync.c
++++ b/server/msync.c
+@@ -62,6 +62,20 @@
+ 
+ extern int __ulock_wake( uint32_t operation, void *addr, uint64_t wake_value );
+ 
++/* The shared memory, laid out the same way in ntdll/unix/msync.c, which says what the parts are for: states, the
++ * threads listed at each of them, the objects each wait slot is listed at. Mapped in fixed 64K granules on both sides
++ * (clients may run with 4K pages, the server with 16K). The object is sized once: XNU only allows ftruncate() on a
++ * POSIX shm object once, and the pages are only backed when touched. */
++#define MSYNC_MAP_GRANULE       0x10000
++#define MSYNC_WAITERS_OFFSET    0x1000000  /* 1M states of 16 bytes before it */
++#define MSYNC_SLOT_OBJS_OFFSET  0x11000000
++#define MSYNC_SHM_SIZE          0x12000000
++#define MSYNC_MAX_STATES        (MSYNC_WAITERS_OFFSET / 16)
++#define MSYNC_MAX_WAIT_SLOTS    ((MSYNC_SHM_SIZE - MSYNC_SLOT_OBJS_OFFSET) / 256)
++#define MSYNC_LIST_SLOTS        63
++#define MSYNC_LISTED            1u
++#define MSYNC_SLEEPER           0x10000u
++
+ struct msync_state
+ {
+     int            low;
+@@ -71,6 +85,12 @@
+     unsigned short refcount;
+ };
+ 
++struct msync_waiters
++{
++    unsigned int   counts;
++    unsigned int   slots[MSYNC_LIST_SLOTS];
++};
++
+ struct msync
+ {
+     unsigned int shm_idx;
+@@ -90,16 +110,10 @@
+ static unsigned int next_shm_idx = 1;
+ static unsigned int next_generation = 1;
+ static int shared_fd = -1;
+-static long page_size;
+ static struct msync_waiter *msync_waiters;
+ static unsigned int *msync_multi_waiter_counts;
+ static unsigned int msync_multi_waiter_counts_count;
+ 
+-/* Shared state is mapped in fixed 64K granules on both sides (clients may run with 4K
+- * pages, the server with 16K). The object is sized once: XNU only allows ftruncate() on a
+- * POSIX shm object once, and the pages are only backed when touched. */
+-#define MSYNC_MAP_GRANULE 0x10000
+-#define MSYNC_SHM_SIZE    0x4000000  /* 64MB: 4M slots */
+ #define MSYNC_LOCK_STEAL_NS (100 * 1000000ull)
+ 
+ static long get_page_size(void)
+@@ -141,6 +155,8 @@
+     __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | (wake_all ? ULF_WAKE_ALL : 0), addr, 0 );
+ }
+ 
++int msync_get_shared_fd(void);
++
+ static struct msync_state *get_state( unsigned int idx )
+ {
+     unsigned int entry = (idx * sizeof(struct msync_state)) / get_page_size();
+@@ -155,6 +171,66 @@
+     return __atomic_load_n( &state->type, __ATOMIC_SEQ_CST ) & MSYNC_TYPE_MASK;
+ }
+ 
++static void *shm_parts[MSYNC_SHM_SIZE / MSYNC_MAP_GRANULE];  /* the parts behind the states */
++
++static void *get_shm_part( unsigned int offset )
++{
++    unsigned int page = offset / MSYNC_MAP_GRANULE;
++    void *ptr;
++
++    if (!shm_parts[page])
++    {
++        if (msync_get_shared_fd() == -1) return NULL;
++        ptr = mmap( NULL, MSYNC_MAP_GRANULE, PROT_READ | PROT_WRITE, MAP_SHARED, msync_get_shared_fd(),
++                    (off_t)page * MSYNC_MAP_GRANULE );
++        if (ptr == MAP_FAILED) return NULL;
++        shm_parts[page] = ptr;
++    }
++    return (char *)shm_parts[page] + offset % MSYNC_MAP_GRANULE;
++}
++
++static struct msync_waiters *get_waiters( unsigned int idx )
++{
++    if (!idx || idx >= MSYNC_MAX_STATES) return NULL;
++    return get_shm_part( MSYNC_WAITERS_OFFSET + idx * sizeof(struct msync_waiters) );
++}
++
++/* wakes up to count threads listed at an object; a thread that is awake already does not count (see the client) */
++static void wake_listed( unsigned int shm_idx, unsigned int count )
++{
++    struct msync_waiters *waiters = get_waiters( shm_idx );
++    struct msync_state *slot;
++    unsigned int i, slot_idx;
++
++    if (!waiters || !(__atomic_load_n( &waiters->counts, __ATOMIC_SEQ_CST ) % MSYNC_SLEEPER)) return;
++    for (i = 0; i < MSYNC_LIST_SLOTS && count; i++)
++    {
++        int asleep = 1;
++
++        if (!(slot_idx = __atomic_load_n( &waiters->slots[i], __ATOMIC_SEQ_CST ))) continue;
++        if (!(slot = get_state( slot_idx ))) continue;
++        if (!__atomic_compare_exchange_n( &slot->low, &asleep, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) continue;
++        wake_address( &slot->low, 0 );
++        count--;
++    }
++}
++
++/* takes one wait slot (0: every one) off an object's list */
++static void unlist( unsigned int shm_idx, unsigned int slot_idx )
++{
++    struct msync_waiters *waiters = get_waiters( shm_idx );
++    unsigned int i, listed;
++
++    if (!waiters) return;
++    for (i = 0; i < MSYNC_LIST_SLOTS; i++)
++    {
++        if (!(listed = __atomic_load_n( &waiters->slots[i], __ATOMIC_SEQ_CST ))) continue;
++        if (slot_idx && listed != slot_idx) continue;
++        if (!__atomic_compare_exchange_n( &waiters->slots[i], &listed, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) continue;
++        __atomic_sub_fetch( &waiters->counts, MSYNC_LISTED, __ATOMIC_SEQ_CST );
++    }
++}
++
+ static int lock_state( struct msync_state *state, unsigned short expected_type )
+ {
+     unsigned int attempts = 0;
+@@ -232,7 +308,8 @@
+     void *page;
+ 
+     if (free_slots_count) *idx = free_slots[--free_slots_count];
+-    else *idx = next_shm_idx++;
++    else if (next_shm_idx < MSYNC_MAX_STATES) *idx = next_shm_idx++;
++    else return NULL;
+     entry = (*idx * sizeof(struct msync_state)) / get_page_size();
+     offset = (*idx * sizeof(struct msync_state)) % get_page_size();
+ 
+@@ -405,15 +482,31 @@
+     }
+ }
+ 
++/* blocks of the objects a wait slot is listed at, one per thread; a free one holds the number of the next free one */
++static unsigned int next_slot_objs = 1, free_slot_objs;
++
++static unsigned int *get_slot_objs( unsigned int block )
++{
++    return get_shm_part( MSYNC_SLOT_OBJS_OFFSET + (block - 1) * 64 * sizeof(int) );
++}
++
+ unsigned int msync_alloc_wait_slot(void)
+ {
+     struct msync_state *state;
+-    unsigned int shm_idx;
++    unsigned int shm_idx, block = 0, *objs = NULL;
+ 
+     if (!(state = alloc_state_slot( &shm_idx ))) return 0;
+ 
++    if (free_slot_objs) objs = get_slot_objs( block = free_slot_objs );
++    else if (next_slot_objs <= MSYNC_MAX_WAIT_SLOTS) objs = get_slot_objs( block = next_slot_objs );
++    if (objs)
++    {
++        if (free_slot_objs) free_slot_objs = objs[0];
++        else next_slot_objs++;
++        memset( objs, 0, 64 * sizeof(*objs) );
++    }
+     state->low = 0;
+-    state->high = 0;
++    state->high = objs ? block : 0;  /* 0: this thread's waits go through the server */
+     state->generation = next_generation++;
+     state->type = INPROC_SYNC_INTERNAL;
+     state->refcount = 1;
+@@ -497,12 +590,37 @@
+     return 1;
+ }
+ 
+-void msync_free_wait_slot( unsigned int slot_idx )
++/* A thread was ended, maybe inside a wait: off the lists, and what it was woken for goes to the next one. Its slot is
++ * not used again yet, it may still run for a moment. */
++void msync_clear_wait_slot( unsigned int slot_idx )
+ {
+     struct msync_state *slot;
++    unsigned int i, *objs;
+ 
+     if (!slot_idx || !(slot = get_state( slot_idx ))) return;
+     remove_waiter( slot_idx );
++    if (!slot->high || !(objs = get_slot_objs( slot->high ))) return;
++    for (i = 0; i < 64; i++) if (objs[i]) unlist( objs[i], slot_idx );
++    for (i = 0; i < 64; i++)
++    {
++        if (objs[i] && msync_state_signaled( objs[i] )) wake_listed( objs[i], 1 );
++        objs[i] = 0;
++    }
++}
++
++/* the thread is gone */
++void msync_free_wait_slot( unsigned int slot_idx )
++{
++    struct msync_state *slot;
++    unsigned int *objs;
++
++    if (!slot_idx || !(slot = get_state( slot_idx ))) return;
++    msync_clear_wait_slot( slot_idx );
++    if (slot->high && (objs = get_slot_objs( slot->high )))
++    {
++        objs[0] = free_slot_objs;
++        free_slot_objs = slot->high;
++    }
+     __atomic_store_n( &slot->type, INPROC_SYNC_UNKNOWN, __ATOMIC_SEQ_CST );
+     __atomic_store_n( &slot->generation, next_generation++, __ATOMIC_SEQ_CST );
+     free_state_slot( slot_idx );
+@@ -539,6 +657,9 @@
+     {
+         __atomic_store_n( &state->type, INPROC_SYNC_UNKNOWN, __ATOMIC_SEQ_CST );
+         __atomic_store_n( &state->generation, next_generation++, __ATOMIC_SEQ_CST );
++        wake_address( &state->low, 1 );
++        wake_listed( sync->shm_idx, UINT_MAX );
++        unlist( sync->shm_idx, 0 );
+         /* clients revalidate the generation on every operation, so the slot can be reused */
+         free_state_slot( sync->shm_idx );
+     }
+@@ -616,6 +737,7 @@
+     previous = __atomic_exchange_n( &state->low, 1, __ATOMIC_SEQ_CST );
+     unlock_state( state );
+     if (!previous) wake_address( &state->low, state->high );
++    if (!previous) wake_listed( sync->shm_idx, state->high ? UINT_MAX : 1 );
+     wake_waiters_for_object( sync->shm_idx );
+ }
+ 
+@@ -688,7 +810,8 @@
+ 
+     if (prev) *prev = old_count;
+     unlock_state( state );
+-    if (!old_count) wake_address( &state->low, count > 1 );
++    wake_address( &state->low, count > 1 );  /* at every release, as in ntdll's msync.c */
++    wake_listed( sync->shm_idx, count );
+     return 1;
+ }
+ 
+@@ -779,6 +902,7 @@
+     __atomic_store_n( &state->low, 0, __ATOMIC_SEQ_CST );
+     unlock_state( state );
+     wake_address( &state->low, 0 );
++    wake_listed( sync->shm_idx, 1 );
+     return 1;
+ }
+ 
+@@ -816,6 +940,7 @@
+     state->generation++;
+     unlock_state( state );
+     wake_address( &state->low, 1 );
++    wake_listed( sync->shm_idx, UINT_MAX );
+     return 1;
+ }
+ 
+--- a/server/msync.h
++++ b/server/msync.h
+@@ -21,6 +21,7 @@
+ extern unsigned int msync_alloc_wait_slot(void);
+ extern int msync_register_wait( unsigned int slot_idx, const unsigned int *shm_idxs, unsigned int count );
+ extern void msync_unregister_wait( unsigned int slot_idx );
++extern void msync_clear_wait_slot( unsigned int slot_idx );
+ extern void msync_free_wait_slot( unsigned int slot_idx );
+ extern int msync_wake_waiters( unsigned int shm_idx );
+ extern void msync_grab_object( struct msync *sync );
+--- a/server/semaphore.c
++++ b/server/semaphore.c
+@@ -89,11 +89,8 @@
+ 
+         if (!msync_release_semaphore( sem->msync, count, &old_count )) return 0;
+         if (prev) *prev = old_count;
+-        if (!old_count)
+-        {
+-            wake_up( &sem->obj, count );
+-            msync_wake_waiters( msync_get_index( sem->msync ) );
+-        }
++        wake_up( &sem->obj, count );
++        msync_wake_waiters( msync_get_index( sem->msync ) );
+         return 1;
+     }
+ #endif
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -570,8 +570,7 @@
+ 
+     cleanup_thread_completion( thread );
+ #ifdef __APPLE__
+-    msync_free_wait_slot( thread->msync_wait_slot );
+-    thread->msync_wait_slot = 0;
++    msync_clear_wait_slot( thread->msync_wait_slot );
+ #endif
+     if (thread->context)
+     {
+@@ -618,6 +617,9 @@
+ 
+     list_remove( &thread->entry );
+     cleanup_thread( thread );
++#ifdef __APPLE__
++    msync_free_wait_slot( thread->msync_wait_slot );
++#endif
+     release_object( thread->process );
+     if (thread->id) free_ptid( thread->id );
+     if (thread->token) release_object( thread->token );

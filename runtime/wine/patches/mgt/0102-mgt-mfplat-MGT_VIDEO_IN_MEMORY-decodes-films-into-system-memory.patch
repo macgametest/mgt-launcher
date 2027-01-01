@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 14 Dec 2026 02:00:00 +0300
+Subject: [PATCH] mgt mfplat: MGT_VIDEO_IN_MEMORY=1 decodes films into system memory
+
+With the variable MFCreateDXGIDeviceManager fails as on a computer without Direct3D video, and a title decodes its films into
+system memory. For a graphics driver without planar textures (Apple's D3DMetal): Ninja Gaiden 4's cutscene did not show
+and the game waited there. Off unless it is set.
+---
+ dlls/mfplat/main.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/dlls/mfplat/main.c b/dlls/mfplat/main.c
+index 53db521..3f583fd 100644
+--- a/dlls/mfplat/main.c
++++ b/dlls/mfplat/main.c
+@@ -9671,6 +9671,14 @@ static const IMFDXGIDeviceManagerVtbl dxgi_device_manager_vtbl =
+     dxgi_device_manager_UnlockDevice,
+ };
+ 
++/* MGT_VIDEO_IN_MEMORY=1: no device manager, as on a computer without Direct3D video. A title then has its films
++ * decoded into system memory instead of Direct3D textures, which not every graphics driver here can create. */
++static BOOL software_video(void)
++{
++    WCHAR value[4];
++    return GetEnvironmentVariableW(L"MGT_VIDEO_IN_MEMORY", value, ARRAY_SIZE(value)) == 1 && value[0] == '1';
++}
++
+ /***********************************************************************
+  *      MFCreateDXGIDeviceManager (mfplat.@)
+  */
+@@ -9683,6 +9691,14 @@ HRESULT WINAPI MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager **man
+     if (!token || !manager)
+         return E_POINTER;
+ 
++    if (software_video())
++    {
++        TRACE("MGT_VIDEO_IN_MEMORY is set: no device manager.\n");
++        *token = 0;
++        *manager = NULL;
++        return E_NOTIMPL;
++    }
++
+     if (!(object = calloc(1, sizeof(*object))))
+         return E_OUTOFMEMORY;
+ 
+-- 
+2.54.0

@@ -1,0 +1,38 @@
+From 063cc79091592f034beed494c24ae44626c8d4d7 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:03 +0300
+Subject: [PATCH 03/80] main Wine
+ 0015-ntdll-Don-t-apply-executable-memory-write-exceptions
+
+Carried unchanged from our earlier Wine series, patch 0015-ntdll-Don-t-apply-executable-memory-write-exceptions.patch.
+---
+ dlls/ntdll/unix/virtual.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 56b94278..c5f625f6 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1872,7 +1872,9 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
+     }
+     else
+     {
+-        if (enable_write_exceptions && is_vprot_exec_write( vprot )) vprot |= VPROT_WRITEWATCH;
++        /* ARM64EC code views belong to the x64 emulator's JIT, not to the application */
++        if (enable_write_exceptions && is_vprot_exec_write( vprot ) && !(view->protect & VPROT_ARM64EC))
++            vprot |= VPROT_WRITEWATCH;
+         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
+         set_page_vprot( base, size, vprot );
+     }
+@@ -5082,7 +5084,7 @@ void virtual_enable_write_exceptions( BOOL enable )
+     if (!enable_write_exceptions && enable)  /* change all existing views */
+     {
+         WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+-            if (set_page_vprot_exec_write_protect( view->base, view->size ))
++            if (!(view->protect & VPROT_ARM64EC) && set_page_vprot_exec_write_protect( view->base, view->size ))
+                 mprotect_range( view->base, view->size, 0, 0 );
+     }
+     enable_write_exceptions = enable;
+-- 
+2.54.0 (Apple Git-157)
+

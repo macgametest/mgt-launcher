@@ -1,0 +1,76 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: Windows: Name a mapped image without the process heap
+
+KSA (Kitten Space Agency) ONLY: fex-ksa 0040 carried unchanged onto the one Wine's FEX
+(FEX 2610 + Highball's 34 + patches/fex-one-2; Module.h there is the code this patch was made for, the cycle is the
+same: NotifyMapViewOfSection holds ThreadCreationMutex around HandleImageMap). Built by scripts/build-fex-ksa.sh into
+a second library, libarm64ecfex-ksa.dll, which only Kitten Space Agency's Wine setup names (the engine sets it per
+launch, MGT_SETUP_FEX). The one Wine's own FEX is unchanged.
+
+FEX::Windows::GetSectionFilePath and GetExecutableFilePath converted the name with RtlUnicodeStringToAnsiString(...,
+TRUE), which allocates the result from the Windows process heap. GetSectionFilePath runs with ThreadCreationMutex
+held (NotifyMapViewOfSection -> HandleImageMap). A thread that grows the process heap holds the heap's lock while
+NtAllocateVirtualMemory calls NotifyMemoryAlloc, which locks ThreadCreationMutex. The two threads then wait for each
+other for good, and soon every thread waits behind one of the two locks.
+
+Kitten Space Agency (.NET 10, x64): hundreds of DLL images are mapped while many threads allocate; the game stopped
+within a minute, during loading or just after. Wine's time-out lines named both locks and both owners ("main process
+heap section" blocked by A; libarm64ecfex.dll+0x3fa5f8 = ThreadCreationMutex blocked by B; A waits for the mutex, B
+for the heap).
+
+Now the name is converted into a buffer on the stack (same function, AllocateDestinationString FALSE). The rest of
+the path under the mutex uses RtlImageNtHeader only.
+---
+diff -ruN a/Source/Windows/Common/Module.h b/Source/Windows/Common/Module.h
+--- a/Source/Windows/Common/Module.h	2026-11-20 22:18:04
++++ b/Source/Windows/Common/Module.h	2026-11-20 22:18:04
+@@ -6,6 +6,21 @@
+ #include <winternl.h>
+ 
+ namespace FEX::Windows {
++// MGT: a name as an ANSI string, converted into a buffer on the stack. RtlUnicodeStringToAnsiString with
++// AllocateDestinationString takes its memory from the process heap, and GetSectionFilePath runs with
++// ThreadCreationMutex held (NotifyMapViewOfSection -> HandleImageMap). A thread that grows the process heap holds
++// the heap's lock while NtAllocateVirtualMemory waits for that same mutex (NotifyMemoryAlloc): each then waits for
++// the other, for good. Seen with Kitten Space Agency (.NET 10: hundreds of DLL images mapped while many threads
++// allocate): every thread waiting within a minute (mgt-launcher docs/KSA-METAL.md).
++inline fextl::string ToAnsiPath(const UNICODE_STRING& PathW) {
++  std::array<char, PATH_MAX * 3 + 1> Buf;
++  STRING PathA {.Length = 0, .MaximumLength = static_cast<USHORT>(Buf.size()), .Buffer = Buf.data()};
++  if (RtlUnicodeStringToAnsiString(&PathA, const_cast<UNICODE_STRING*>(&PathW), FALSE)) {
++    return {};
++  }
++  return fextl::string(PathA.Buffer, PathA.Length);
++}
++
+ inline fextl::string GetExecutableFilePath() {
+   std::array<WCHAR, PATH_MAX> Buf;
+   UNICODE_STRING PathW {.Length = 0, .MaximumLength = Buf.size() * sizeof(WCHAR), .Buffer = Buf.data()};
+@@ -14,12 +29,7 @@
+     return {};
+   }
+ 
+-  STRING PathA;
+-  RtlUnicodeStringToAnsiString(&PathA, &PathW, TRUE);
+-  fextl::string Path(PathA.Buffer);
+-  RtlFreeAnsiString(&PathA);
+-
+-  return Path;
++  return ToAnsiPath(PathW);
+ }
+ 
+ inline fextl::string GetSectionFilePath(uint64_t Address) {
+@@ -32,12 +42,7 @@
+     return {};
+   }
+ 
+-  STRING PathA;
+-  RtlUnicodeStringToAnsiString(&PathA, &Buffer.Info.SectionFileName, TRUE);
+-  fextl::string Path(PathA.Buffer);
+-  RtlFreeAnsiString(&PathA);
+-
+-  return Path;
++  return ToAnsiPath(Buffer.Info.SectionFileName);
+ }
+ 
+ inline std::string_view BaseName(std::string_view Path) {

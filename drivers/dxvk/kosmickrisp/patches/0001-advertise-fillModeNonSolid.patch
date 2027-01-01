@@ -1,0 +1,13 @@
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 65b99ed..42a0294 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -229,6 +229,8 @@ kk_get_device_features(
+       .depthBiasClamp = true,
+       .depthBounds = pdev->info.gpu_apple_family >= 10,
+       .depthClamp = true,
++      /* DXVK requires it. Advertised only: LINE draws stay filled. */
++      .fillModeNonSolid = true,
+       .drawIndirectFirstInstance = true,
+       .dualSrcBlend = true,
+       .fragmentStoresAndAtomics = true,

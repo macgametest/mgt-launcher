@@ -1,0 +1,206 @@
+kiln (on patches/0028): the instance check. A diagnostic for the Great Circle on
+Metal 4, where 16 to 32 % of each top-level build's instance records read as naming no structure (Metal 3: none).
+- rn_rt.m: one top-level build in RT_RN_INST_CHECK (off unless set, 20 is a good value; Metal 4 only) has the game's instance records copied
+  out three times: in the encoder of the step before the build (beside the conversion: what it read), at the end of
+  the encoder that builds the structure (behind a barrier), and in a command buffer of its own once the build's has
+  finished. Each reading's empty records (reference 0), all-zero records and hidden ones are counted, the runs of
+  empty records listed, and the readings compared; a line for the first two and a line for the third.
+
+--- a/src/render/rn_rt.m	2026-12-22 01:46:45
++++ b/src/render/rn_rt.m	2026-12-22 01:48:55
+@@ -1526,8 +1526,151 @@
+ // written) starts a new encoder (Metal 3: the encoders are ordered, an encoder's builds may run side by side) or
+ // waits at a barrier (Metal 4). On the captured Youngblood scene, its 45 animated structures: full builds 8.3 ms in an
+ // encoder each, 2.9 in one; refits 2.6 and 0.6. RT_RN_RT_NOBATCH=1: an encoder per call, as before.
++// ---------------- the instance check ----------------
++// On Metal 4 the Great Circle's top-level builds read 16 to 32 % of their instance records as naming no structure;
++// on Metal 3 none. Are those records not written yet when the step before the build reads them, or never written? One
++// top-level build in RT_RN_INST_CHECK (unset: off) has the game's records copied out three times: (1) in the step's
++// own encoder, beside the conversion (what it read), (2) at the end of the encoder that builds the structure, behind a
++// barrier (the same command buffer, later), (3) in a command buffer of its own once that one has finished. Each
++// reading's empty records (reference 0) are counted and the readings compared; a line each in the log.
++typedef struct RtIChk { void *a, *b, *c, *src; uint64_t addr, off, serial; uint32_t cnt; bool has_b; char wall[16]; } RtIChk;
++static _Atomic uint32_t ichk_calls, ichk_busy; static _Atomic uint64_t ichk_serial;
++static int ichk_every(void) {
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("RT_RN_INST_CHECK");
++        int n = !rn_m4 ? 0 : e && *e ? atoi(e) : 0;  if (n == 1) n = 20; if (n < 0) n = 0;
++        if (rn_m4) {
++            if (n) RN_LOG("rt: instance check on (RT_RN_INST_CHECK): one top-level build in %d has the game's instance records read three times "
++                          "(at the step before the build, after the build, after its command buffer finished) and compared\n", n);
++            else RN_LOG("rt: instance check off (RT_RN_INST_CHECK=20: on)\n");
++        }
++        v = n;
++    }
++    return v;
++}
++static void ichk_free(RtIChk *k) {
++    if (k->a) rn_defer_retire(k->a);
++    if (k->b) rn_defer_retire(k->b);
++    if (k->c) rn_defer_retire(k->c);
++    RN_RELEASE(k->src);
++    ichk_busy--; free(k);
++}
++static RtIChk *rt_ichk_begin(id<MTLBuffer> src, uint64_t addr, uint64_t off, uint32_t cnt) {
++    int every = ichk_every();
++    if (!every || !cnt || rn_lost || ichk_calls++ % (uint32_t)every || ichk_busy >= 4) return NULL;
++    NSUInteger len = (NSUInteger)cnt * 64;
++    if (off + len > src.length) return NULL;
++    id<MTLBuffer> t[3];
++    for (int i = 0; i < 3; i++) {
++        t[i] = [dev() newBufferWithLength:len options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
++        if (!t[i]) return NULL;
++    }
++    RtIChk *k = calloc(1, sizeof *k);
++    k->a = RN_RETAIN(t[0]); k->b = RN_RETAIN(t[1]); k->c = RN_RETAIN(t[2]);
++    rn_resident(k->a, true); rn_resident(k->b, true); rn_resident(k->c, true); rn_resident_commit();
++    k->src = RN_RETAIN(src); k->addr = addr; k->off = off; k->cnt = cnt; k->serial = ++ichk_serial; rn_wall(k->wall);
++    ichk_busy++;
++    return k;
++}
++typedef struct { uint32_t empty, zero, hidden, runs, longest, first[6][2]; } IChkSum;
++static void ichk_sum(const uint8_t *p, uint32_t n, IChkSum *s) {
++    static const uint8_t z[64];
++    memset(s, 0, sizeof *s);
++    uint32_t run = 0, start = 0;
++    for (uint32_t i = 0; i <= n; i++) {
++        bool e = false;
++        if (i < n) {
++            const uint8_t *r = p + (size_t)i * 64; uint64_t ref; uint32_t cm;
++            memcpy(&ref, r + 56, 8); memcpy(&cm, r + 48, 4);
++            e = ref == 0;
++            if (e) s->empty++;
++            if (!memcmp(r, z, 64)) s->zero++;
++            if (!(cm >> 24)) s->hidden++;
++        }
++        if (e) { if (!run) start = i; run++; }
++        else if (run) {
++            if (s->runs < 6) { s->first[s->runs][0] = start; s->first[s->runs][1] = run; }
++            s->runs++; if (run > s->longest) s->longest = run; run = 0;
++        }
++    }
++}
++// x against y (a later reading): records that differ; of x's empty ones, those that name a structure in y; of x's
++// others, those empty in y; the first record that differs
++static void ichk_diff(const uint8_t *x, const uint8_t *y, uint32_t n, uint32_t out[3], char *first, size_t nfirst) {
++    out[0] = out[1] = out[2] = 0; first[0] = 0;
++    for (uint32_t i = 0; i < n; i++) {
++        const uint8_t *a = x + (size_t)i * 64, *b = y + (size_t)i * 64;
++        if (!memcmp(a, b, 64)) continue;
++        uint64_t ra, rb; memcpy(&ra, a + 56, 8); memcpy(&rb, b + 56, 8);
++        if (!out[0]++) snprintf(first, nfirst, "; the first: record %u, reference 0x%llx then 0x%llx", i, (unsigned long long)ra, (unsigned long long)rb);
++        if (!ra && rb) out[1]++;
++        if (ra && !rb) out[2]++;
++    }
++}
++static void ichk_runs(const IChkSum *s, char *t, size_t nt) {
++    int n = 0; t[0] = 0;
++    if (!s->runs) return;
++    n += snprintf(t + n, nt - n, " in %u runs, the longest %u (record+count:", s->runs, s->longest);
++    for (uint32_t i = 0; i < s->runs && i < 6 && n < (int)nt - 24; i++) n += snprintf(t + n, nt - n, " %u+%u", s->first[i][0], s->first[i][1]);
++    snprintf(t + n, nt - n, "%s)", s->runs > 6 ? " ..." : "");
++}
++static void ichk_report_ab(RtIChk *k) {
++    const uint8_t *a = RN_OBJ(id<MTLBuffer>, k->a).contents, *b = RN_OBJ(id<MTLBuffer>, k->b).contents;
++    IChkSum sa, sb; ichk_sum(a, k->cnt, &sa);
++    char ra[200]; ichk_runs(&sa, ra, sizeof ra);
++    if (!k->has_b) {
++        RN_LOG("rt: instance check #%llu (%s, a top-level build of %u instances): read at the step before the build: %u empty (reference 0)%s, %u all zeroes, %u hidden (mask 0); no second reading\n",
++               (unsigned long long)k->serial, k->wall, k->cnt, sa.empty, ra, sa.zero, sa.hidden);
++        return;
++    }
++    ichk_sum(b, k->cnt, &sb);
++    uint32_t d[3]; char first[96]; ichk_diff(a, b, k->cnt, d, first, sizeof first);
++    RN_LOG("rt: instance check #%llu (%s, a top-level build of %u instances): read at the step before the build: %u empty (reference 0)%s, %u all zeroes, %u hidden (mask 0); "
++           "read again after the build, in the same command buffer: %u empty, %u all zeroes; %u records differ between the two (%u empty then full, %u full then empty%s)\n",
++           (unsigned long long)k->serial, k->wall, k->cnt, sa.empty, ra, sa.zero, sa.hidden, sb.empty, sb.zero, d[0], d[1], d[2], first);
++}
++static void ichk_report_c(RtIChk *k) {
++    const uint8_t *a = RN_OBJ(id<MTLBuffer>, k->a).contents, *b = RN_OBJ(id<MTLBuffer>, k->b).contents, *c = RN_OBJ(id<MTLBuffer>, k->c).contents;
++    IChkSum sc; ichk_sum(c, k->cnt, &sc);
++    uint32_t d[3], d2[3]; char first[96], f2[96];
++    ichk_diff(a, c, k->cnt, d, first, sizeof first);
++    ichk_diff(k->has_b ? b : a, c, k->cnt, d2, f2, sizeof f2);
++    RN_LOG("rt: instance check #%llu, read a third time once its command buffer had finished: %u empty, %u all zeroes; against the first reading %u records differ "
++           "(%u empty then full, %u full then empty%s); against the second %u\n",
++           (unsigned long long)k->serial, sc.empty, sc.zero, d[0], d[1], d[2], first, d2[0]);
++}
++static void ichk_third(RtIChk *k) {
++    if (rn_lost) { ichk_free(k); return; }
++    @autoreleasepool {
++        uint64_t o = 0;
++        id<MTLBuffer> now = bda_find(k->addr, &o), src = RN_OBJ(id<MTLBuffer>, k->src);
++        if (now != src || o != k->off) {
++            RN_LOG("rt: instance check #%llu: no third reading (the buffer at that address is gone or another)\n", (unsigned long long)k->serial);
++            ichk_free(k); return;
++        }
++        void *cb = rn_cb_new();
++        id<MTL4ComputeCommandEncoder> be = (__bridge_transfer id<MTL4ComputeCommandEncoder>)rn_cb_encoder(cb, RN_ENC_BLIT, nil, NULL);
++        rn_order_begin((__bridge void *)be, RN_ENC_BLIT);
++        [be copyFromBuffer:src sourceOffset:k->off toBuffer:RN_OBJ(id<MTLBuffer>, k->c) destinationOffset:0 size:(NSUInteger)k->cnt * 64];
++        rn_order_end((__bridge void *)be, RN_ENC_BLIT); [be endEncoding];
++        rn_cb_done(cb, ^(double gs, double ge, NSError *err) {
++            (void)gs; (void)ge;
++            if (!err) ichk_report_c(k);
++            ichk_free(k);
++        });
++        rn_cb_commit(cb);
++    }
++}
++// the build's command buffer has finished (rn_rt_flush registers this)
++static void ichk_done(RtIChk *k, NSError *err) {
++    if (err) { RN_LOG("rt: instance check #%llu: its command buffer did not run (%s)\n", (unsigned long long)k->serial, err.localizedDescription.UTF8String ?: "?"); ichk_free(k); return; }
++    ichk_report_ab(k);
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ ichk_third(k); });
++}
++
+ typedef struct { void *from, *to, *d, *scratch; RtSlot *D, *S; bool top; } RtPend;   // (retained; D and S only compared)
+-typedef struct RtBatch { RtPend *p; uint32_t n, cap; } RtBatch;
++typedef struct RtBatch { RtPend *p; uint32_t n, cap; RtIChk *chk[4]; uint32_t nchk; } RtBatch;   // (chk: Metal 4, the instance check)
+ static uint64_t batches, batch_encoders, batch_builds;
+ static int rt_nobatch(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_RT_NOBATCH") != NULL; return v; }
+ static void rt_batch_begin(RnCmd *cmd) {
+@@ -1584,7 +1727,19 @@
+                       RN_OBJ(id, P->d), RN_OBJ(id<MTLBuffer>, P->scratch));
+             bottoms |= !P->top;
+             rt_pend_free(P);
++        }
++        if (B->nchk && e.e4) {   // (the instance check's second reading, after the builds)
++            rn_enc_barrier((__bridge void *)ae, RN_ENC_ACCEL);
++            for (uint32_t i = 0; i < B->nchk; i++) {
++                RtIChk *k = B->chk[i];
++                [e.e4 copyFromBuffer:RN_OBJ(id<MTLBuffer>, k->src) sourceOffset:k->off toBuffer:RN_OBJ(id<MTLBuffer>, k->b) destinationOffset:0 size:(NSUInteger)k->cnt * 64];
++                k->has_b = true;
++            }
+         }
++        for (uint32_t i = 0; i < B->nchk; i++) {
++            RtIChk *k = B->chk[i];
++            rn_cb_done(cb, ^(double gs, double ge, NSError *err) { (void)gs; (void)ge; ichk_done(k, err); });
++        }
+         rn_order_end((__bridge void *)ae, RN_ENC_ACCEL);
+         [ae endEncoding];
+         batches++; batch_encoders += encs; batch_builds += B->n;
+@@ -1597,6 +1752,7 @@
+     cmd->rt_batch = NULL; rt_pre = nil;
+     if (!B) return;
+     for (uint32_t i = 0; i < B->n; i++) rt_pend_free(&B->p[i]);
++    for (uint32_t i = 0; i < B->nchk; i++) ichk_free(B->chk[i]);
+     free(B->p); free(B);
+ }
+ 
+@@ -1656,6 +1812,14 @@
+         uint64_t dbg[2] = {rt_inst_sample(cb, cnt), RT_I_CAP};
+         rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, dbg, 16, 9);
+         [ce dispatchThreads:MTLSizeMake(cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++        if (rn_m4) {   // (the instance check's first reading, beside the step's own)
++            RtBatch *KB = cmd->rt_batch;
++            RtIChk *k = KB && KB->nchk < 4 ? rt_ichk_begin(src, id_->data.deviceAddress + rr[i][0].primitiveOffset, off, cnt) : NULL;
++            if (k) {
++                [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:src sourceOffset:off toBuffer:RN_OBJ(id<MTLBuffer>, k->a) destinationOffset:0 size:(NSUInteger)cnt * 64];
++                KB->chk[KB->nchk++] = k;
++            }
++        }
+     }
+     rt_check_builds(cb, n, bi, rr);   // (RT_RN_RT_TIME=1: what the bottom-level builds below read)
+     uint32_t *gstart = NULL; RtGov *gov = rt_guard_builds(cb, n, bi, rr, &gstart);   // (what they read instead)

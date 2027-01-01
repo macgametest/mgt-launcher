@@ -1,0 +1,33 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] ntdll: 64-bit programs have the protected-code settings off by default
+
+Blizzard's games do not get past their loader with the settings for programs that rewrite their code on, so each
+needed MGT_FEX_PROTECTED_CODE=0 in its own settings. In Battle.net's Wine a 64-bit program now has them off when the
+variable is not set (any value but 0 turns them on), the same default its emulator has (FEX trial patch 0004).
+A 32-bit program, Battle.net itself, keeps them on as before: its emulator is the one Wine's.
+---
+ dlls/ntdll/unix/virtual.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -294,14 +294,17 @@
+ }
+ 
+ /* Settings for programs that rewrite their own code, on unless MGT_FEX_PROTECTED_CODE=0 (the emulator reads the same
+- * switch): MAP_JIT code buffers for the emulator (below) and the direct continue (signal_arm64.c). */
++ * switch): MAP_JIT code buffers for the emulator (below) and the direct continue (signal_arm64.c).
++ * In Battle.net's Wine a 64-bit program has them off when the variable is not set, as its emulator does (Blizzard's
++ * games do not start with them on); a 32-bit program, Battle.net itself, keeps them on. */
+ BOOL mgt_protected_code_enabled(void)
+ {
+     static int enabled = -1;
+     if (enabled < 0)
+     {
+         const char *env = getenv( "MGT_FEX_PROTECTED_CODE" );
+-        enabled = !(env && !strcmp( env, "0" ));
++        if (env) enabled = strcmp( env, "0" ) != 0;
++        else enabled = is_wow64();
+     }
+     return enabled;
+ }

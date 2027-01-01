@@ -1,0 +1,70 @@
+Subject: mgt: protected code built in, one switch (MGT_FEX_PROTECTED_CODE=0 turns it off)
+
+mgt: protected code built in, one switch (MGT_FEX_PROTECTED_CODE=0 turns it off)
+MGTEnv returns the PROTECTED_CODE group's values; no HB_/MGT_ variable is read any more. Replaces mgt/0015's
+MGT_-then-HB_ reader. Not in the table, so off: the diagnosis-only switches (HOT_*, RWX_*, VERIFY, ...).
+---
+diff --git a/FEXCore/include/FEXCore/Utils/MGTEnv.h b/FEXCore/include/FEXCore/Utils/MGTEnv.h
+index 2d92b087c9534e8774dc4abca356f222c8089a1e..421b79d0c132cb6d6b434fe6594555352751f7f7 100644
+--- a/FEXCore/include/FEXCore/Utils/MGTEnv.h
++++ b/FEXCore/include/FEXCore/Utils/MGTEnv.h
+@@ -1,21 +1,49 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+-#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ 
+ namespace FEXCore {
+-// MGT: our own names for the switches that came with Highball's FEX patches (owner, 2026-11-25: "HB_ ile başlayanları
+-// MGT_ ile başlatalım"). A switch written HB_X in the source is read as MGT_X first; the old HB_X name is still read
+-// when MGT_X is not set (for one release, so existing game records keep working).
++// Settings for programs that rewrite their own code (copy protections and packers): the values the switches of these
++// mechanisms had for the games that need them, now built in. One switch turns them all off: MGT_FEX_PROTECTED_CODE=0
++// (FEX's own behaviour). No other variable is read. A name keeps the spelling of the code it came from (HB_...).
++inline bool ProtectedCodeOn() {
++  const char* Value = std::getenv("MGT_FEX_PROTECTED_CODE");
++  return !(Value && Value[0] == '0' && Value[1] == 0);
++}
++
++// The value of one built-in setting, or nullptr: not one of them, or the switch is off.
+ inline const char* MGTEnv(const char* Name) {
+-  char Ours[128];
+-  if (std::strncmp(Name, "HB_", 3) == 0 && std::strlen(Name) + 2 < sizeof(Ours)) {
+-    std::snprintf(Ours, sizeof(Ours), "MGT_%s", Name + 3);
+-    if (const char* Value = std::getenv(Ours)) {
+-      return Value;
++  static constexpr struct {
++    const char* Name;
++    const char* Value;
++  } Values[] = {
++    {"HB_FEX_CALLRET_EPOCH", "1"},
++    {"HB_FEX_FAST_LEGACY_UD", "1"},
++    {"HB_FEX_FAST_PREFIX_UD", "1"},
++    {"HB_FEX_MAPJIT", "1"},
++    {"HB_FEX_PRIVATE_CHURN", "20000"},
++    {"HB_FEX_SMC_CACHE_FILTER", "1"},
++    {"HB_FEX_SMC_GRAVE_SETS", "16384"},
++    {"HB_FEX_SMC_INLINE", "1"},
++    {"HB_FEX_SMC_INLINE_BLOCK_REMOVE", "1"},
++    {"HB_FEX_SMC_INLINE_KEEP_READ", "1"},
++    {"HB_FEX_SMC_INLINE_MS", "10000"},
++    {"HB_FEX_SMC_INLINE_RETIRE_FREE", "1"},
++    {"HB_FEX_SMC_INLINE_RETIRE_PROT", "1"},
++    {"HB_FEX_SMC_INLINE_RETIRE_UNMAP", "1"},
++    {"HB_FEX_SMC_REINSTATE", "1"},
++    {"HB_FEX_SMC_RETIRE", "1"},
++    {"HB_FEX_SMC_RETIRE_FAULTS", "1"},
++  };
++  if (!ProtectedCodeOn()) {
++    return nullptr;
++  }
++  for (const auto& Setting : Values) {
++    if (std::strcmp(Setting.Name, Name) == 0) {
++      return Setting.Value;
+     }
+   }
+-  return std::getenv(Name);
++  return nullptr;
+ }
+ } // namespace FEXCore

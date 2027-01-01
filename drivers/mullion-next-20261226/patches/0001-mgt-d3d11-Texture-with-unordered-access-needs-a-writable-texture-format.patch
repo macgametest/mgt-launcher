@@ -1,0 +1,59 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: d3d11: A texture with unordered access needs a writable texture format, not a writable texture buffer
+
+CreateTexture1D/2D/3D and CreateUnorderedAccessView on a texture refused D3D11_BIND_UNORDERED_ACCESS unless TypedUnorderedAccess() held, which asks that the
+format is writable as a texture AND as a Metal texture buffer (it is what the format support answer goes by: a
+typed unordered access view can be of a buffer too). For a texture only the first matters. BGRA8Unorm is writable
+as a texture on Apple GPUs and read-only as a texture buffer, so BGRA8 textures with unordered access failed with
+E_INVALIDARG. Unreal Engine 4 makes such render targets: LEGO 2K Drive stopped about three minutes in with
+"CreateTexture2D failed ... E_INVALIDARG, Size=2048x2048x1 Format=DXGI_FORMAT_B8G8R8A8_TYPELESS, NumMips=11,
+Flags=RENDER_TARGET SHADER_RESOURCE UNORDERED_ACCESS, MiscFlags:0x1" (LEGO 2K Drive).
+The format support answer is unchanged.
+Tested without a game.
+
+Re-fitted 2026-11-19 to dttdrv/mullion main 292cde6: upstream now checks an sRGB texture as the format it encodes
+(Forget_sRGB); that is kept, only the texture-buffer half of the check is dropped.
+---
+diff --git a/src/d3d11/d3d11_resource.hpp b/src/d3d11/d3d11_resource.hpp
+index f7adc3c82f1db8be606f481bd2f64d3f3f77112f..f9f9e502c482954c1d2a4eccc9e6e6adc9bd3c9b 100644
+--- a/src/d3d11/d3d11_resource.hpp
++++ b/src/d3d11/d3d11_resource.hpp
+@@ -750,7 +750,14 @@ ExtractEntireResourceViewDescription(MTLD3D11Device *pDevice, const RESOURCE_DES
+                               : rtv ? D3D11_FORMAT_SUPPORT_RENDER_TARGET
+                               : dsv ? D3D11_FORMAT_SUPPORT_DEPTH_STENCIL
+                                     : D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
+-    if (FAILED(pDevice->CheckFormatSupport(pViewDescOut->Format, &support)) || !(support & required))
++    if constexpr (uav) {
++      // MGT: an unordered access view of a texture needs the texture format to be writable. The format support bit
++      // also asks that the format can be written as a texture buffer, which a texture does not need (BGRA8: writable
++      // as a texture only; Unreal Engine 4 writes BGRA8 render targets from compute shaders).
++      if (!any_bit_set(MTLGetDXGIFormatCapability(view_format, pDevice->GetMTLPixelFormatCapability(view_format.PixelFormat)) &
++                       FormatCapability::Write))
++        return E_INVALIDARG;
++    } else if (FAILED(pDevice->CheckFormatSupport(pViewDescOut->Format, &support)) || !(support & required))
+       return E_INVALIDARG;
+   }
+   return S_OK;
+diff --git a/src/d3d11/d3d11_resource_helper.cpp b/src/d3d11/d3d11_resource_helper.cpp
+index 8e7452cba85961168190bb5ec6a436bedbe70aff..b08e499601c1773600f8a7d682fd210c0d4395e9 100644
+--- a/src/d3d11/d3d11_resource_helper.cpp
++++ b/src/d3d11/d3d11_resource_helper.cpp
+@@ -264,11 +264,15 @@ CreateMTLTextureDescriptorInternal(
+   // supports being bound at the RenderTarget except for SRGB formats" (D3D11.3 5.3.9.2)
+   auto encoded = Forget_sRGB(pDescOut->pixel_format);
+   bool srgb = encoded != pDescOut->pixel_format;
++  // MGT: a texture needs its own format to be writable; whether the format can also be written as a texture buffer
++  // (TypedUnorderedAccess, what the format support answer goes by) says nothing about a texture. BGRA8 is writable
++  // as a texture and read-only as a texture buffer, and Unreal Engine 4 makes BGRA8 render targets with unordered
++  // access (LEGO 2K Drive: 2048x2048 B8G8R8A8_TYPELESS, 11 mips, generate mips), which Direct3D accepts.
+   if ((BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
+       ((BindFlags & D3D11_BIND_DEPTH_STENCIL) ||
+-       !TypedUnorderedAccess(
+-           MTLGetDXGIFormatCapability(metal_format, pDevice->GetMTLPixelFormatCapability(encoded)),
+-           pDevice->GetMTLPixelFormatCapability(srgb ? encoded : metal_format.BufferPixelFormat)
++       !any_bit_set(
++           MTLGetDXGIFormatCapability(metal_format, pDevice->GetMTLPixelFormatCapability(encoded)) &
++           FormatCapability::Write
+        )))
+     return E_INVALIDARG;
+   // a plane's format is the one a shader reads the depth stencil texture in

@@ -1,0 +1,95 @@
+From b6ae81282ba0ce7846a3ebda966a866eec336624 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 30 Nov 2026 20:08:05 +0300
+Subject: [PATCH 83/87] mgt: wined3d: report the session's graphics card
+ identity
+
+Direct3D 8/9, DirectDraw, Wine's DXGI and dxcore ask wined3d_adapter_get_identifier(). Only its answer changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/wined3d/directx.c | 61 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/dlls/wined3d/directx.c b/dlls/wined3d/directx.c
+index b8bd2c6..ca070e1 100644
+--- a/dlls/wined3d/directx.c
++++ b/dlls/wined3d/directx.c
+@@ -1789,9 +1789,59 @@ HRESULT wined3d_output_get_gamma_ramp(struct wined3d_output *output, struct wine
+     return WINED3D_OK;
+ }
+ 
++/* MGT: the graphics card every place shows: this program's own (MGT_GPU_IDENTITY), else the session's, as the device
++ * list (win32u's sysparams.c, where the format is). Only what is reported changes; wined3d itself goes on with the
++ * card it found, as do the memory and the features. */
++struct mgt_gpu_identity
++{
++    unsigned int vendor, device, subsystem, revision, version[4];
++    char driver[64], description[128];
++    BOOL valid;
++};
++
++static BOOL CALLBACK mgt_read_gpu_identity(INIT_ONCE *once, void *param, void **context)
++{
++    struct mgt_gpu_identity *id = param;
++    unsigned int year, month, day, i;
++    char str[512], provider[64];
++    DWORD size;
++    int end = 0;
++
++    size = GetEnvironmentVariableA("MGT_GPU_IDENTITY", str, sizeof(str));
++    if (!size || size >= sizeof(str))
++    {
++        size = sizeof(str);
++        if (RegGetValueA(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Control\\MGT\\Display", "Identity",
++                RRF_RT_REG_SZ, NULL, str, &size))
++            return TRUE;
++    }
++    if (sscanf(str, "1|%4x|%4x|%8x|%2x|%u.%u.%u.%u|%4u-%2u-%2u|%63[^|]|%63[^|]|%127[^|]%n", &id->vendor, &id->device,
++            &id->subsystem, &id->revision, &id->version[0], &id->version[1], &id->version[2], &id->version[3],
++            &year, &month, &day, id->driver, provider, id->description, &end) != 14 || !end || str[end])
++        return TRUE;
++    for (i = 0; i < ARRAY_SIZE(id->version); ++i)
++    {
++        if (id->version[i] > 0xffff)
++            return TRUE;
++    }
++    id->valid = id->vendor && id->device;
++    return TRUE;
++}
++
++static const struct mgt_gpu_identity *mgt_get_gpu_identity(void)
++{
++    static struct mgt_gpu_identity identity;
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++
++    InitOnceExecuteOnce(&once, mgt_read_gpu_identity, &identity, NULL);
++    return identity.valid ? &identity : NULL;
++}
++
+ HRESULT CDECL wined3d_adapter_get_identifier(const struct wined3d_adapter *adapter,
+         uint32_t flags, struct wined3d_adapter_identifier *identifier)
+ {
++    const struct mgt_gpu_identity *mgt;
++
+     TRACE("adapter %p, flags %#x, identifier %p.\n", adapter, flags, identifier);
+ 
+     wined3d_mutex_lock();
+@@ -1805,6 +1855,17 @@ HRESULT CDECL wined3d_adapter_get_identifier(const struct wined3d_adapter *adapt
+     identifier->device_id = adapter->driver_info.device;
+     identifier->subsystem_id = 0;
+     identifier->revision = 0;
++    if (!adapter->ordinal && (mgt = mgt_get_gpu_identity()))
++    {
++        wined3d_copy_name(identifier->driver, mgt->driver, identifier->driver_size);
++        wined3d_copy_name(identifier->description, mgt->description, identifier->description_size);
++        identifier->driver_version.u.HighPart = (mgt->version[0] << 16) | mgt->version[1];
++        identifier->driver_version.u.LowPart = (mgt->version[2] << 16) | mgt->version[3];
++        identifier->vendor_id = mgt->vendor;
++        identifier->device_id = mgt->device;
++        identifier->subsystem_id = mgt->subsystem;
++        identifier->revision = mgt->revision;
++    }
+     identifier->device_identifier = IID_D3DDEVICE_D3DUID;
+     identifier->driver_uuid = adapter->driver_uuid;
+     identifier->device_uuid = adapter->device_uuid;

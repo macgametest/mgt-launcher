@@ -1,0 +1,27 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: ntdll: data views only to an emulator that knows them
+
+Patch 0076 reports every view of a data section through NotifyMapViewOfSection, with the section as first argument, a
+way only our FEX knows. Apple's CrossArchitecture (the other x64 translator a game can be set to) takes such a view for
+an image and crashes on it: The Witcher 3 stopped a few seconds after its start, when it mapped its own files as plain
+data to check their signatures. The extra report now goes only to an emulator that has GuestProtection, as our FEX
+does; with it nothing changes. Shown without a game by mapping 45 files as data: 22 right before, 45 after.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -885,9 +885,10 @@
+         }
+         /* main Wine 1034 (MetalSharp), fitted: every view of a data section, with its section and offset, so the
+          * emulator sees when code it translated from one view is rewritten through another view of the same section.
+-         * Only for an emulator that knows a non-NULL first argument (the debug Wine's FEX with main FEX 0025): another
+-         * emulator would take the view for an image. Images mapped outside the loader are not reported this way. */
+-        if (data_section && pNotifyMapViewOfSection)
++         * Only for an emulator that knows a non-NULL first argument, our FEX (main FEX 0025), seen by its GuestProtection:
++         * another one (Apple's CrossArchitecture) takes the view for an image, reads a PE header that is not there, and
++         * crashes. Images mapped outside the loader are not reported this way. */
++        if (data_section && pNotifyMapViewOfSection && pGuestProtection)
+             pNotifyMapViewOfSection( handle, addr, (void *)(ULONG_PTR)(view_offset ? view_offset->QuadPart : 0),
+                                      size, alloc, protect );
+         return;

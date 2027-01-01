@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Fri, 18 Dec 2026 22:30:00 +0300
+Subject: [PATCH] mgt ntdll: open Xodus' mapped images by name
+
+Xodus hands a decrypted Xbox program over as a descriptor (WINE_DLL_FILE_MAP). wine_server_fd_to_handle makes that an
+anonymous file object on the server, with no inode, and the server keeps an image's address on the file object it finds
+by inode, so every process mapped the program at an address of its own. Windows maps one image at the same address in
+every process (Wine too, for a named file). Chromium's sandbox reads and writes its own variables in a suspended child
+at the parent's addresses (sentinel and variable transfer) and killed every sandboxed child: an Electron or CEF window
+of an Xbox program never showed.
+
+The decrypted file is now opened by its name (F_GETPATH; same device and inode checked; NtOpenFile), in
+open_mapped_dll_file and mapped_fd_to_handle. The descriptor stays the fallback. Programs not handed over by Xodus never
+take this path.
+
+---
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1183,6 +1183,38 @@
+     ptr = prepend( ptr, top_dir, strlen(top_dir) );
+     ptr = prepend( ptr, build_dir, strlen(build_dir) );
+     return ptr;
++}
++
++/* MGT: open the decrypted image by its name, as Wine opens any other file. A handle made from a bare descriptor
++ * becomes an anonymous file object on the server, with no inode, so every mapping of it gets its own address. Windows
++ * (and Wine, for a named file) maps one image at the same address in every process; Chromium's sandbox reads and
++ * writes its own globals at the parent's addresses in a suspended child and gives up when they differ. */
++static NTSTATUS open_mapped_fd_by_name( int fd, HANDLE *handle )
++{
++#ifdef F_GETPATH
++    char path[PATH_MAX];
++    struct stat st_fd, st_path;
++    UNICODE_STRING nt_str;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    WCHAR *nt_name;
++    NTSTATUS status;
++
++    if (fcntl( fd, F_GETPATH, path ) == -1) return STATUS_OBJECT_NAME_NOT_FOUND;
++    if (fstat( fd, &st_fd ) == -1 || stat( path, &st_path ) == -1 || !S_ISREG( st_fd.st_mode ) ||
++        st_fd.st_dev != st_path.st_dev || st_fd.st_ino != st_path.st_ino)
++        return STATUS_OBJECT_NAME_NOT_FOUND;
++    if ((status = unix_to_nt_file_name( path, &nt_name, FILE_OPEN ))) return status;
++    init_unicode_string( &nt_str, nt_name );
++    InitializeObjectAttributes( &attr, &nt_str, OBJ_CASE_INSENSITIVE, 0, NULL );
++    status = NtOpenFile( handle, GENERIC_READ | SYNCHRONIZE, &attr, &io,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE );
++    free( nt_name );
++    return status;
++#else
++    return STATUS_NOT_SUPPORTED;
++#endif
+ }
+ 
+ /* Xodus maps licensed MSIXVC executables from live file descriptors instead
+@@ -1228,7 +1260,8 @@
+         if (len != allocLen || strncmp( sep + 1, utf8_name, len )) continue;
+         TRACE( "FHTRACE mapped dll match fd=%d name=%s fcntl=%d errno=%d\n",
+              fd, utf8_name, fcntl( fd, F_GETFD ), errno );
+-        if ((status = wine_server_fd_to_handle( fd, GENERIC_READ | SYNCHRONIZE, 0, &handle )))
++        if (open_mapped_fd_by_name( fd, &handle ) &&
++            (status = wine_server_fd_to_handle( fd, GENERIC_READ | SYNCHRONIZE, 0, &handle )))
+         {
+             TRACE( "FHTRACE fd_to_handle fd=%d status=%08x\n", fd, status );
+             return status;
+@@ -1281,6 +1314,7 @@
+     NTSTATUS status;
+     int own_fd;
+ 
++    if (!open_mapped_fd_by_name( fd, handle )) return STATUS_SUCCESS;
+     if ((own_fd = reopen_mapped_fd( fd )) == -1)
+     {
+         if (!warned++)
+-- 
+2.50.1
+

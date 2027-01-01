@@ -1,0 +1,1194 @@
+# The same image, faster: Skip Shadows on Unlit Sides (the tab's Optimizations), which the driver turns off with
+# KSA_MTL_SKIP_SHADOWS_ON_UNLIT_SIDES=0.
+#
+# The vessels', the kitten's and the buildings' shaders multiply the sun's light by the cascaded shadows for every
+# pixel, also where that light is already zero (surfaces turned away from the sun): the soft shadows' 32 taps for
+# nothing, about half of a cockpit's frame. The edits look a shadow up only where the light isn't zero (zero times a
+# shadow, at most 1, is zero). The terrain's sun shadow, the clouds' and the trails' shadows likewise only multiply
+# light that can be zero: the sun's on the buildings, the planet's own shadow on the ground clutter (for its light and
+# the grass's glow from behind), and the planets' shadow on the ocean's colour (cloud shadows). The buildings' and the
+# clutter's terrain shadow takes derivatives, so it is skipped only where a whole 2x2 quad of pixels has no light
+# (quad operations, which the driver supports); the clouds' (a screen image on the buildings and the clutter, an
+# explicit level on the ocean) and the trails' per pixel. Where the terrain is in the planet's own shadow with no
+# forward lights (vessels' lamps), every term of its colour is zero: such quads are drawn black without their textures
+# or the shadow pre-pass's value. The game looks the terrain's and the deferred materials' (the g-buffer's) shadows up
+# in pre-passes whose value only multiplies the sun's direct light: with one sample a pixel (no MSAA), they skip the
+# terrain where the planet's own shadow is zero (per quad, with a margin) and the materials where they face away from
+# the sun; at any sample count, the materials' other shadows where the planets' shadow is zero. Multisampled, the
+# resolve averages a pixel's samples, so a skipped sample would change its lit neighbours: the driver sets
+# PORT_SINGLE_SAMPLE (id 905) to false in a multisampled pipeline. The godrays' march, which the clouds' raymarch runs
+# too, multiplies the light reaching each step by the terrain's, the trails' and the clouds' shadows: they are looked
+# up only where that light isn't zero, and the clouds' only where the others let some through. The cockpit's ray
+# tracing traces a shadow ray towards each light that casts shadows, also from surfaces turned away from it: only
+# where the light isn't zero.
+#
+# The edits read PORT_SKIP_UNLIT_SHADOWS, a specialization constant (id 900) that the driver sets to false when
+# KSA_MTL_SKIP_SHADOWS_ON_UNLIT_SIDES is 0. Each shader that uses it declares it first (switch-*), behind a guard, as
+# a shader may include two of the files that declare it. A check (*-uses) makes sure the code that uses what an edit
+# skips still reads as it does here: a KSA version that changed it keeps the game's code, never a different image.
+
+@@ edit switch-cascaded Lighting/CascadedShadows.glsl
+@@ what declared the switch for shadows where there is no light
+@@ done-if PORT_SKIP_UNLIT_SHADOWS
+@@ find
+#define CASCADED_SHADOWS_GLSL
+@@ replace
+#define CASCADED_SHADOWS_GLSL
+#ifndef PORT_SKIP_UNLIT_SHADOWS_DECLARED
+#define PORT_SKIP_UNLIT_SHADOWS_DECLARED
+layout(constant_id = 900) const bool PORT_SKIP_UNLIT_SHADOWS = true;  // macOS port
+#endif
+@@ earlier
+#define CASCADED_SHADOWS_GLSL
+layout(constant_id = 900) const bool PORT_SKIP_UNLIT_SHADOWS = true;  // macOS port
+
+@@ edit switch-raygen Raytracing/raygen.rgen
+@@ what declared the switch for shadows where there is no light
+@@ done-if PORT_SKIP_UNLIT_SHADOWS
+@@ find
+layout(location = 1) rayPayloadEXT RayPayload rayPayload;
+@@ replace
+layout(location = 1) rayPayloadEXT RayPayload rayPayload;
+#ifndef PORT_SKIP_UNLIT_SHADOWS_DECLARED
+#define PORT_SKIP_UNLIT_SHADOWS_DECLARED
+layout(constant_id = 900) const bool PORT_SKIP_UNLIT_SHADOWS = true;  // macOS port
+#endif
+@@ earlier
+layout(location = 1) rayPayloadEXT RayPayload rayPayload;
+layout(constant_id = 900) const bool PORT_SKIP_UNLIT_SHADOWS = true;  // macOS port
+
+@@ edit mesh-fur Mesh/Fur.frag
+@@ what looked the shadows up only where there is sunlight
+@@ needs switch-cascaded
+@@ find
+    sunlight *= GetCascadedShadow(inWorldPos, N, dotNL, viewDepth);
+@@ replace
+    if (!PORT_SKIP_UNLIT_SHADOWS || any(notEqual(sunlight, vec3(0.0))))  // macOS port: no shadow where there is no light
+        sunlight *= GetCascadedShadow(inWorldPos, N, dotNL, viewDepth);
+
+@@ edit mesh-pbr Mesh/ModelPbr.frag
+@@ what looked the shadows up only where there is sunlight
+@@ needs switch-cascaded
+@@ find
+    sunlight *= GetCascadedShadow(inWorldPos, N, dotNL, viewDepth);
+@@ replace
+    if (!PORT_SKIP_UNLIT_SHADOWS || any(notEqual(sunlight, vec3(0.0))))  // macOS port: no shadow where there is no light
+        sunlight *= GetCascadedShadow(inWorldPos, N, dotNL, viewDepth);
+
+@@ edit mesh-translucent Mesh/ModelTranslucent.frag
+@@ what looked the shadows up only where there is sunlight
+@@ needs switch-cascaded
+@@ find
+        sunlight *= GetCascadedShadow(inWorldPos, N, dotNL, viewDepth);
+@@ replace
+        if (!PORT_SKIP_UNLIT_SHADOWS || any(notEqual(sunlight, vec3(0.0))))  // macOS port: no shadow where there is no light
+            sunlight *= GetCascadedShadow(inWorldPos, N, dotNL, viewDepth);
+
+@@ edit mesh-glass Mesh/MeshGlassIndirect.frag
+@@ what looked the shadows up only where there is sunlight
+@@ needs switch-cascaded
+@@ find
+        sunlight *= GetCascadedShadow(inWorldPosition, N, dotNL, viewDepth);
+@@ replace
+        if (!PORT_SKIP_UNLIT_SHADOWS || any(notEqual(sunlight, vec3(0.0))))  // macOS port: no shadow where there is no light
+            sunlight *= GetCascadedShadow(inWorldPosition, N, dotNL, viewDepth);
+
+@@ edit mesh-glass-raytraced Mesh/MeshGlassIndirectRaytraced.frag
+@@ what looked the shadows up only where there is sunlight
+@@ needs switch-cascaded
+@@ find
+        sunlight *= GetCascadedShadow(inWorldPosition, N, dotNL, viewDepth);
+@@ replace
+        if (!PORT_SKIP_UNLIT_SHADOWS || any(notEqual(sunlight, vec3(0.0))))  // macOS port: no shadow where there is no light
+            sunlight *= GetCascadedShadow(inWorldPosition, N, dotNL, viewDepth);
+
+@@ edit quad-buildings Mesh/StaticObject.frag
+@@ what enabled the quad operations for the shadows' skip
+@@ needs switch-cascaded
+@@ find
+#version 450
+@@ replace
+#version 450
+#extension GL_KHR_shader_subgroup_quad : require  // macOS port: the shadows' skip below decides per 2x2 quad
+@@ earlier
+#version 450
+#extension GL_KHR_shader_subgroup_quad : require  // macOS port: the cloud shadows' skip below decides per 2x2 quad
+
+@@ edit buildings Mesh/StaticObject.frag
+@@ what looked the shadows up only where there is sunlight
+@@ needs quad-buildings
+@@ find
+        lightColor *= getSunShadowFiltered(terrainShadowUbo, inWorldPosition, geometricNormal)
+                    * GetCascadedShadow(inWorldPosition, geometricNormal, dotNL, viewDepth)
+                    * GetScreenCloudShadows(gl_FragCoord)
+                    * GetTrailShadowTransmittance(inWorldPosition)
+                    * celestialShadow;
+@@ replace
+        // macOS port: the shadows only multiply the sun's light, also where it is zero (turned away, or in a planet's
+        // shadow); the terrain's takes derivatives, so it is skipped only where the whole 2x2 quad has none
+        bool portSunlit = !PORT_SKIP_UNLIT_SHADOWS || (any(notEqual(lightColor, vec3(0.0))) && celestialShadow != 0.0);
+        uint portLit = portSunlit ? 1u : 0u;
+        portLit |= subgroupQuadSwapHorizontal(portLit);  // every lane swaps: no branch before the swaps
+        portLit |= subgroupQuadSwapVertical(portLit);
+        float portTerrainShadow = 1.0, portCascadeShadow = 1.0, portCloudShadow = 1.0, portTrailShadow = 1.0;
+        if (portLit != 0u)
+            portTerrainShadow = getSunShadowFiltered(terrainShadowUbo, inWorldPosition, geometricNormal);
+        if (portSunlit)
+        {
+            portCascadeShadow = GetCascadedShadow(inWorldPosition, geometricNormal, dotNL, viewDepth);
+            portCloudShadow = GetScreenCloudShadows(gl_FragCoord);
+            portTrailShadow = GetTrailShadowTransmittance(inWorldPosition);
+        }
+        lightColor *= portTerrainShadow * portCascadeShadow * portCloudShadow * portTrailShadow * celestialShadow;
+
+@@ check terrain-uses Planet/Planet.frag
+@@ what the terrain's shadows where there is no sunlight
+@@ contains
+    vec4 finalColor = vec4(lightColor * selfShadowFactor * combinedShadowFactor + environmentLighting * ao + punctualLighting, 1.0f);
+@@ contains
+    float combinedShadowFactor = 1.0;
+    if (global.lighting.shadowPrePassHandle != -1)
+@@ contains
+        vec3 ambientLut = selfShadowFactor * GetAmbient(
+@@ contains
+        GetPresampledSkyLighting(inWorldPosition.xyz, worldNormal, roughness, ambientLut,
+            selfShadowFactor * global.camera.pbrExposure, prefilteredAmbient, prefilteredReflection);
+@@ contains
+                combinedShadowFactor *= ringTransmittance;
+                environmentLighting *= ringTransmittance;
+@@ contains
+    vec3 punctualLighting = SampleForwardLights(inWorldPosition.xyz, worldNormal, surfaceColor * averageLuminosity, metallic);
+@@ contains
+    outColor = finalColor;
+@@ counts finalColor=11 combinedShadowFactor=4 environmentLighting=4 punctualLighting=2 outColor=3 prefilteredAmbient=3 prefilteredReflection=3 ambientLut=2 selfShadowFactor=4
+@@ contains Common/Lighting.glsl
+    diffuse = 2.0 * ambientLut * SkyVisibility(N, zenith);
+    specular = 2.0 * ambientLut * SkyVisibility(R, zenith);
+@@ contains Common/Lighting.glsl
+void GetPresampledSkyLighting(vec3 worldPos, vec3 normal, float roughness, vec3 ambientLut, float scale,
+    out vec3 filteredDiffuse, out vec3 filteredSpecular)
+{
+    // The camera is at the origin, so the view direction is -normalize(worldPos)
+    vec3 N = normalize(normal);
+    vec3 R = reflect(normalize(worldPos), N);
+
+    GetAmbientLutSurfaceLighting(worldPos, N, R, ambientLut, filteredDiffuse, filteredSpecular);
+
+    float weight = PrefilteredSkyWeight(worldPos);
+
+    if (weight > 0.0)
+    {
+        vec3 diffuse, specular;
+        GetPrefilteredSkyLighting(worldPos, N, R, roughness, diffuse, specular);
+
+        filteredDiffuse = mix(filteredDiffuse, diffuse * scale, weight);
+        filteredSpecular = mix(filteredSpecular, specular * scale, weight);
+    }
+
+    ApplyCloudLighting(worldPos, N, R, global.lighting.sunColor.rgb * scale, filteredDiffuse, filteredSpecular);
+}
+@@ contains Common/CloudLighting.glsl
+    vec3 cloudLightPerBrightness = lightingAverage.rgb * cloudLightScale * (weight / max(constantBrightness, 1e-6));
+@@ contains Common/CloudLighting.glsl
+    skyDiffuse = skyDiffuse * diffuseVisibility + cloudLightPerBrightness * diffuseBrightness;
+    skySpecular = skySpecular * specularVisibility + cloudLightPerBrightness * specularBrightness;
+@@ contains Common/CloudLighting.glsl
+void ApplyCloudLighting(vec3 worldPos, vec3 N, vec3 R, vec3 cloudLightScale, inout vec3 skyDiffuse, inout vec3 skySpecular)
+@@ counts Common/CloudLighting.glsl skySpecular=4 cloudLightPerBrightness=3
+@@ contains Common/Lighting.glsl
+    vec3 diffuse = filteredDiffuseMap * albedo;
+    
+    vec3 specular = vec3(0.0);
+@@ contains Common/Lighting.glsl
+    if (!all(equal(filteredSpecularMap, vec3(0.0))))
+@@ contains Common/Lighting.glsl
+    return kD * diffuse + specular;
+@@ contains Lighting/PunctualLighting.glsl
+    vec3 irradiance = vec3(0.0);
+
+    for (int i = 0; i < global.lighting.forwardLightCount; ++i)
+@@ contains Lighting/PunctualLighting.glsl
+    return (1.0 - inMetallic) * inAlbedo * (1.0 / PI) * irradiance;
+
+@@ edit switch-planet Planet/Planet.frag
+@@ what declared the switch for shadows where there is no light
+@@ needs terrain-uses
+@@ done-if PORT_SKIP_UNLIT_SHADOWS
+@@ find
+#include "../Common/CelestialShadows.glsl"
+@@ replace
+#include "../Common/CelestialShadows.glsl"
+#ifndef PORT_SKIP_UNLIT_SHADOWS_DECLARED
+#define PORT_SKIP_UNLIT_SHADOWS_DECLARED
+layout(constant_id = 900) const bool PORT_SKIP_UNLIT_SHADOWS = true;  // macOS port
+#endif
+
+@@ edit quad-terrain Planet/Planet.frag
+@@ what enabled the quad operations for the shadows' skip
+@@ needs switch-planet
+@@ find
+#version 450
+@@ replace
+#version 450
+#extension GL_KHR_shader_subgroup_quad : require  // macOS port: the shadows' skip below decides per 2x2 quad
+@@ earlier
+#version 450
+#extension GL_KHR_shader_subgroup_quad : require  // macOS port: the cloud shadows' skip below decides per 2x2 quad
+
+@@ edit terrain-black Planet/Planet.frag
+@@ what drew the terrain black without its textures where it is in the planet's shadow and unlit
+@@ needs quad-terrain
+@@ find
+    if (IsTerrainOccludedByOcean(sphereVector))
+    {
+        outColor = vec4(vec3(0.0), 1.0);
+        return;
+    }
+@@ replace
+    // macOS port: in the planet's own shadow (at night), with no forward lights, every term of the colour below is
+    // multiplied by zero, so it is black, as under the ocean: the textures, the shadow pre-pass's value and the
+    // lighting are skipped, per 2x2 quad (they take derivatives); the swaps come before any return. The planet's shadow
+    // is worked out here once for both
+    bool portOcean = IsTerrainOccludedByOcean(sphereVector);
+    float portSelfShadow = 0.0;
+    if (!portOcean)
+        portSelfShadow = getSelfCelestialShadow(inWorldPosition.xyz, global.lighting.sunPosition, sphereWorldNormal, uboPlanet.celestialIndex);
+    uint portBlack = (portOcean || (PORT_SKIP_UNLIT_SHADOWS && global.lighting.forwardLightCount == 0 && portSelfShadow == 0.0)) ? 1u : 0u;
+    portBlack &= subgroupQuadSwapHorizontal(portBlack);
+    portBlack &= subgroupQuadSwapVertical(portBlack);
+    if (portOcean || portBlack != 0u)
+    {
+        outColor = vec4(vec3(0.0), 1.0);
+        return;
+    }
+
+@@ earlier
+    // macOS port: in the planet's own shadow (at night), with no forward lights, every term of the colour below is
+    // multiplied by zero, so it is black, as under the ocean: the textures and lighting are skipped, per 2x2 quad (they
+    // take derivatives); the swaps come before any return. The planet's shadow is worked out here once for both
+    bool portOcean = IsTerrainOccludedByOcean(sphereVector);
+    float portSelfShadow = 0.0;
+    if (!portOcean)
+        portSelfShadow = getSelfCelestialShadow(inWorldPosition.xyz, global.lighting.sunPosition, sphereWorldNormal, uboPlanet.celestialIndex);
+    uint portBlack = (portOcean || (PORT_SKIP_UNLIT_SHADOWS && global.lighting.forwardLightCount == 0 && portSelfShadow == 0.0)) ? 1u : 0u;
+    portBlack &= subgroupQuadSwapHorizontal(portBlack);
+    portBlack &= subgroupQuadSwapVertical(portBlack);
+    // a quad the ocean cuts short keeps the game's shadows below: its returned pixels' swaps would be undefined
+    uint portOceanQuad = portOcean ? 1u : 0u;
+    portOceanQuad |= subgroupQuadSwapHorizontal(portOceanQuad);
+    portOceanQuad |= subgroupQuadSwapVertical(portOceanQuad);
+    if (portOcean || portBlack != 0u)
+    {
+        outColor = vec4(vec3(0.0), 1.0);
+        return;
+    }
+@@ earlier
+    // macOS port: in the planet's own shadow (at night), with no forward lights, every term of the colour below is
+    // multiplied by zero, so it is black, as under the ocean: the textures and lighting are skipped, per 2x2 quad (they
+    // take derivatives); the swaps come before any return
+    bool portOcean = IsTerrainOccludedByOcean(sphereVector);
+    uint portBlack = (portOcean || (PORT_SKIP_UNLIT_SHADOWS && global.lighting.forwardLightCount == 0 &&
+        getSelfCelestialShadow(inWorldPosition.xyz, global.lighting.sunPosition, sphereWorldNormal, uboPlanet.celestialIndex) == 0.0)) ? 1u : 0u;
+    portBlack &= subgroupQuadSwapHorizontal(portBlack);
+    portBlack &= subgroupQuadSwapVertical(portBlack);
+    if (portOcean || portBlack != 0u)
+    {
+        outColor = vec4(vec3(0.0), 1.0);
+        return;
+    }
+
+@@ edit terrain-black-reuse Planet/Planet.frag
+@@ what reused the planet's shadow worked out for the black skip
+@@ needs terrain-black
+@@ find
+    float selfShadowFactor = getSelfCelestialShadow(inWorldPosition.xyz, sunPosition, sphereWorldNormal, uboPlanet.celestialIndex);
+@@ replace
+    float selfShadowFactor = portSelfShadow;  // macOS port: worked out above
+
+@@ check prepass-uses Planet/PlanetShadowPrePass.frag
+@@ what the terrain's shadow pre-pass where the planet's own shadow lets no sunlight through
+@@ needs terrain-uses switch-cascaded
+@@ contains
+void main()
+{
+    // Points out from the planet center
+    vec3 sphereVector = inWorldPosition.xyz - inCelestialPosition.xyz;
+    vec3 sphereWorldNormal = normalize(sphereVector);
+    vec3 sphereTextureNormal = normalize(inTexturePosition.xyz);
+
+    vec4 sunPosition = global.lighting.sunPosition;
+@@ contains
+    vec4 sampledNormalMap = texture(samplerCube(globalTextureCubes[uboPlanet.normalMapId], linearRepeatSampler), sphereTextureNormal).rgba;
+@@ contains
+    vec3 worldNormal = normalize(TBN * sampledNormal);
+
+    vec3 directionToSun = normalize(sunPosition.xyz - inWorldPosition.xyz);
+    float dotNL = clamp(dot(worldNormal, directionToSun), 0.0, 1.0);
+    float cascadeShadowFactor = GetCascadedShadow(inWorldPosition.xyz, worldNormal, dotNL, -(global.camera.view * inWorldPosition).z);
+@@ contains
+    float cloudShadows = GetScreenCloudShadows(gl_FragCoord);
+    float trailShadows = GetTrailShadowTransmittance(inWorldPosition.xyz);
+    float combinedShadowFactor = sunShadowFactor * cloudShadows * cascadeShadowFactor * trailShadows;
+
+    outColor = vec4(combinedShadowFactor, 0.0, 0.0, 1.0);
+}
+@@ counts discard=0 sunShadowFactor=2 combinedShadowFactor=2
+@@ contains Planet/Planet.frag
+    vec3 sphereVector = inWorldPosition.xyz - inCelestialPosition.xyz;
+    vec3 sphereWorldNormal = normalize(sphereVector);
+@@ contains Planet/Planet.frag
+        combinedShadowFactor = texture(sampler2D(globalTextures[global.lighting.shadowPrePassHandle], linearRepeatSampler), textureCoord).r;
+@@ contains Common/CelestialShadows.glsl
+    float shadowFactor = 1.0;
+    if (myCelestialIndex < 0 || myCelestialIndex >= global.celestial.bodyCount)
+        return getCelestialShadow(worldPosition, sunPosition);
+    
+    vec3 bodyPos    = global.celestial.bodies[myCelestialIndex].xyz;
+    float bodyRadius = global.celestial.bodies[myCelestialIndex].w;
+
+    vec3 fragToBody   = bodyPos - worldPosition;
+    vec3 bodyToSunVec = sunPosition.xyz - bodyPos;
+
+    float dotVal       = dot(bodyToSunVec, fragToBody);
+    float fragToBodySq = dot(fragToBody, fragToBody);
+    float bodyToSunSq  = dot(bodyToSunVec, bodyToSunVec);
+
+    if (fragToBodySq < bodyToSunSq)
+    {
+        // Compute sun direction relative to the body's center
+        vec3 sunDir = normalize(sunPosition.xyz - bodyPos);
+        float NdotL = dot(inNormal, sunDir)+ 0.2; // add a small offset to avoid self-shadowing at grazing angles
+
+        // A smoothstep that yields 0 for NdotL <= 0 and ramps to 1 over a small gradient range.
+        float gradientThreshold = 0.2; // adjust as needed
+        float selfShadow = smoothstep(0.0, gradientThreshold, NdotL);
+        shadowFactor *= selfShadow;
+    }
+
+@@ edit quad-prepass Planet/PlanetShadowPrePass.frag
+@@ what enabled the quad operations for the shadows' skip
+@@ needs prepass-uses
+@@ find
+#version 450
+@@ replace
+#version 450
+#extension GL_KHR_shader_subgroup_quad : require  // macOS port: the shadows' skip below decides per 2x2 quad
+layout(constant_id = 905) const bool PORT_SINGLE_SAMPLE = true;  // macOS port: false when multisampled (KSA Metal)
+
+@@ edit prepass Planet/PlanetShadowPrePass.frag
+@@ what skipped the terrain's shadow pre-pass where the planet's own shadow lets no sunlight through
+@@ needs quad-prepass terrain-black-reuse
+@@ find
+    vec4 sunPosition = global.lighting.sunPosition;
+
+    vec4 sampledNormalMap
+@@ replace
+    vec4 sunPosition = global.lighting.sunPosition;
+
+    // macOS port: the terrain multiplies this pass's value only by its sun light times the planet's own shadow, which
+    // is zero where the ground faces away from the sun by 0.2 or more (getSelfCelestialShadow): no lookups there, with
+    // a margin, per 2x2 quad (the terrain shadow's filter takes derivatives; every lane swaps). Only with one sample a
+    // pixel: multisampled, the resolve averages the value into lit neighbours
+    uint portDark = 0u;
+    int portBody = uboPlanet.celestialIndex;
+    if (PORT_SKIP_UNLIT_SHADOWS && PORT_SINGLE_SAMPLE && portBody >= 0 && portBody < global.celestial.bodyCount)
+    {
+        vec3 portBodyPos = global.celestial.bodies[portBody].xyz;
+        vec3 portToBody = portBodyPos - inWorldPosition.xyz, portBodyToSun = sunPosition.xyz - portBodyPos;
+        if (dot(portToBody, portToBody) < 0.99 * dot(portBodyToSun, portBodyToSun) &&
+            dot(sphereWorldNormal, normalize(portBodyToSun)) + 0.2 < -1e-3)
+            portDark = 1u;
+    }
+    portDark &= subgroupQuadSwapHorizontal(portDark);
+    portDark &= subgroupQuadSwapVertical(portDark);
+    if (portDark != 0u)
+    {
+        outColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    vec4 sampledNormalMap
+
+@@ check material-prepass-uses PbrMaterialShadowPrePass.frag
+@@ what the materials' shadow pre-pass where there is no sunlight
+@@ needs switch-cascaded
+@@ contains
+    vec3 sampledNormal = DecodeNormal(GBUFFER_FETCH(global.lighting.gbufferNormalHandle));
+
+    vec3 worldNormal = sampledNormal;
+
+    vec4 sunPosition = sunPos();
+    vec3 N = normalize(worldNormal);
+    vec3 L = normalize(sunPosition.xyz - worldPos);
+    float dotNL = clamp(dot(N, L), 0.0, 1.0);
+
+    float shadowColor = 1.0f;
+@@ contains
+        // Shadows — reconstruct view depth from world position (eliminates one interpolated varying)
+        float viewDepth = -(global.camera.view * vec4(worldPos, 1.0)).z;
+@@ contains
+    }
+
+    outColor = vec4(shadowColor, 0.0, 0.0, 1.0);
+}
+@@ counts shadowColor=5,7 outColor=2 discard=0
+@@ contains PbrMaterial.frag
+    vec3 sampledNormal = DecodeNormal(GBUFFER_FETCH(global.lighting.gbufferNormalHandle));
+@@ contains PbrMaterial.frag
+    vec3 worldNormal = sampledNormal;
+
+    // Precompute shared PBR terms once
+    vec4 sunPosition = sunPos();
+    vec3 N = normalize(worldNormal);
+    vec3 V = normalize(-worldPos);
+    vec3 L = normalize(sunPosition.xyz - worldPos);
+    float dotNV = clamp(dot(N, V), 0.0, 1.0);
+    float dotNL = clamp(dot(N, L), 0.0, 1.0);
+@@ contains PbrMaterial.frag
+    vec3 lightColor = vec3(0.0f);
+    
+    if (SHOW_SUN != 0u)
+    {
+        float shadow = 1.0;
+        if (global.lighting.shadowPrePassHandle != -1)
+        {
+            shadow = texelFetch(sampler2D(globalTextures[global.lighting.shadowPrePassHandle], samplers[globalConstants.repeatSamplerHandle]), ivec2(gl_FragCoord.xy), 0).r;
+        }
+
+        vec3 sunColor = global.lighting.sunColor.rgb;
+        if (celestialShadow)
+        {
+            sunColor *= global.lighting.occlusionColor.rgb;
+        }
+
+        // Compute main light (Sun)
+        lightColor += getPBRLightingDirect(sunPosition.xyz, sunColor, 1.0, worldPos, N, V, L, dotNV, dotNL, F0,
+                                           sampledColor, metallic, rough);
+
+        // Shadows
+        lightColor *= shadow;
+@@ counts PbrMaterial.frag shadow=3
+@@ contains Common/Lighting.glsl
+vec3 getPBRLightingDirect(
+    vec3 lightPos,
+    vec3 lightColor,
+    float lightAttenuation,
+    vec3 worldPos,
+    vec3 N,
+    vec3 V, 
+    vec3 L,
+    float dotNV,
+    float dotNL,
+    vec3 F0,
+    vec3 albedo,
+    float metallic,
+    float roughness
+)
+{
+    vec3 H = normalize(V + L);
+    float dotNH = clamp(dot(N, H), 0.0, 1.0);
+    float dotHV = clamp(dot(H, V), 0.0, 1.0);
+
+    float D = D_GGX(dotNH, roughness);
+    float G = G_SchlicksmithGGX(dotNL, dotNV, roughness);
+    vec3 F = F_Schlick(dotHV, F0);
+    vec3 spec = D * F * G / (4.0 * dotNL * dotNV + 0.001);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+
+    vec3 radiance = lightColor * lightAttenuation;
+    vec3 diffuse = kD * albedo / PI;
+    return (diffuse + spec) * dotNL * radiance;
+}
+
+@@ edit single-sample-material PbrMaterialShadowPrePass.frag
+@@ what declared the switch for one sample a pixel
+@@ needs material-prepass-uses
+@@ find
+#version 450
+@@ replace
+#version 450
+layout(constant_id = 905) const bool PORT_SINGLE_SAMPLE = true;  // macOS port: false when multisampled (KSA Metal)
+
+@@ edit material-prepass PbrMaterialShadowPrePass.frag
+@@ what looked the materials' shadows up only where there is sunlight
+@@ needs single-sample-material
+@@ find
+    float shadowColor = 1.0f;
+    
+    if (SHOW_SUN != 0u)
+    {
+@@ replace
+    float shadowColor = 1.0f;
+    
+    // macOS port: the materials multiply only the sun's direct light by this pass's value, which is zero where the
+    // surface faces away from the sun: no lookups there, with a margin. Only with one sample a pixel: multisampled,
+    // the resolve averages the value into lit neighbours
+    if (PORT_SKIP_UNLIT_SHADOWS && PORT_SINGLE_SAMPLE && dot(N, L) < -1e-4)
+        shadowColor = 0.0;
+    else if (SHOW_SUN != 0u)
+    {
+
+@@ edit material-prepass-planets PbrMaterialShadowPrePass.frag
+@@ what looked the materials' other shadows up only where the planets' shadow lets sunlight through
+@@ needs material-prepass
+@@ find
+        shadowColor *= GetCascadedShadow(worldPos, N, dotNL, viewDepth);
+
+        if (celestialShadow) {
+            shadowColor *= GetScreenCloudShadows(vec4(gl_FragCoord.xy, depth, gl_FragCoord.w));
+            shadowColor *= getCelestialShadow(worldPos, sunPosition);
+        }
+@@ replace
+        // macOS port: the planets' shadow first: where it is zero, so is the product (the other shadows are at most
+        // 1), at any sample count, without their lookups
+        float portCelestial = celestialShadow ? getCelestialShadow(worldPos, sunPosition) : 1.0;
+        if (!PORT_SKIP_UNLIT_SHADOWS || portCelestial != 0.0)
+        {
+            shadowColor *= GetCascadedShadow(worldPos, N, dotNL, viewDepth);
+
+            if (celestialShadow) {
+                shadowColor *= GetScreenCloudShadows(vec4(gl_FragCoord.xy, depth, gl_FragCoord.w));
+                shadowColor *= portCelestial;
+            }
+        }
+        else
+            shadowColor = 0.0;
+
+@@ check grass-uses Planet/GroundClutter/Solid.frag
+@@ what the grass's shadows where there is no sunlight
+@@ needs switch-cascaded
+@@ contains
+        combinedShadowFactor = shadowFactor * cascadeShadowFactor * cloudShadows * sunShadowFactor * trailShadows;
+@@ contains
+    outColor = vec4(lightColor * combinedShadowFactor + environmentLighting * ao + punctualLighting, 1);
+@@ contains
+        vec3 fLt = vec3(combinedShadowFactor * (fLTDot + ltAmbient) * (1-thicknessSample));
+@@ counts combinedShadowFactor=4 shadowFactor=2,3,4 sunShadowFactor=2,3,4 cloudShadows=2,3,4 trailShadows=2,3,4 cascadeShadowFactor=2,3
+
+@@ edit quad-grass Planet/GroundClutter/Solid.frag
+@@ what enabled the quad operations for the shadows' skip
+@@ needs grass-uses
+@@ find
+#version 450
+@@ replace
+#version 450
+#extension GL_KHR_shader_subgroup_quad : require  // macOS port: the shadows' skip below decides per 2x2 quad
+@@ earlier
+#version 450
+#extension GL_KHR_shader_subgroup_quad : require  // macOS port: the cloud shadows' skip below decides per 2x2 quad
+
+@@ edit grass Planet/GroundClutter/Solid.frag
+@@ what looked the grass's shadows up only where the planet's shadow lets sunlight through
+@@ needs quad-grass
+@@ done-if sunShadowFactor = PORT_SHARED_SHADOW_TAPS  // macOS port
+@@ find
+        float sunShadowFactor = getSunShadowFiltered(terrainShadowUbo, inWorldPosition.xyz, meshWorldNormal);
+        float cascadeShadowFactor = GetCascadedShadow(inWorldPosition.xyz, meshWorldNormal, dotNL, viewDepth);
+        float cloudShadows = GetScreenCloudShadows(gl_FragCoord);
+        float trailShadows = GetTrailShadowTransmittance(inWorldPosition.xyz);
+@@ replace
+        // macOS port: the other shadows only multiply the planet's own, also where it is zero (at night). The terrain's
+        // takes derivatives, so it is skipped only where the whole 2x2 quad is in it, and the cascades' also where the
+        // others let no sunlight through
+        bool portSunlit = !PORT_SKIP_UNLIT_SHADOWS || shadowFactor != 0.0;
+        uint portLit = portSunlit ? 1u : 0u;
+        portLit |= subgroupQuadSwapHorizontal(portLit);  // every lane swaps: no branch before the swaps
+        portLit |= subgroupQuadSwapVertical(portLit);
+        float sunShadowFactor = 1.0, cloudShadows = 1.0, trailShadows = 1.0;
+        if (portLit != 0u)
+        {
+            sunShadowFactor = getSunShadowFiltered(terrainShadowUbo, inWorldPosition.xyz, meshWorldNormal);
+        }
+        if (portSunlit)
+        {
+            cloudShadows = GetScreenCloudShadows(gl_FragCoord);
+            trailShadows = GetTrailShadowTransmittance(inWorldPosition.xyz);
+        }
+        float cascadeShadowFactor = 1.0;
+        if (!PORT_SKIP_UNLIT_SHADOWS || shadowFactor * cloudShadows * sunShadowFactor * trailShadows != 0.0)
+            cascadeShadowFactor = GetCascadedShadow(inWorldPosition.xyz, meshWorldNormal, dotNL, viewDepth);
+
+@@ edit switch-godrays Atmosphere/Godrays.glsl
+@@ what declared the switch for shadows where there is no light
+@@ done-if PORT_SKIP_UNLIT_SHADOWS
+@@ find
+#define GODRAYS_GLSL_INCLUDED
+@@ replace
+#define GODRAYS_GLSL_INCLUDED
+#ifndef PORT_SKIP_UNLIT_SHADOWS_DECLARED
+#define PORT_SKIP_UNLIT_SHADOWS_DECLARED
+layout(constant_id = 900) const bool PORT_SKIP_UNLIT_SHADOWS = true;  // macOS port
+#endif
+@@ earlier
+#define GODRAYS_GLSL_INCLUDED
+layout(constant_id = 900) const bool PORT_SKIP_UNLIT_SHADOWS = true;  // macOS port
+
+@@ check godrays-uses Atmosphere/Godrays.glsl
+@@ what the godrays' shadows where no sunlight reaches the march
+@@ needs switch-godrays
+@@ contains
+        vec3 lightShadowed = (1.0 - sunShadowFactor * cloudShadowFactor) * lightReceived;
+@@ counts sunShadowFactor=4,7 cloudShadowFactor=3 lightShadowed=4 lightReceived=4,6
+
+@@ edit godrays Atmosphere/Godrays.glsl
+@@ what looked the godrays' shadows up only where sunlight reaches the march's steps
+@@ needs godrays-uses
+@@ done-if no cloud shadow where those make it zero
+@@ find
+        // Apply trail shadows alongside terrain shadows
+        float sunShadowFactor = getSunShadow(shadowUbo, rayPosition, zenithDirection) *
+            GetTrailShadowTransmittance(rayPosition);
+
+        float seaLevelAltitude = max(distanceFromPlanetCenter - atmosphereData.bottomRadius, 0.0);
+        vec2 densityFalloff = exp(-seaLevelAltitude / vec2(rayleighScaleHeight, mieScaleHeight));
+        float ozoneDensity = saturate(1.0 - abs(seaLevelAltitude - atmosphereData.ozoneCoefficientsAndAltitude.w) / atmosphereData.ozoneExtent);
+        vec3 localAbsorption = rayleighAbsorption * densityFalloff.x + mieAbsorption * densityFalloff.y + atmosphereData.ozoneCoefficientsAndAltitude.xyz * ozoneDensity;
+        vec3 stepTransmittance = exp(-localAbsorption * currentStepSize);
+
+        vec3 lightReceived = GetTransmittanceFromLut(atmosphereDataUbo.planetRadius, atmosphereData.bottomRadius, atmosphereData.topRadius,
+            distanceFromPlanetCenter, dot(zenithDirection, directionToSun), transmittanceLut, lutLayer, transmittanceLutDimensions);
+        
+        float cloudShadowFactor = 1.0;
+        vec3 shadowVolumeIntersection;
+
+        if (GetShadowVolumeSamplePosition(rayPosition, planetPosition, directionToSun,
+@@ replace
+        float seaLevelAltitude = max(distanceFromPlanetCenter - atmosphereData.bottomRadius, 0.0);
+        vec2 densityFalloff = exp(-seaLevelAltitude / vec2(rayleighScaleHeight, mieScaleHeight));
+        float ozoneDensity = saturate(1.0 - abs(seaLevelAltitude - atmosphereData.ozoneCoefficientsAndAltitude.w) / atmosphereData.ozoneExtent);
+        vec3 localAbsorption = rayleighAbsorption * densityFalloff.x + mieAbsorption * densityFalloff.y + atmosphereData.ozoneCoefficientsAndAltitude.xyz * ozoneDensity;
+        vec3 stepTransmittance = exp(-localAbsorption * currentStepSize);
+
+        vec3 lightReceived = GetTransmittanceFromLut(atmosphereDataUbo.planetRadius, atmosphereData.bottomRadius, atmosphereData.topRadius,
+            distanceFromPlanetCenter, dot(zenithDirection, directionToSun), transmittanceLut, lutLayer, transmittanceLutDimensions);
+
+        // macOS port: the shadows below only multiply the light received: no terrain or trail shadow where it is
+        // zero, no cloud shadow where those make it zero
+        float sunShadowFactor = 0.0;
+        if (!PORT_SKIP_UNLIT_SHADOWS || any(notEqual(lightReceived, vec3(0.0))))
+        {
+            // Apply trail shadows alongside terrain shadows
+            sunShadowFactor = getSunShadow(shadowUbo, rayPosition, zenithDirection) *
+                GetTrailShadowTransmittance(rayPosition);
+        }
+
+        float cloudShadowFactor = 1.0;
+        vec3 shadowVolumeIntersection;
+
+        if ((!PORT_SKIP_UNLIT_SHADOWS || sunShadowFactor != 0.0) && GetShadowVolumeSamplePosition(rayPosition, planetPosition, directionToSun,
+
+@@ edit godrays-no-clouds Atmosphere/Godrays.glsl
+@@ what looked the godrays' shadows up only where sunlight reaches the march's steps, with clouds off
+@@ needs godrays-uses
+@@ done-if only multiply the light received: none where it is zero
+@@ find
+        // Apply trail shadows alongside terrain shadows
+        float sunShadowFactor = getSunShadow(shadowUbo, rayPosition, zenithDirection) *
+            GetTrailShadowTransmittance(rayPosition);
+
+        float seaLevelAltitude = max(distanceFromPlanetCenter - atmosphereData.bottomRadius, 0.0);
+        vec2 densityFalloff = exp(-seaLevelAltitude / vec2(rayleighScaleHeight, mieScaleHeight));
+        float ozoneDensity = saturate(1.0 - abs(seaLevelAltitude - atmosphereData.ozoneCoefficientsAndAltitude.w) / atmosphereData.ozoneExtent);
+        vec3 localAbsorption = rayleighAbsorption * densityFalloff.x + mieAbsorption * densityFalloff.y + atmosphereData.ozoneCoefficientsAndAltitude.xyz * ozoneDensity;
+        vec3 stepTransmittance = exp(-localAbsorption * currentStepSize);
+
+        vec3 lightReceived = GetTransmittanceFromLut(atmosphereDataUbo.planetRadius, atmosphereData.bottomRadius, atmosphereData.topRadius,
+            distanceFromPlanetCenter, dot(zenithDirection, directionToSun), transmittanceLut, lutLayer, transmittanceLutDimensions);
+
+        vec3 lightShadowed = (1.0 - sunShadowFactor) * lightReceived;
+@@ replace
+        float seaLevelAltitude = max(distanceFromPlanetCenter - atmosphereData.bottomRadius, 0.0);
+        vec2 densityFalloff = exp(-seaLevelAltitude / vec2(rayleighScaleHeight, mieScaleHeight));
+        float ozoneDensity = saturate(1.0 - abs(seaLevelAltitude - atmosphereData.ozoneCoefficientsAndAltitude.w) / atmosphereData.ozoneExtent);
+        vec3 localAbsorption = rayleighAbsorption * densityFalloff.x + mieAbsorption * densityFalloff.y + atmosphereData.ozoneCoefficientsAndAltitude.xyz * ozoneDensity;
+        vec3 stepTransmittance = exp(-localAbsorption * currentStepSize);
+
+        vec3 lightReceived = GetTransmittanceFromLut(atmosphereDataUbo.planetRadius, atmosphereData.bottomRadius, atmosphereData.topRadius,
+            distanceFromPlanetCenter, dot(zenithDirection, directionToSun), transmittanceLut, lutLayer, transmittanceLutDimensions);
+
+        // macOS port: the shadows below only multiply the light received: none where it is zero
+        float sunShadowFactor = 0.0;
+        if (!PORT_SKIP_UNLIT_SHADOWS || any(notEqual(lightReceived, vec3(0.0))))
+        {
+            // Apply trail shadows alongside terrain shadows
+            sunShadowFactor = getSunShadow(shadowUbo, rayPosition, zenithDirection) *
+                GetTrailShadowTransmittance(rayPosition);
+        }
+
+        vec3 lightShadowed = (1.0 - sunShadowFactor) * lightReceived;
+
+@@ edit switch-ocean Water/Ocean.frag
+@@ what declared the switch for shadows where there is no light
+@@ done-if PORT_SKIP_UNLIT_SHADOWS
+@@ find
+#include "../Clouds/CloudShadows2D.glsl"
+@@ replace
+#include "../Clouds/CloudShadows2D.glsl"
+#ifndef PORT_SKIP_UNLIT_SHADOWS_DECLARED
+#define PORT_SKIP_UNLIT_SHADOWS_DECLARED
+layout(constant_id = 900) const bool PORT_SKIP_UNLIT_SHADOWS = true;  // macOS port
+#endif
+
+@@ check ocean-uses Water/Ocean.frag
+@@ what the cloud shadows where the planets' shadow lets no sunlight through
+@@ needs switch-ocean
+@@ contains
+    sunSpecular *= cloudShadow;
+@@ contains
+mix(cloudShadow, 1.0, 0.5));
+@@ contains
+    vec3 foamColor = 0.15 * foam * (cloudShadow * transmittanceToSun
+@@ contains
+    oceanColor = oceanColor * (1.0 - foam) + foamColor;
+@@ contains
+    outColor = vec4(oceanColor + (1.0 - fresnel) * transmittance * backGroundColor.rgb, 0.0);
+@@ counts cloudShadow=4,5 sunSpecular=5 foamColor=2 oceanColor=5 outColor=4
+
+@@ edit ocean Water/Ocean.frag
+@@ what looked the ocean's cloud shadows up only where the planets' shadow lets sunlight through
+@@ needs ocean-uses
+@@ find
+    float cloudShadow = GetCloudShadows(inOceanWorldPosition.xyz, global.lighting.planetPosition.xyz, L);
+@@ replace
+    // macOS port: the cloud shadows only reach the ocean's own colour, which the planets' shadow multiplies at the
+    // end, also where it is zero (at night)
+    float portCelestialShadow = getCelestialShadow(inOceanWorldPosition.xyz, global.lighting.sunPosition);
+    float cloudShadow = 1.0;
+    if (!PORT_SKIP_UNLIT_SHADOWS || portCelestialShadow != 0.0)
+        cloudShadow = GetCloudShadows(inOceanWorldPosition.xyz, global.lighting.planetPosition.xyz, L);
+
+@@ edit ocean-reuse Water/Ocean.frag
+@@ what reused the planets' shadow worked out for the cloud shadows' skip
+@@ needs ocean
+@@ find
+    oceanColor *= getCelestialShadow(inOceanWorldPosition.xyz, global.lighting.sunPosition);
+@@ replace
+    oceanColor *= portCelestialShadow;  // macOS port: worked out above
+
+@@ check raygen-uses Raytracing/raygen.rgen
+@@ what the shadow rays where there is no light
+@@ needs switch-raygen
+@@ contains
+            light *= shadow;
+            light += indirectContrib;
+        } else {
+            light *= shadow;
+        }
+@@ counts shadow=4,5
+
+@@ edit raygen Raytracing/raygen.rgen
+@@ what traced shadow rays only where there is light
+@@ needs raygen-uses
+@@ find
+        if(lightData.color.w > 0.5){
+@@ replace
+        if(lightData.color.w > 0.5 && (!PORT_SKIP_UNLIT_SHADOWS || any(notEqual(light, vec3(0.0))))){  // macOS port: no shadow ray where there is no light
+
+@@ # Shared Shadow Samples (the tab's Optimizations), which the driver turns off with KSA_MTL_SHARED_SHADOW_SAMPLES=0: the
+@@ # terrain's sun shadow map is filtered with 16 to 32 taps (PCSS) or the PCF kernel for every pixel of the terrain
+@@ # (in the game's shadow pre-pass) and the ground clutter, though its texels are metres wide. The pixels of a 2x2 quad
+@@ # share them: each takes every fourth tap and the quad sums (copies of the game's filters in SunShadows.glsl, which a
+@@ # check holds to the game's). They run inside the quad-uniform branch the grass edit above made, and in the
+@@ # pre-pass outside any branch, after only the skip's return of whole quads. PORT_SHARED_SHADOW_TAPS is
+@@ # specialization constant 901. The shared wording replaces a line of grass's replacement, which its done-if line
+@@ # accepts: when it changes, its earlier text must be the wording as it reads after these edits.
+
+@@ check shared-taps-uses Lighting/SunShadows.glsl
+@@ what neighbouring pixels sharing the terrain shadow's samples
+@@ contains
+float sampleShadowPCSS(ShadowUBO shadowUbo, vec4 shadowCoord, float bias, float grazingStretch) {
+    float texelSize = shadowUbo.texelSize;
+    float orthoSize = max(shadowUbo.orthoWidth, EPSILON);
+    float clipRange = shadowUbo.clipPlanes.y - shadowUbo.clipPlanes.x;
+    float shadowMapSize = 1.0 / texelSize;
+
+    // World-space meters per texel for this shadow map.
+    float texelWorld = orthoSize * texelSize;
+
+    // Blocker search range: scale by grazing stretch to cover the expanded texel footprint
+    float minSearch = texelSize * 2.0 * grazingStretch;
+    float maxSearch = texelSize * 16.0 * grazingStretch;
+
+    float receiverDepth = shadowCoord.z;
+    float depthFactor   = smoothstep(0.1, 0.9, receiverDepth);
+
+    mat2 R;
+    float depthCompare = saturate(shadowCoord.z - bias);
+    #ifdef FRAGMENT_SHADER
+        R = PoissonRotation(gl_FragCoord.xy);
+        vec3 shadowPosDX = dFdxFine(shadowCoord.xyz);
+        vec3 shadowPosDY = dFdyFine(shadowCoord.xyz);
+        vec2 receiverPlaneDepthBias = ComputeReceiverPlaneBias(shadowPosDX, shadowPosDY);
+        float fractionalSamplingError = dot(vec2(texelSize), abs(receiverPlaneDepthBias));
+        depthCompare -= min(fractionalSamplingError, 0.01);
+    #else
+         // In compute shaders we can't use gl_FragCoord so we use the UV directly as input to the rotation function
+        R = PoissonRotation(shadowCoord.xy);
+    #endif
+        
+    // --- Blocker search ---
+    float searchRadius  = mix(minSearch, maxSearch, depthFactor);
+
+    // --- Blocker search ---
+    float avgBlockerDepth = 0.0;
+    float numBlockers = 0;
+    for (int i = 0; i < POISSON_COUNT; i++) {
+        vec2 offset = (R * POISSON_KERNEL[i]) * searchRadius;
+        vec2 uvSample = shadowCoord.xy + offset;
+
+        float comp = depthCompare;
+        #ifdef FRAGMENT_SHADER
+        comp += dot(offset, receiverPlaneDepthBias);
+        #endif
+
+        // sample depth
+        float sampledDepth = sampleShadowMap(shadowUbo, uvSample);
+        
+        // depth comparison
+        float isBlocker = 1.0 - step(comp, sampledDepth);
+        avgBlockerDepth += sampledDepth * isBlocker;
+        numBlockers += isBlocker;
+    }
+    if (numBlockers < 0.5)
+        return 1.0; // No blockers found means fully lit.
+
+    avgBlockerDepth /= float(numBlockers);
+
+    // --- Penumbra ---
+    // Calculate the penumbra as the ratio between the depth difference and the blocker depth.
+    float separationDepth = max(0.0, avgBlockerDepth - receiverDepth);
+    
+    float separationWorld = separationDepth * clipRange;
+    float penumbraWorld   = separationWorld * SUN_ANGULAR_DIAMETER;
+    float filterRadius    = penumbraWorld / orthoSize;
+
+    // Clamp filter radius to avoid excessive blur at low resolution; keep at least one texel.
+    filterRadius = clamp(filterRadius, texelSize * grazingStretch, maxSearch);
+    filterRadius = floor((filterRadius + texelSize * 0.5) / texelSize) * texelSize;
+    
+    float smoothWidth = clamp(filterRadius * 0.85, texelSize, texelSize * 4.0);
+    #ifdef FRAGMENT_SHADER
+        // Widen smooth transition at steep depth gradients (e.g. poles) to prevent banding
+        float pcssGradientMag = length(receiverPlaneDepthBias) * texelSize;
+        smoothWidth = max(smoothWidth, pcssGradientMag * 0.5);
+    #endif
+    float denom = max(1.0 - avgBlockerDepth, EPSILON);
+    float penumbraRatio = saturate((avgBlockerDepth - receiverDepth) / denom);
+    
+    //TODO: Maybe should use a adaptive poisson count based on filter radius?
+    const int MAX_SAMPLES = POISSON_COUNT;
+    const int MIN_SAMPLES = 8;
+    float maxFilter = texelSize * 16;
+    float radiusNorm = saturate(filterRadius / maxFilter);
+    int adaptiveCount = int(mix(float(MIN_SAMPLES), float(MAX_SAMPLES), radiusNorm));
+    
+    // --- Main shadow sample filter ---
+    float shadowFactor = 0.0;
+    float validSamples = 0.0;
+    for (int i = 0; i < adaptiveCount; i++) {
+        vec2 offset = (R * POISSON_KERNEL[i]) * filterRadius;
+        vec2 uvSample = shadowCoord.xy +offset;
+
+        float comp = depthCompare;
+        #ifdef FRAGMENT_SHADER
+        comp += dot(offset, receiverPlaneDepthBias);
+        #endif
+        
+        // sample depth
+        float sampledDepth = sampleShadowMap(shadowUbo, uvSample);
+
+        // attempt to smooth the shadow penumbra edge
+        float filtered = smoothstep(comp - smoothWidth, comp + smoothWidth, sampledDepth);
+        
+        // contact hardening
+        float x = 2.0 * filtered - 1.0;
+        float s = sign(x);
+        x = 1.0 - s * x;
+        x = x * x * x;
+        x = s - x * s;
+        float hardenedKernel = 0.5 * x + 0.5;
+        filtered = mix(hardenedKernel, filtered, penumbraRatio);
+        
+        shadowFactor += filtered;
+        validSamples += 1.0;
+    }
+    if(validSamples < 0.5)
+        return 1.0;
+    
+    return shadowFactor / validSamples;
+}
+@@ contains
+float sampleShadowPCF(ShadowUBO shadowUbo, vec3 shadowCoord, float bias, float grazingStretch){
+    
+    float texelSize = shadowUbo.texelSize;
+    float shadowMapSize = 1.0 / texelSize;
+    
+    // Scale filter kernel by grazing stretch to cover the expanded texel footprint
+    float filterScale = texelSize * grazingStretch;
+    
+    float zBias = bias;
+    vec2 dz_dUV = CalculateReceiverPlane(shadowCoord);
+    
+    float gradientMag = length(dz_dUV) * texelSize; // depth change per texel
+    float smoothWidth = max(texelSize * 1.5, gradientMag * 0.5);
+    
+    float shadow = 0.0;
+    float validSamples = 0.0;
+    for (int i = 0; i < PCF_SAMPLE_COUNT; i++) {
+
+        vec2 uvSample = shadowCoord.xy + PCF_KERNEL[i] * filterScale;
+        
+        #ifdef FRAGMENT_SHADER
+            zBias = bias;
+            zBias += CalculateReceiverPlaneDepthBias(dz_dUV, uvSample, texelSize, shadowMapSize, shadowUbo.slopeBias);
+        #endif
+        
+        float d = sampleShadowMap(shadowUbo, uvSample);
+        float z = shadowCoord.z - zBias;
+
+        shadow += smoothstep(z - smoothWidth, z + smoothWidth, d);
+        validSamples += 1.0;
+    }
+    
+    return (validSamples > 0.5) ? shadow / float(validSamples) : 1.0;
+}
+@@ contains
+float getSunShadowFiltered(ShadowUBO shadowUbo, vec3 worldPos, vec3 worldNormal, int filterType)
+{
+    if (isSunShadowMapMissing(shadowUbo))
+        return 1.0;
+
+    vec3 toLight = normalize(global.lighting.sunPosition.xyz - worldPos);
+    vec3 shadingNormal = normalize(worldNormal);
+    float geoNDotL = dot(shadingNormal, toLight);
+    
+    float texelSizeWorld = shadowUbo.orthoWidth * shadowUbo.texelSize;
+    
+    float angleFactor = saturate(1.0 - geoNDotL);
+    float normalOffsetScale = shadowUbo.normalBias * angleFactor * angleFactor;
+    const float MAX_NORMAL_OFFSET_TEXELS = 2.0;
+    normalOffsetScale = min(normalOffsetScale, MAX_NORMAL_OFFSET_TEXELS);
+    vec3 offsetPos = worldPos + shadingNormal * (normalOffsetScale * texelSizeWorld);
+    
+    vec4 rawShadowPos = shadowUbo.viewProj * vec4(offsetPos, 1);
+    vec4 shadowCoord = rawShadowPos;
+    float invW = 1.0 / max(shadowCoord.w, EPSILON);
+    shadowCoord.xyz *= invW;
+    shadowCoord.xy = shadowCoord.xy * 0.5 + 0.5;
+
+    float edgeSdf = sdBox(rawShadowPos.xy, vec2(1.0, 1.0)) * 5.0;
+    float edgeFade = clamp(-edgeSdf, 0.0, 1.0);
+    
+    if (edgeFade < 0.001)
+        return 1.0;
+    
+    vec3 shadowNormal = GetShadowNormal(shadowUbo.viewProj, shadingNormal);
+    float shadowNDotL = abs(dot(normalize(shadowNormal), vec3(0.0, 0.0, 1.0)));
+    float bias = ComputeDepthBias(shadowNDotL, shadowUbo.bias, shadowUbo.slopeBias, shadowUbo.texelSize);
+    
+    float absNDotL = max(abs(geoNDotL), 0.05);
+    
+    float grazingStretch = clamp(1.0 / absNDotL, 1.0, 4.0);
+
+    float shadowFactor = 1.0;
+    switch(filterType)
+    {
+        case 1:
+        shadowFactor = sampleShadowPCF(shadowUbo, shadowCoord.xyz, bias, grazingStretch);
+        break;
+        case 2:
+        shadowFactor = sampleShadowPCSS(shadowUbo, shadowCoord, bias, grazingStretch);
+        break;
+        default:
+        shadowFactor = sampleShadowMap(shadowUbo, shadowCoord.xy, shadowCoord.z, bias);
+        break;
+    }
+
+    return mix(1.0, shadowFactor, edgeFade);
+}
+
+@@ edit shared-taps Lighting/SunShadows.glsl
+@@ what added the shadow filters whose samples neighbouring pixels share
+@@ needs shared-taps-uses
+@@ find
+float getSunShadowFiltered(ShadowUBO shadowUbo, vec3 worldPos, vec3 worldNormal)
+{
+    return getSunShadowFiltered(shadowUbo, worldPos, worldNormal, shadowUbo.filterType);
+}
+@@ replace
+float getSunShadowFiltered(ShadowUBO shadowUbo, vec3 worldPos, vec3 worldNormal)
+{
+    return getSunShadowFiltered(shadowUbo, worldPos, worldNormal, shadowUbo.filterType);
+}
+
+#if defined(PORT_SHARED_SHADOW_TAPS_HERE)
+// macOS port: Shared Shadow Samples. getSunShadowFiltered with the PCF or PCSS taps split across the pixel's 2x2 quad:
+// each pixel takes every fourth tap and the quad sums them, so a quad costs one pixel's taps and every pixel gets the
+// quad's mean, a 2-pixel blur of a map whose texels are metres wide. Every pixel of the quad must call it: the callers'
+// branches are quad-uniform, and none of the quad's pixels has returned. KSA Metal sets the constant to false when
+// KSA_MTL_SHARED_SHADOW_SAMPLES is 0.
+layout(constant_id = 901) const bool PORT_SHARED_SHADOW_TAPS = true;
+
+float portQuadSum(float v)
+{
+    v += subgroupQuadSwapHorizontal(v);
+    v += subgroupQuadSwapVertical(v);
+    return v;
+}
+
+float portShadowPCSSShared(ShadowUBO shadowUbo, vec4 shadowCoord, float bias, float grazingStretch)
+{
+    int lane = int(gl_SubgroupInvocationID & 3u);
+    float texelSize = shadowUbo.texelSize;
+    float orthoSize = max(shadowUbo.orthoWidth, EPSILON);
+    float clipRange = shadowUbo.clipPlanes.y - shadowUbo.clipPlanes.x;
+    float minSearch = texelSize * 2.0 * grazingStretch;
+    float maxSearch = texelSize * 16.0 * grazingStretch;
+    float receiverDepth = shadowCoord.z;
+    float depthFactor = smoothstep(0.1, 0.9, receiverDepth);
+    float depthCompare = saturate(shadowCoord.z - bias);
+    mat2 R = PoissonRotation(gl_FragCoord.xy);
+    vec3 shadowPosDX = dFdxFine(shadowCoord.xyz);
+    vec3 shadowPosDY = dFdyFine(shadowCoord.xyz);
+    vec2 receiverPlaneDepthBias = ComputeReceiverPlaneBias(shadowPosDX, shadowPosDY);
+    float fractionalSamplingError = dot(vec2(texelSize), abs(receiverPlaneDepthBias));
+    depthCompare -= min(fractionalSamplingError, 0.01);
+    float searchRadius = mix(minSearch, maxSearch, depthFactor);
+    float blockerSum = 0.0, blockers = 0.0;
+    for (int i = lane; i < POISSON_COUNT; i += 4)
+    {
+        vec2 offset = (R * POISSON_KERNEL[i]) * searchRadius;
+        float comp = depthCompare + dot(offset, receiverPlaneDepthBias);
+        float sampledDepth = sampleShadowMap(shadowUbo, shadowCoord.xy + offset);
+        float isBlocker = 1.0 - step(comp, sampledDepth);
+        blockerSum += sampledDepth * isBlocker;
+        blockers += isBlocker;
+    }
+    blockerSum = portQuadSum(blockerSum);
+    blockers = portQuadSum(blockers);
+    if (blockers < 0.5)
+        return 1.0;
+    float avgBlockerDepth = blockerSum / blockers;
+    float separationDepth = max(0.0, avgBlockerDepth - receiverDepth);
+    float filterRadius = separationDepth * clipRange * SUN_ANGULAR_DIAMETER / orthoSize;
+    filterRadius = clamp(filterRadius, texelSize * grazingStretch, maxSearch);
+    filterRadius = floor((filterRadius + texelSize * 0.5) / texelSize) * texelSize;
+    float smoothWidth = clamp(filterRadius * 0.85, texelSize, texelSize * 4.0);
+    smoothWidth = max(smoothWidth, length(receiverPlaneDepthBias) * texelSize * 0.5);
+    float denom = max(1.0 - avgBlockerDepth, EPSILON);
+    float penumbraRatio = saturate((avgBlockerDepth - receiverDepth) / denom);
+    float radiusNorm = saturate(filterRadius / (texelSize * 16));
+    int adaptiveCount = int(mix(8.0, float(POISSON_COUNT), radiusNorm));
+    float shadowFactor = 0.0, validSamples = 0.0;
+    for (int i = lane; i < adaptiveCount; i += 4)
+    {
+        vec2 offset = (R * POISSON_KERNEL[i]) * filterRadius;
+        float comp = depthCompare + dot(offset, receiverPlaneDepthBias);
+        float sampledDepth = sampleShadowMap(shadowUbo, shadowCoord.xy + offset);
+        float filtered = smoothstep(comp - smoothWidth, comp + smoothWidth, sampledDepth);
+        float x = 2.0 * filtered - 1.0;
+        float sg = sign(x);
+        x = 1.0 - sg * x;
+        x = x * x * x;
+        x = sg - x * sg;
+        filtered = mix(0.5 * x + 0.5, filtered, penumbraRatio);
+        shadowFactor += filtered;
+        validSamples += 1.0;
+    }
+    shadowFactor = portQuadSum(shadowFactor);
+    validSamples = portQuadSum(validSamples);
+    return validSamples < 0.5 ? 1.0 : shadowFactor / validSamples;
+}
+
+float portShadowPCFShared(ShadowUBO shadowUbo, vec3 shadowCoord, float bias, float grazingStretch)
+{
+    int lane = int(gl_SubgroupInvocationID & 3u);
+    float texelSize = shadowUbo.texelSize;
+    float shadowMapSize = 1.0 / texelSize;
+    float filterScale = texelSize * grazingStretch;
+    vec2 dz_dUV = CalculateReceiverPlane(shadowCoord);
+    float smoothWidth = max(texelSize * 1.5, length(dz_dUV) * texelSize * 0.5);
+    float shadow = 0.0, validSamples = 0.0;
+    for (int i = lane; i < PCF_SAMPLE_COUNT; i += 4)
+    {
+        vec2 uvSample = shadowCoord.xy + PCF_KERNEL[i] * filterScale;
+        float zBias = bias + CalculateReceiverPlaneDepthBias(dz_dUV, uvSample, texelSize, shadowMapSize, shadowUbo.slopeBias);
+        float d = sampleShadowMap(shadowUbo, uvSample);
+        float z = shadowCoord.z - zBias;
+        shadow += smoothstep(z - smoothWidth, z + smoothWidth, d);
+        validSamples += 1.0;
+    }
+    shadow = portQuadSum(shadow);
+    validSamples = portQuadSum(validSamples);
+    return validSamples > 0.5 ? shadow / validSamples : 1.0;
+}
+
+// getSunShadowFiltered with the quad's taps, and no early return before them (the quad's lanes all reach the swaps)
+float portSunShadowShared(ShadowUBO shadowUbo, vec3 worldPos, vec3 worldNormal)
+{
+    if (isSunShadowMapMissing(shadowUbo))
+        return 1.0;
+    vec3 toLight = normalize(global.lighting.sunPosition.xyz - worldPos);
+    vec3 shadingNormal = normalize(worldNormal);
+    float geoNDotL = dot(shadingNormal, toLight);
+    float texelSizeWorld = shadowUbo.orthoWidth * shadowUbo.texelSize;
+    float angleFactor = saturate(1.0 - geoNDotL);
+    float normalOffsetScale = min(shadowUbo.normalBias * angleFactor * angleFactor, 2.0);
+    vec3 offsetPos = worldPos + shadingNormal * (normalOffsetScale * texelSizeWorld);
+    vec4 rawShadowPos = shadowUbo.viewProj * vec4(offsetPos, 1);
+    vec4 shadowCoord = rawShadowPos;
+    shadowCoord.xyz *= 1.0 / max(shadowCoord.w, EPSILON);
+    shadowCoord.xy = shadowCoord.xy * 0.5 + 0.5;
+    float edgeFade = clamp(-sdBox(rawShadowPos.xy, vec2(1.0, 1.0)) * 5.0, 0.0, 1.0);
+    vec3 shadowNormal = GetShadowNormal(shadowUbo.viewProj, shadingNormal);
+    float shadowNDotL = abs(dot(normalize(shadowNormal), vec3(0.0, 0.0, 1.0)));
+    float bias = ComputeDepthBias(shadowNDotL, shadowUbo.bias, shadowUbo.slopeBias, shadowUbo.texelSize);
+    float grazingStretch = clamp(1.0 / max(abs(geoNDotL), 0.05), 1.0, 4.0);
+    float shadowFactor;
+    if (shadowUbo.filterType == 2)
+        shadowFactor = portShadowPCSSShared(shadowUbo, shadowCoord, bias, grazingStretch);
+    else if (shadowUbo.filterType == 1)
+        shadowFactor = portShadowPCFShared(shadowUbo, shadowCoord.xyz, bias, grazingStretch);
+    else
+        shadowFactor = sampleShadowMap(shadowUbo, shadowCoord.xy, shadowCoord.z, bias);
+    return edgeFade < 0.001 ? 1.0 : mix(1.0, shadowFactor, edgeFade);
+}
+#endif
+
+@@ edit shared-taps-grass-define Planet/GroundClutter/Solid.frag
+@@ what let the ground clutter share its terrain shadow's samples between neighbouring pixels
+@@ needs shared-taps grass
+@@ find
+#extension GL_KHR_shader_subgroup_quad : require  // macOS port: the shadows' skip below decides per 2x2 quad
+@@ replace
+#extension GL_KHR_shader_subgroup_quad : require  // macOS port: the shadows' skip below decides per 2x2 quad
+#define PORT_SHARED_SHADOW_TAPS_HERE  // macOS port: Shared Shadow Samples, before any include of SunShadows.glsl
+
+@@ edit shared-taps-grass Planet/GroundClutter/Solid.frag
+@@ what made neighbouring pixels of the ground clutter share its terrain shadow's samples
+@@ needs shared-taps-grass-define
+@@ find
+            sunShadowFactor = getSunShadowFiltered(terrainShadowUbo, inWorldPosition.xyz, meshWorldNormal);
+@@ replace
+            sunShadowFactor = PORT_SHARED_SHADOW_TAPS  // macOS port: the quad shares the samples (Shared Shadow Samples)
+                ? portSunShadowShared(terrainShadowUbo, inWorldPosition.xyz, meshWorldNormal)
+                : getSunShadowFiltered(terrainShadowUbo, inWorldPosition.xyz, meshWorldNormal);
+
+@@ edit shared-taps-prepass-define Planet/PlanetShadowPrePass.frag
+@@ what let the terrain's shadow pre-pass share its terrain shadow's samples between neighbouring pixels
+@@ needs shared-taps quad-prepass
+@@ find
+layout(constant_id = 905) const bool PORT_SINGLE_SAMPLE = true;  // macOS port: false when multisampled (KSA Metal)
+@@ replace
+layout(constant_id = 905) const bool PORT_SINGLE_SAMPLE = true;  // macOS port: false when multisampled (KSA Metal)
+#define PORT_SHARED_SHADOW_TAPS_HERE  // macOS port: Shared Shadow Samples, before any include of SunShadows.glsl
+
+@@ edit shared-taps-prepass Planet/PlanetShadowPrePass.frag
+@@ what made neighbouring pixels of the terrain's shadow pre-pass share its terrain shadow's samples
+@@ needs shared-taps-prepass-define
+@@ find
+    float sunShadowFactor = getSunShadowFiltered(terrainShadowUbo, inWorldPosition.xyz, sphereWorldNormal);
+@@ replace
+    float sunShadowFactor = PORT_SHARED_SHADOW_TAPS  // macOS port: the quad shares the samples (Shared Shadow Samples)
+        ? portSunShadowShared(terrainShadowUbo, inWorldPosition.xyz, sphereWorldNormal)
+        : getSunShadowFiltered(terrainShadowUbo, inWorldPosition.xyz, sphereWorldNormal);

@@ -1,0 +1,25 @@
+Subject: mgt: Battle.net's FEX has the protected-code settings off by default
+
+With the settings for programs that rewrite their code on, Blizzard's games do not get past their loader, so each
+of them needed MGT_FEX_PROTECTED_CODE=0 in its own settings. In this FEX, which only Battle.net's Wine carries, the
+switch is off when the variable is not set; any value but 0 turns the settings on. The code buffers stay MAP_JIT
+either way (0026). Battle.net's Wine gives 64-bit programs the same default (its pack patch 0010).
+
+Since 0044: only for a 64-bit program in Battle.net's setup (MGT_BATTLENET_WINE=1).
+---
+--- a/FEXCore/include/FEXCore/Utils/MGTEnv.h
++++ b/FEXCore/include/FEXCore/Utils/MGTEnv.h
+@@ -7,9 +7,12 @@
+ // Settings for programs that rewrite their own code (copy protections and packers): the values the switches of these
+ // mechanisms had for the games that need them, now built in. One switch turns them all off: MGT_FEX_PROTECTED_CODE=0
+ // (FEX's own behaviour). No other variable is read. A name keeps the spelling of the code it came from (HB_...).
++//
++// This FEX is the one for Battle.net's Wine: there the switch is off unless MGT_FEX_PROTECTED_CODE is set to something
++// other than 0. Blizzard's loader does not start with these mechanisms on, and its games need none of them.
+ inline bool ProtectedCodeOn() {
+   const char* Value = std::getenv("MGT_FEX_PROTECTED_CODE");
+-  return !(Value && Value[0] == '0' && Value[1] == 0);
++  return Value && !(Value[0] == '0' && Value[1] == 0);
+ }
+ 
+ // The value of one built-in setting, or nullptr: not one of them, or the switch is off.

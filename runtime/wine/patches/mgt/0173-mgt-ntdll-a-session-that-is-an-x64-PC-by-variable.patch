@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: a session that is an x64 PC, by variable
+
+This Wine says that it is Windows on ARM, which it is most like, and some programs then take a way of their own for such
+computers. With MGT_X64_PC=1 when the first program of a session starts, programs outside C:\windows get the answers of a
+PC with an Intel processor, as the translator already gives through CPUID: the native architecture, the processor
+features, the processor's name in the environment and in the volatile registry key, and x64 files run as x64 code.
+It holds for the whole session. Off without the variable.
+---
+--- a/dlls/ntdll/env.c
++++ b/dlls/ntdll/env.c
+@@ -63,6 +63,22 @@ static UNICODE_STRING *get_machine_name( USHORT machine, UNICODE_STRING *str )
+  *
+  * Set the environment variables that change across 32/64/Wow64.
+  */
++#ifdef __arm64ec__
++extern BOOL mgt_says_pc(void);
++static void mgt_set_pc_environment( WCHAR **env )
++{
++    UNICODE_STRING id_name = RTL_CONSTANT_STRING( L"PROCESSOR_IDENTIFIER" ), level_name = RTL_CONSTANT_STRING( L"PROCESSOR_LEVEL" );
++    UNICODE_STRING rev_name = RTL_CONSTANT_STRING( L"PROCESSOR_REVISION" );
++    UNICODE_STRING id = RTL_CONSTANT_STRING( L"Intel64 Family 6 Model 44 Stepping 0, GenuineIntel" );
++    UNICODE_STRING level = RTL_CONSTANT_STRING( L"6" ), rev = RTL_CONSTANT_STRING( L"2c00" );
++
++    if (!mgt_says_pc()) return;
++    RtlSetEnvironmentVariable( env, &id_name, &id );
++    RtlSetEnvironmentVariable( env, &level_name, &level );
++    RtlSetEnvironmentVariable( env, &rev_name, &rev );
++}
++#endif
++
+ static void set_wow64_environment( WCHAR **env )
+ {
+     WCHAR buf[256];
+@@ -82,6 +98,10 @@ static void set_wow64_environment( WCHAR **env )
+     }
+     else RtlSetEnvironmentVariable( env, &arch6432_strW, NULL );
+ 
++#ifdef __arm64ec__
++    mgt_set_pc_environment( env );
++#endif
++
+     /* set the ProgramFiles variables */
+ 
+     RtlInitUnicodeString( &nameW, is_win64 ? L"ProgramW6432" : L"ProgramFiles(x86)" );
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -336,6 +336,18 @@ IMAGE_ARM64EC_METADATA *arm64ec_get_module_metadata( HMODULE module )
+ }
+ 
+ 
++/* the unix side marked no ARM64EC code of this module, it is x64 code (see mgt_loads_as_pc) */
++static BOOL is_loaded_as_x64( void *module, const IMAGE_ARM64EC_METADATA *metadata )
++{
++    const IMAGE_CHPE_RANGE_ENTRY *map = get_rva( module, metadata->CodeMap );
++    unsigned int i;
++
++    if (!metadata->CodeMap) return FALSE;
++    for (i = 0; i < metadata->CodeMapCount; i++)
++        if ((map[i].StartOffset & 3) == 1) return !RtlIsEcCode( (ULONG_PTR)get_rva( module, map[i].StartOffset & ~3 ));
++    return FALSE;
++}
++
+ static void update_hybrid_pointer( void *module, const IMAGE_SECTION_HEADER *sec, UINT rva, void *ptr )
+ {
+     if (!rva) return;
+@@ -356,6 +368,8 @@ void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+     DWORD i, protect_old;
+     const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION( nt );
+ 
++    if (is_loaded_as_x64( module, metadata )) return;
++
+     /* assume that all pointers are in the same section */
+ 
+     for (i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
+@@ -586,7 +600,7 @@ DEFINE_SYSCALL(NtQuerySymbolicLinkObject, (HANDLE handle, UNICODE_STRING *target
+ DEFINE_SYSCALL(NtQuerySystemEnvironmentValue, (UNICODE_STRING *name, WCHAR *buffer, ULONG length, ULONG *retlen))
+ DEFINE_SYSCALL(NtQuerySystemEnvironmentValueEx, (UNICODE_STRING *name, GUID *vendor, void *buffer, ULONG *retlen, ULONG *attrib))
+ DEFINE_WRAPPED_SYSCALL(NtQuerySystemInformation, (SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG *ret_size))
+-DEFINE_SYSCALL(NtQuerySystemInformationEx, (SYSTEM_INFORMATION_CLASS class, void *query, ULONG query_len, void *info, ULONG size, ULONG *ret_size))
++DEFINE_WRAPPED_SYSCALL(NtQuerySystemInformationEx, (SYSTEM_INFORMATION_CLASS class, void *query, ULONG query_len, void *info, ULONG size, ULONG *ret_size))
+ DEFINE_SYSCALL(NtQuerySystemTime, (LARGE_INTEGER *time))
+ DEFINE_SYSCALL(NtQueryTimer, (HANDLE handle, TIMER_INFORMATION_CLASS class, void *info, ULONG len, ULONG *ret_len))
+ DEFINE_SYSCALL(NtQueryTimerResolution, (ULONG *min_res, ULONG *max_res, ULONG *current_res))
+@@ -1095,11 +1109,58 @@ NTSTATUS SYSCALL_API NtQueryVirtualMemory( HANDLE process, LPCVOID addr, MEMORY_
+     return status;
+ }
+ 
++/* MGT_X64_PC=1 when the session starts: programs outside C:\\windows get an x64 PC's answers. The shared page says it for the whole session. */
++BOOL mgt_says_pc(void)
++{
++    static int says = -1;
++    RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
++
++    if (says == -1)
++    {
++        if (!params || !params->ImagePathName.Buffer) return FALSE;
++        says = user_shared_data->NativeProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 &&
++               !(params->ImagePathName.Length > 11 * sizeof(WCHAR) && !wcsnicmp( params->ImagePathName.Buffer + 1, L":\\windows\\", 10 ));
++    }
++    return says;
++}
++
+ NTSTATUS SYSCALL_API NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG *ret_size )
+ {
+     NTSTATUS status = syscall_NtQuerySystemInformation( class, info, size, ret_size );
+ 
+     if (!status && class == SystemCpuInformation && pUpdateProcessorInformation) pUpdateProcessorInformation( info );
++    if (!status && class == SystemEmulationProcessorInformation && size >= sizeof(SYSTEM_CPU_INFORMATION) && mgt_says_pc())
++    {
++        if (!(status = NtQuerySystemInformation( SystemCpuInformation, info, size, ret_size )))
++            ((SYSTEM_CPU_INFORMATION *)info)->ProcessorArchitecture = PROCESSOR_ARCHITECTURE_INTEL;
++    }
++    return status;
++}
++
++NTSTATUS SYSCALL_API NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class, void *query, ULONG query_len,
++                                                 void *info, ULONG size, ULONG *ret_size )
++{
++    SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION *in = info, *out = info;
++    NTSTATUS status = syscall_NtQuerySystemInformationEx( class, query, query_len, info, size, ret_size );
++    BOOL process = FALSE;
++
++    if (status || !mgt_says_pc()) return status;
++    if (class != SystemSupportedProcessorArchitectures && class != SystemSupportedProcessorArchitectures2) return status;
++    if (in->Machine != IMAGE_FILE_MACHINE_ARM64) return status;
++    /* the ARM64 entry (always the first) becomes the x64 one; the emulated x64 entry of the second class goes */
++    for (out++, in++; in->Machine; in++)
++    {
++        if (in->Machine == IMAGE_FILE_MACHINE_AMD64)
++        {
++            process = in->Process;
++            if (ret_size) *ret_size -= sizeof(*in);
++        }
++        else *out++ = *in;
++    }
++    memset( out, 0, sizeof(*out) );
++    out = info;
++    out->Machine = IMAGE_FILE_MACHINE_AMD64;
++    if (process) out->Process = 1;
+     return status;
+ }
+ 
+@@ -3054,6 +3115,7 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
+ NTSTATUS WINAPI RtlGetNativeSystemInformation( SYSTEM_INFORMATION_CLASS class,
+                                                void *info, ULONG size, ULONG *ret_size )
+ {
++    if (mgt_says_pc()) return NtQuerySystemInformation( class, info, size, ret_size );
+     return syscall_NtQuerySystemInformation( class, info, size, ret_size );
+ }
+ 
+@@ -3433,7 +3495,7 @@ static ULONG_PTR fixup_native_thread_entry( ULONG_PTR entry )
+     if (LdrFindEntryForAddress( (void *)entry, &mod )) return entry;
+     if (!(cfg = RtlImageDirectoryEntryToData( mod->DllBase, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &size )) ||
+         size < offsetof( IMAGE_LOAD_CONFIG_DIRECTORY64, CHPEMetadataPointer ) + sizeof(cfg->CHPEMetadataPointer) ||
+-        !cfg->CHPEMetadataPointer)
++        !cfg->CHPEMetadataPointer || is_loaded_as_x64( mod->DllBase, (const IMAGE_ARM64EC_METADATA *)cfg->CHPEMetadataPointer ))
+         return entry;  /* not a hybrid module: x64 code */
+ 
+     if (RtlDosPathNameToNtPathName_U_WithStatus( mod->FullDllName.Buffer, &nt_name, NULL, NULL )) return entry;
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -819,6 +819,10 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
+     features[PF_ARM_SVE_F64MM_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 2, HWCAP2_SVEF64MM, "FEAT_F64MM" );
+     features[PF_ARM_LSE2_AVAILABLE]                      = HAS_FEATURE( 1, HWCAP_USCAT, "FEAT_LSE2" );
+ 
++    /* MGT_X64_PC=1: an x64 PC has none of these */
++    if (data->NativeProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64) for (unsigned int i = 0; i < PROCESSOR_FEATURE_MAX; i++)
++        if (i != PF_FASTFAIL_AVAILABLE && i != PF_COMPARE_EXCHANGE_DOUBLE && i != PF_NX_ENABLED) features[i] = FALSE;
++
+     /* add features for other architectures supported by wow64 */
+     for (unsigned int i = 0; i < supported_machines_count; i++)
+     {
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2895,8 +2895,35 @@ static void alloc_arm64ec_map(void)
+ /***********************************************************************
+  *           update_arm64ec_ranges
+  */
++/* MGT_X64_PC=1: whether a PC program loads this file, not one of Wine's */
++static BOOL mgt_loads_as_pc( const UNICODE_STRING *nt_name )
++{
++    static const WCHAR windowsW[] = {':','\\','w','i','n','d','o','w','s','\\'};
++    const RTL_USER_PROCESS_PARAMETERS *params = peb ? peb->ProcessParameters : NULL;
++    const UNICODE_STRING *names[2] = { nt_name, params ? &params->ImagePathName : NULL };
++    unsigned int i, j, k;
++
++    if (user_shared_data->NativeProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64) return FALSE;
++
++    for (i = 0; i < 2; i++)
++    {
++        if (!names[i] || !names[i]->Buffer || !names[i]->Length) return FALSE;
++        for (j = 0; j < 6 && (j + ARRAY_SIZE(windowsW)) * sizeof(WCHAR) <= names[i]->Length; j++)
++        {
++            for (k = 0; k < ARRAY_SIZE(windowsW); k++)
++            {
++                WCHAR c = names[i]->Buffer[j + k];
++                if (c >= 'A' && c <= 'Z') c += 32;
++                if (c != windowsW[k]) break;
++            }
++            if (k == ARRAY_SIZE(windowsW)) return FALSE;
++        }
++    }
++    return TRUE;
++}
++
+ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
+-                                   const IMAGE_DATA_DIRECTORY *dir, UINT *entry_point )
++                                   const IMAGE_DATA_DIRECTORY *dir, UINT *entry_point, BOOL as_pc )
+ {
+     const IMAGE_ARM64EC_METADATA *metadata;
+     const IMAGE_CHPE_RANGE_ENTRY *map;
+@@ -2908,6 +2935,7 @@ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
+     if (!cfg->CHPEMetadataPointer) return;
+     if (!arm64ec_view) alloc_arm64ec_map();
+     commit_arm64ec_map( view );
++    if (as_pc) return;  /* x64 code */
+     metadata = (void *)(base + (cfg->CHPEMetadataPointer - nt->OptionalHeader.ImageBase));
+     *entry_point = redirect_arm64ec_rva( base, nt->OptionalHeader.AddressOfEntryPoint, metadata );
+     if (!metadata->CodeMap) return;
+@@ -3275,6 +3303,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+ #ifdef __aarch64__
+     if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG )))
+     {
++        BOOL as_pc = nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 && mgt_loads_as_pc( nt_name );
+         if (image_info->machine == IMAGE_FILE_MACHINE_ARM64 &&
+             (machine == IMAGE_FILE_MACHINE_AMD64 ||
+              (!machine && main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64)))
+@@ -3284,7 +3313,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+             image_info->machine = nt->FileHeader.Machine;
+         }
+         if (image_info->machine == IMAGE_FILE_MACHINE_AMD64)
+-            update_arm64ec_ranges( view, nt, dir, &image_info->entry_point );
++            update_arm64ec_ranges( view, nt, dir, &image_info->entry_point, as_pc );
+     }
+ #endif
+     if (machine && machine != nt->FileHeader.Machine)
+@@ -4711,7 +4740,10 @@ void virtual_init_user_shared_data(void)
+     case IMAGE_FILE_MACHINE_I386:  data->NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_INTEL; break;
+     case IMAGE_FILE_MACHINE_AMD64: data->NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_AMD64; break;
+     case IMAGE_FILE_MACHINE_ARMNT: data->NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM; break;
+-    case IMAGE_FILE_MACHINE_ARM64: data->NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM64; break;
++    case IMAGE_FILE_MACHINE_ARM64: 
++        /* MGT_X64_PC=1: this session's programs see an x64 PC */
++        data->NativeProcessorArchitecture = getenv( "MGT_X64_PC" ) && !strcmp( getenv( "MGT_X64_PC" ), "1" ) ? PROCESSOR_ARCHITECTURE_AMD64 : PROCESSOR_ARCHITECTURE_ARM64;
++        break;
+     }
+ 
+     init_shared_data_cpuinfo( data );
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -683,6 +683,8 @@ static void create_id_reg_keys_arm64( HKEY core_key, UINT core, const char *buf,
+ 
+ static void create_bios_processor_values( HKEY system_key, const char *buf, UINT len )
+ {
++    /* MGT_X64_PC=1: the shared page of this session says x64 (ntdll) */
++    const BOOL says_pc = ((const KUSER_SHARED_DATA *)0x7ffe0000)->NativeProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64;
+     const struct smbios_header *hdr;
+     const struct smbios_processor *proc;
+     unsigned int pkg, core, offset, i, thread_count;
+@@ -706,7 +708,7 @@ static void create_bios_processor_values( HKEY system_key, const char *buf, UINT
+     {
+     case PROCESSOR_ARCHITECTURE_ARM:
+     case PROCESSOR_ARCHITECTURE_ARM64:
+-        set_reg_value( system_key, L"Identifier", L"ARM processor family" );
++        set_reg_value( system_key, L"Identifier", says_pc ? L"AT compatible" : L"ARM processor family" );
+         break;
+ 
+     case PROCESSOR_ARCHITECTURE_INTEL:
+@@ -771,9 +773,17 @@ static void create_bios_processor_values( HKEY system_key, const char *buf, UINT
+ 
+                 RegSetValueExW( hkey, L"FeatureSet", 0, REG_DWORD,
+                                 (BYTE *)&sci.ProcessorFeatureBits, sizeof(DWORD) );
+-                set_reg_value( hkey, L"Identifier", id );
+-                if (vendorid) set_reg_value( hkey, L"VendorIdentifier", vendorid );
+-                if (version) set_reg_value( hkey, L"ProcessorNameString", version );
++                set_reg_value( hkey, L"Identifier", says_pc ? L"Intel64 Family 6 Model 44 Stepping 0" : id );
++                if (says_pc)
++                {
++                    set_reg_value( hkey, L"VendorIdentifier", L"GenuineIntel" );
++                    set_reg_value( hkey, L"ProcessorNameString", L"VirtualApple @ 2.50GHz" );
++                }
++                else
++                {
++                    if (vendorid) set_reg_value( hkey, L"VendorIdentifier", vendorid );
++                    if (version) set_reg_value( hkey, L"ProcessorNameString", version );
++                }
+                 RegSetValueExW( hkey, L"~MHz", 0, REG_DWORD, (BYTE *)&tsc_freq_mhz, sizeof(DWORD) );
+ #ifdef __aarch64__
+                 create_id_reg_keys_arm64( hkey, core, buf, len );

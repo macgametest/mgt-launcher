@@ -1,0 +1,98 @@
+From d130629a1ac6cc7bda7fbcbca012919ddba5dd4c Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 30 Nov 2026 20:08:05 +0300
+Subject: [PATCH 84/87] mgt: win32u: Vulkan keeps the GPU's own name
+
+Wine gives Vulkan the device list's name. With an identity that would be another card's name with the GPU's own ids.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/win32u/sysparams.c | 38 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 0ab602d..27eb79b 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -102,6 +102,7 @@ struct gpu
+     struct list entry;
+     char path[MAX_PATH];
+     WCHAR name[128];
++    WCHAR host_name[128]; /* MGT: the name without an identity, empty when there is none */
+     char guid[39];
+     LUID luid;
+     UINT index;
+@@ -1310,6 +1311,24 @@ static void link_device( const char *instance, const char *class )
+     }
+ }
+ 
++static HKEY mgt_create_state_key( const char *name, DWORD options );
++
++static void mgt_get_host_name( struct gpu *gpu )
++{
++    char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(gpu->host_name)])], name[24];
++    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
++    ULONG size;
++    HKEY key;
++
++    if (!(key = mgt_create_state_key( "Display", REG_OPTION_VOLATILE ))) return;
++    snprintf( name, sizeof(name), "HostName%u", gpu->index );
++    size = query_reg_ascii_value( key, name, value, sizeof(buffer) );
++    NtClose( key );
++    if (size < sizeof(WCHAR) || value->Type != REG_SZ) return;
++    memcpy( gpu->host_name, value->Data, size );
++    gpu->host_name[ARRAY_SIZE(gpu->host_name) - 1] = 0;
++}
++
+ static BOOL read_gpu_from_registry( struct gpu *gpu )
+ {
+     char buffer[1024];
+@@ -1322,6 +1341,7 @@ static BOOL read_gpu_from_registry( struct gpu *gpu )
+ 
+     if (query_reg_ascii_value( hkey, "Driver", value, sizeof(buffer) ) && value->Type == REG_SZ)
+         gpu->index = wcstoul( wcsrchr( value_str, '\\' ) + 1, NULL, 16 );
++    mgt_get_host_name( gpu );
+ 
+     if (query_reg_ascii_value( hkey, "DeviceDesc", value, sizeof(buffer) ) && value->Type == REG_SZ)
+         memcpy( gpu->name, value->Data, value->DataLength );
+@@ -2005,6 +2025,20 @@ static void mgt_set_video_id( const char *path, const char *guid )
+     NtClose( key );
+ }
+ 
++/* the GPU's name without the identity: Vulkan's answers keep it, with the ids of the Vulkan driver */
++static void mgt_set_host_name( const struct gpu *gpu )
++{
++    WCHAR nameW[24];
++    char name[24];
++    HKEY key;
++
++    if (!(key = mgt_create_state_key( "Display", REG_OPTION_VOLATILE ))) return;
++    snprintf( name, sizeof(name), "HostName%u", gpu->index );
++    asciiz_to_unicode( nameW, name );
++    set_reg_value( key, nameW, REG_SZ, gpu->host_name, (lstrlenW( gpu->host_name ) + 1) * sizeof(WCHAR) );
++    NtClose( key );
++}
++
+ static void mgt_session_luid( unsigned int index, LUID *luid )
+ {
+     char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(LUID)])], name[16];
+@@ -2079,8 +2113,10 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
+         identity_pci_id.revision = identity->revision;
+         subsystem = identity->subsystem;
+         pci_id = &identity_pci_id;
++        RtlUTF8ToUnicodeN( gpu->host_name, sizeof(gpu->host_name) - sizeof(WCHAR), &len, name, strlen( name ) );
+         name = identity->name;
+     }
++    mgt_set_host_name( gpu );
+     RtlUTF8ToUnicodeN( gpu->name, sizeof(gpu->name) - sizeof(WCHAR), &len, name, strlen( name ) );
+ 
+     snprintf( gpu->path, sizeof(gpu->path), "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\%08X",
+@@ -8503,7 +8539,7 @@ BOOL get_gpu_info_from_uuid( const GUID *uuid, LUID *luid, UINT32 *node_mask, ch
+         if (!IsEqualGUID( uuid, &gpu->uuid )) continue;
+         *luid = gpu->luid;
+         *node_mask = 1;
+-        if (name) unicodez_to_ascii( name, gpu->name );
++        if (name) unicodez_to_ascii( name, gpu->host_name[0] ? gpu->host_name : gpu->name );
+         found = TRUE;
+         break;
+     }

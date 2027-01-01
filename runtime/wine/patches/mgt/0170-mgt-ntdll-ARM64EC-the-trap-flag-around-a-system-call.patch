@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: ARM64EC: the trap flag around a system call
+
+On a PC the trap flag is off in the kernel, and the step event of a system call comes at the program's next instruction.
+Our x64 code for such a call ran with the flag set, so the event came inside it. The flag is taken off for the call and
+given back with the last instruction before the return.
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -2313,6 +2313,16 @@ static void mgt_return_to_program( ARM64_NT_CONTEXT *context )
+ NTSTATUS WINAPI mgt_refused_syscall(void);
+ NTSTATUS WINAPI __attribute__((used)) mgt_refused_syscall(void) { return STATUS_INVALID_SYSTEM_SERVICE; }
+ 
++static void mgt_emulate_call( ARM64_NT_CONTEXT *context )
++{
++    if (context->Cpsr & 0x200000)  /* the trap flag */
++    {
++        context->Cpsr &= ~0x200000;
++        context->X8 |= 0x8000000000000000ull;
++    }
++    dispatch_emulation( context );
++}
++
+ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+ {
+     mgt_return_to_program( context );
+@@ -2323,7 +2333,7 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+         context->Sp -= 0xc00;  /* see invoke_arm64ec_syscall */
+         context->Pc = (ULONG_PTR)invoke_arm64ec_syscall;
+         get_arm64ec_cpu_area()->InSimulation = 1;
+-        dispatch_emulation( context );
++        mgt_emulate_call( context );
+     }
+     if (context->X8 < __nb_syscalls)  /* syscall number in rax */
+     {
+@@ -2347,7 +2357,7 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+ 
+     /* return to x64 code so that the syscall entry thunk is invoked properly */
+     get_arm64ec_cpu_area()->InSimulation = 1;
+-    dispatch_emulation( context );
++    mgt_emulate_call( context );
+ }
+ 
+ 
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -156,6 +156,10 @@ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+                    ".seh_setframe %rbp,0\n\t"
+                    ".seh_endprologue\n\t"
+                    "pushq %r11\n\t"
++                   "btrq $63,%rax\n\t"          /* the trap flag was set */
++                   "jnc 7f\n\t"
++                   "orl $0x100,24(%rbp)\n"
++                   "7:\t"
+                    "pushq mgt_instrumentation_callback(%rip)\n\t"  /* only one set before the call sees its return */
+                    "leaq .Larm64ec_syscall_args(%rip),%r11\n\t"
+                    "cmpl $0x1000,%eax\n\t"
+@@ -191,11 +195,14 @@ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+                    "xchgq %r10,%rcx\n\t"        /* r10 = return address, rcx = rip = callback */
+                    "movq %rcx,8(%rbp)\n"
+                    "4:\t"
++                   "pushq 8(%rbp)\n\t"
++                   "popq 16(%rbp)\n\t"
+                    "pushq 24(%rbp)\n\t"
+-                   "popfq\n\t"
++                   "popq 8(%rbp)\n\t"
+                    "movq %rbp,%rsp\n\t"
+                    "popq %rbp\n\t"
+-                   "ret $0xc20" )
++                   "popfq\n\t"
++                   "ret $0xc18" )
+ 
+ /*******************************************************************
+  *		KiUserExceptionDispatcher (NTDLL.@)

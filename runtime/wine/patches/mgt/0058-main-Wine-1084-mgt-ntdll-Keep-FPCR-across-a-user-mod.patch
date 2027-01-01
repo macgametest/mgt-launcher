@@ -1,0 +1,27 @@
+From 6dcbda91c0ed5ff8321f4968d6bbc6448e580e71 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:37:13 +0300
+Subject: [PATCH 58/80] main Wine
+ 1084-mgt-ntdll-Keep-FPCR-across-a-user-mode-callback-on-ARM64
+
+Carried unchanged from our earlier Wine series, patch 1084-mgt-ntdll-Keep-FPCR-across-a-user-mode-callback-on-ARM64.patch.
+---
+ dlls/ntdll/unix/signal_arm64.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 4cd8d769..e68b2183 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1057,7 +1057,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
+                    "mov x18, x4\n\t"              /* teb */
+                    "mrs x1, fpcr\n\t"
+                    "mrs x2, fpsr\n\t"
+-                   "bfi x1, x2, #0, #32\n\t"
++                   "bfi x1, x2, #32, #32\n\t"
+                    "ldr x2, [x18]\n\t"            /* teb->Tib.ExceptionList */
+                    "stp x1, x2, [x29, #0xb0]\n\t"
+ 
+-- 
+2.54.0 (Apple Git-157)
+

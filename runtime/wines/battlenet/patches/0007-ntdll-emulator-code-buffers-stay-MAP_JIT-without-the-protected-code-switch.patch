@@ -1,0 +1,24 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] ntdll: the emulator's code buffers stay MAP_JIT when MGT_FEX_PROTECTED_CODE=0
+
+MGT_FEX_PROTECTED_CODE=0 turned MAP_JIT off together with the code checks for programs that rewrite
+their code. Without it the emulator's own code buffers fall under write-xor-execute: every page it
+writes new code into is flipped to writable and back to executable, each flip a fault through
+virtual_handle_fault (one global lock) and mprotect. Games that need the code checks off (Diablo II:
+Resurrected, Diablo IV) paid that on every compile. MAP_JIT now follows only the emulator's request;
+the direct continue still follows the switch. The emulator side: FEX trial patch 0002.
+---
+ dlls/ntdll/unix/virtual.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5216,7 +5216,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+ 
+ #ifdef __APPLE__
+             /* mapped without execute: the protection pass below remaps it MAP_JIT (remap_jit) */
+-            if (status == STATUS_SUCCESS && write_exec_disallowed && mgt_protected_code_enabled() &&
++            if (status == STATUS_SUCCESS && write_exec_disallowed &&
+                 (attributes & MEM_EXTENDED_PARAMETER_EC_CODE) && (vprot & VPROT_EXEC) && (vprot & VPROT_WRITE) &&
+                 (type & MEM_COMMIT))
+                 view->protect |= VPROT_MAPJIT;

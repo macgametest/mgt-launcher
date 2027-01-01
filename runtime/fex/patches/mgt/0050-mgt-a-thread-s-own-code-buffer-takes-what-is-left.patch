@@ -1,0 +1,48 @@
+Subject: mgt: a thread's own code buffer takes what is left
+
+All buffers that grow (0049) shared one allowance of 1024 MB, and a buffer doubled or got nothing. A second thread's
+buffer could so keep the main one at 512 MB (Microsoft Flight Simulator 2024: emptied 16 times in 17 minutes, 7 times when
+it had reached 1024 MB). Now the limit is each buffer's own, all together may take twice that, and a buffer takes what
+is left when a whole doubling does not fit.
+---
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -22,8 +22,9 @@ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+ // We don't want to move above 128MB atm because that means we will have to encode longer jumps
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+ 
+-// MGT: MGT_FEX_PRIVATE_GROW_MB, how far a buffer of a thread's own may grow, and by how much all of them together
+-// (default 1024, 0: they don't grow)
++// MGT: MGT_FEX_PRIVATE_GROW_MB, how far each buffer of a thread's own may grow (default 1024, 0: they don't grow). All of
++// them together may take twice that. A buffer doubles, or takes what is left: it used to get nothing when a whole
++// doubling did not fit, and one limit for all let a second thread's buffer keep the main one at half its size.
+ static size_t GrowLimit() {
+   static const size_t Size = [] {
+     const char* Setting = std::getenv("MGT_FEX_PRIVATE_GROW_MB");
+@@ -35,14 +36,18 @@ static size_t GrowLimit() {
+ static std::atomic<size_t> GrownByAll {};
+ 
+ bool CodeBuffer::Grow() {
+-  const size_t More = std::min(UsedSize, AllocatedSize - UsedSize);
+-  if (!More) {
+-    return false;
+-  }
+-  if (GrownByAll.fetch_add(More) + More > GrowLimit()) {
+-    GrownByAll.fetch_sub(More);
+-    return false;
+-  }
++  // less than this is not worth a step: the buffer is emptied instead
++  static constexpr size_t Least = 1024 * 1024;
++  const size_t All = GrowLimit() * 2;
++  size_t Have = GrownByAll.load(std::memory_order_relaxed);
++  size_t More;
++  do {
++    More = std::min({UsedSize, AllocatedSize - UsedSize, All > Have ? All - Have : 0});
++    More = AlignDown(More, FEXCore::Utils::FEX_PAGE_SIZE);
++    if (More < Least) {
++      return false;
++    }
++  } while (!GrownByAll.compare_exchange_weak(Have, Have + More, std::memory_order_relaxed));
+   Grown += More;
+   UsedSize += More;
+   CodeBufferEnd = Ptr + UsedSize - FEXCore::Utils::FEX_PAGE_SIZE;

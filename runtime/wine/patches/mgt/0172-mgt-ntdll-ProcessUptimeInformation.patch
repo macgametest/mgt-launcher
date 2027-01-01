@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: ProcessUptimeInformation
+
+Class 88 of NtQueryInformationProcess was not known. It gives the times since the process was made and until its end.
+---
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -1883,6 +1883,49 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
+             break;
+         }
+ 
++    case ProcessUptimeInformation:
++        {
++            struct
++            {
++                ULONGLONG QueryInterruptTime;
++                ULONGLONG QueryUnbiasedTime;
++                ULONGLONG EndInterruptTime;
++                ULONGLONG TimeSinceCreation;
++                ULONGLONG Uptime;
++                ULONGLONG SuspendedTime;
++                ULONG     Flags;  /* hang count, ghost count, crashed, terminated */
++            } uptime = { 0 };
++
++            len = sizeof(uptime);
++            if (size != len) ret = STATUS_INFO_LENGTH_MISMATCH;
++            else if (!info) ret = STATUS_ACCESS_VIOLATION;
++            else
++            {
++                LARGE_INTEGER now, counter, frequency;
++
++                SERVER_START_REQ(get_process_info)
++                {
++                    req->handle = wine_server_obj_handle( handle );
++                    if (!(ret = wine_server_call( req )))
++                    {
++                        NtQuerySystemTime( &now );
++                        NtQueryPerformanceCounter( &counter, &frequency );
++                        uptime.QueryInterruptTime = uptime.QueryUnbiasedTime = counter.QuadPart * (10000000 / frequency.QuadPart);
++                        uptime.TimeSinceCreation = now.QuadPart - reply->start_time;
++                        uptime.Uptime = (reply->end_time ? reply->end_time : now.QuadPart) - reply->start_time;
++                        if (reply->end_time)
++                        {
++                            uptime.EndInterruptTime = uptime.QueryInterruptTime - (now.QuadPart - reply->end_time);
++                            uptime.Flags = 1 << 9;
++                        }
++                    }
++                }
++                SERVER_END_REQ;
++                if (!ret) memcpy( info, &uptime, sizeof(uptime) );
++            }
++        }
++        break;
++
+     default:
+         FIXME("(%p,info_class=%d,%p,0x%08x,%p) Unknown information class\n",
+               handle, class, info, size, ret_len );

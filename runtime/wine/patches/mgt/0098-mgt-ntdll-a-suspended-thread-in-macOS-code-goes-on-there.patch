@@ -1,0 +1,40 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: ntdll: a suspended thread in macOS code goes on there
+
+Apple's D3DMetal runs macOS code directly on Windows threads, not through Wine's unix calls. When such a thread was
+suspended and resumed, restore_context took its address for x64 code, as the ARM64EC map does not have it, and entered
+the emulator at a macOS address: an execute fault with FEX. LEGO 2K Drive does this in its first seconds. The thread
+was executing that address itself, so it is native code: it now goes on exactly as it was, unless somebody moved it
+meanwhile. Shown without a game by suspending every thread of a program with a Direct3D 12 device.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1679,6 +1679,7 @@
+     struct thread_data *data = init_handler( sigcontext );
+     CHPE_V2_CPU_AREA_INFO *chpe;
+     CONTEXT context;
++    const ULONG_PTR signal_pc = PC_sig(sigcontext);
+ 
+     extern const ULONG_PTR __wine_syscall_dispatcher_kernel_stack_ptr;
+     extern const ULONG_PTR __wine_syscall_dispatcher_user_stack;
+@@ -1743,6 +1744,18 @@
+         x64_debug_to_context( data, &context );
+         wait_suspend( &context );
+         x64_debug_from_context( data, &context );
++#ifdef __APPLE__
++        /* The thread was executing this address itself, so it is native code, also when the ARM64EC map does not have it:
++         * a Windows thread inside a macOS library that it called directly, not through a unix call (Apple's D3DMetal).
++         * restore_context would take it for x64 code and enter the emulator at a macOS address. Unless somebody moved
++         * the thread meanwhile it goes on exactly as it was, with its own x18 state. */
++        if (PC_sig(sigcontext) == signal_pc && context.Pc == signal_pc && is_emulated_code( signal_pc ))
++        {
++            if ((uintptr_t)sigcontext->uc_link & 0x1) os_set_custom_x18_abi_enabled( true );
++            sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link & ~0x1);
++            return;
++        }
++#endif
+         restore_context( data, &context, sigcontext );
+         return;
+     }

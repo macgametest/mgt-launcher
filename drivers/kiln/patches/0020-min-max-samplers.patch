@@ -1,0 +1,45 @@
+idtech-metal: min/max samplers (MGT)
+
+vkCreateSampler reads VkSamplerReductionModeCreateInfo and sets Metal's reduction mode (macOS 26): a sample returns
+the smallest or the largest of the texels it takes instead of their weighted average. The format answers carry
+VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT for the one-channel colour and depth formats that filter. Games
+that switch on samplerFilterMinmax build and read a depth pyramid this way (DOOM: The Dark Ages: with the average
+its occlusion test hid objects in front of a depth edge, which came and went as the camera moved).
+
+--- a/src/render/rn_format.m	2026-12-11 20:48:01
++++ b/src/render/rn_format.m	2026-12-11 20:48:01
+@@ -103,6 +103,16 @@
+     case F_DEPTH:    r = sample | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | (f != VK_FORMAT_S8_UINT ? filt : 0); break;
+     case F_BC: case F_SAMPLE: r = sample | filt; break;
+     }
++    // MGT: min/max samplers (VkSamplerReductionModeCreateInfo) on the one-channel formats that filter: the set Vulkan
++    // names for samplerFilterMinmax (filterMinmaxSingleComponentFormats)
++    if (r & filt)
++        switch (f) {
++        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_SFLOAT:
++        case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_D16_UNORM: case VK_FORMAT_X8_D24_UNORM_PACK32: case VK_FORMAT_D32_SFLOAT:
++        case VK_FORMAT_D16_UNORM_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT:
++            r |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT; break;
++        default: break;
++        }
+     if (!optimal && (e->cls == F_DEPTH || e->cls == F_BC)) return 0;   // linear: plain color data only
+     return r;
+ }
+--- a/src/render/rn_image.m	2026-12-11 20:48:01
++++ b/src/render/rn_image.m	2026-12-11 20:48:01
+@@ -184,6 +184,15 @@
+     d.sAddressMode = address(ci->addressModeU); d.tAddressMode = address(ci->addressModeV); d.rAddressMode = address(ci->addressModeW);
+     d.maxAnisotropy = ci->anisotropyEnable ? (NSUInteger)(ci->maxAnisotropy < 1 ? 1 : ci->maxAnisotropy > 16 ? 16 : ci->maxAnisotropy) : 1;
+     d.lodMinClamp = ci->minLod; d.lodMaxClamp = ci->maxLod;
++    // MGT: VkSamplerReductionModeCreateInfo (samplerFilterMinmax): a sample returns the smallest or the largest of the
++    // texels it takes, not their weighted average (id Tech 8's depth pyramid and its occlusion test read it this way)
++    for (const VkBaseInStructure *n = ci->pNext; n; n = n->pNext) {
++        if (n->sType != VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO) continue;
++        VkSamplerReductionMode m = ((const VkSamplerReductionModeCreateInfo *)n)->reductionMode;
++        if (@available(macOS 26.0, *))
++            d.reductionMode = m == VK_SAMPLER_REDUCTION_MODE_MIN ? MTLSamplerReductionModeMinimum
++                            : m == VK_SAMPLER_REDUCTION_MODE_MAX ? MTLSamplerReductionModeMaximum : MTLSamplerReductionModeWeightedAverage;
++    }
+     if (ci->compareEnable) d.compareFunction = (MTLCompareFunction)rn_compare(ci->compareOp);
+     switch (ci->borderColor) {
+     case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE: case VK_BORDER_COLOR_INT_OPAQUE_WHITE: d.borderColor = MTLSamplerBorderColorOpaqueWhite; break;

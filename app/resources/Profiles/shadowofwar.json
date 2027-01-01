@@ -1,0 +1,40 @@
+{
+  "id": "shadowofwar",
+  "name": "Middle-earth: Shadow of War",
+  "order": 34,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1324471032",
+      "catalogId": "1324471032"
+    }
+  ],
+  "exeNames": [
+    "ShadowOfWar.exe"
+  ],
+  "defaultDriver": "d3dmetal",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "saveHints": [
+    "AppData/Local/WB Games/Shadow of War"
+  ],
+  "status": "tested",
+  "shortNote": "Direct3D 11. MGT DXMT is the alternative.",
+  "note": "64-bit Direct3D 11, on D3DMetal; MGT DXMT is the alternative. The game sees the Mac's own GPU (Windows PC \"Mac GPU\"): with an AMD card it asks AMD's library for the screen and gets nothing, so Resolution and Scaled Resolution say \"No data\". Borderless uses the desktop size; choose Fullscreen for other resolutions.",
+  "checkedByDefault": false,
+  "extras": [],
+  "windowsPC": "mac-gpu",
+  "folderNames": [
+    "x64"
+  ],
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
+    },
+    {
+      "backend": "mgt-dxmt",
+      "result": "Tested"
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] ntdll: RtlWaitOnAddress's queue lock spins briefly, then yields
+
+The futex queue lock spun with YieldProcessor() for as long as it was held. When its holder is
+preempted or stopped by a signal (often under FEX, which handles faults through signals), every
+other thread hashed to the same queue burns a whole CPU core until the holder runs again. A game
+with many worker threads polling through WaitOnAddress (Diablo II: Resurrected) spent 70-90% of
+nine threads there. Now the lock spins 64 times, then gives the CPU away with NtYieldExecution().
+
+Also as on Windows: a value that already differs returns at once, and a zero timeout returns
+STATUS_TIMEOUT without queueing; neither takes the lock.
+---
+ dlls/ntdll/sync.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -843,8 +843,18 @@
+ 
+ static void spin_lock( LONG *lock )
+ {
++    unsigned int spins = 0;
++
+     while (InterlockedCompareExchange( lock, -1, 0 ))
+-        YieldProcessor();
++    {
++        /* The holder may have been preempted or stopped by a signal: after a short spin
++         * give the CPU away instead of burning it until the holder runs again. */
++        do
++        {
++            if (++spins < 64) YieldProcessor();
++            else NtYieldExecution();
++        } while (ReadNoFence( lock ));
++    }
+ }
+ 
+ static void spin_unlock( LONG *lock )
+@@ -915,6 +925,11 @@
+ 
+     if (size != 1 && size != 2 && size != 4 && size != 8)
+         return STATUS_INVALID_PARAMETER;
++
++    /* As on Windows, a value that already differs returns at once and a zero timeout never
++     * queues; neither takes the queue's lock, which polling threads would otherwise fight over. */
++    if (!compare_addr( addr, cmp, size )) return STATUS_SUCCESS;
++    if (timeout && !timeout->QuadPart) return STATUS_TIMEOUT;
+ 
+     entry.addr = addr;
+     entry.tid = GetCurrentThreadId();

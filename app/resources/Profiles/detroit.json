@@ -1,0 +1,48 @@
+{
+  "id": "detroit",
+  "name": "Detroit: Become Human",
+  "order": 5,
+  "stores": [
+    {
+      "store": "epic",
+      "id": "Columbine",
+      "namespace": "columbine",
+      "url": "https://store.epicgames.com/p/detroit-become-human"
+    }
+  ],
+  "exeNames": [
+    "DetroitBecomeHuman.exe"
+  ],
+  "defaultDriver": "kosmickrisp-detroit",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [
+    "Saved Games/Quantic Dream/Detroit Become Human",
+    "Documents/Quantic Dream/Detroit Become Human"
+  ],
+  "status": "works",
+  "note": "Use MGT Detroit. Before the first start MGT Launcher prepares the game's graphics once, without starting the game (about 25 minutes on an M5 Pro, longer on smaller Macs; about 4.5 GB next to the game). After that the game opens straight to its menu. Xcode with Apple's Metal Toolchain makes the result complete.",
+  "checkedByDefault": false,
+  "extraDrivers": [
+    "kosmickrisp-detroit"
+  ],
+  "folderNames": [
+    "DetroitBecomeHuman",
+    "Detroit Become Human",
+    "Detroit-Become-Human"
+  ],
+  "displayModeNote": "Detroit sets its screen mode in the game's own options.",
+  "shortNote": "Use MGT Detroit; MGT Launcher prepares its graphics once (~25 min).",
+  "offlineShaderBuild": "detroit",
+  "testedResults": [
+    {
+      "backend": "kosmickrisp-detroit",
+      "result": "Tested"
+    },
+    {
+      "backend": "kosmickrisp",
+      "result": "Issues"
+    }
+  ]
+}

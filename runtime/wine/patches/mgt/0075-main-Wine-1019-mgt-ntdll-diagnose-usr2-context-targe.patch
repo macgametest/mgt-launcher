@@ -1,0 +1,72 @@
+From d5e543e2b6a505ee60f89837ddf1b7c115703958 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 17:48:12 +0300
+Subject: [PATCH 75/80] main Wine 1019-mgt-ntdll-diagnose-usr2-context-target
+
+Carried unchanged from our earlier Wine series, patch 1019-mgt-ntdll-diagnose-usr2-context-target.patch.
+---
+ dlls/ntdll/unix/signal_arm64.c | 41 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index e68b2183..3f4f7374 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1657,6 +1657,46 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ }
+ 
+ 
++/* MGT diagnostics, off unless MGT_DIAG_CONTEXT is set (per game, for troubleshooting): before usr2_handler writes a
++ * context below an emulated thread's stack pointer, log where that is. 1 logs only a target that isn't committed
++ * writable memory (the write would fault: "nested exception on signal stack"); 2 logs every emulated return too. */
++static int mgt_diag_context(void)
++{
++    static int level = -1;
++    if (level < 0)
++    {
++        const char *value = getenv( "MGT_DIAG_CONTEXT" );
++        level = value ? atoi( value ) : 0;
++    }
++    return level;
++}
++
++static void mgt_diag_usr2( struct thread_data *data, struct syscall_frame *frame, CONTEXT *user_context )
++{
++    MEMORY_BASIC_INFORMATION info;
++    CHPE_V2_CPU_AREA_INFO *chpe = data->teb->ChpeV2CpuAreaInfo;
++    BOOL ok;
++    int level = mgt_diag_context();
++
++    if (!level) return;
++    memset( &info, 0, sizeof(info) );
++    if (NtQueryVirtualMemory( GetCurrentProcess(), user_context, MemoryBasicInformation, &info, sizeof(info), NULL ))
++        ok = FALSE;
++    else
++        ok = info.State == MEM_COMMIT && !(info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
++             (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
++             (char *)info.BaseAddress + info.RegionSize >= (char *)(user_context + 1);
++    if (ok && level < 2) return;
++    ERR( "MGT_DIAG usr2 %s: pc %p sp %p context %p-%p region %p+%#lx state %#x protect %#x restore_flags %#x "
++         "stack %p-%p-%p emulator stack %p-%p\n", ok ? "ok" : "TARGET NOT WRITABLE",
++         (void *)frame->pc, (void *)frame->sp, user_context, user_context + 1, info.BaseAddress,
++         (unsigned long)info.RegionSize, (unsigned int)info.State, (unsigned int)info.Protect,
++         (unsigned int)frame->restore_flags, data->teb->DeallocationStack, data->teb->Tib.StackLimit,
++         data->teb->Tib.StackBase, chpe ? (void *)chpe->EmulatorStackLimit : NULL,
++         chpe ? (void *)chpe->EmulatorStackBase : NULL );
++}
++
++
+ /**********************************************************************
+  *		usr2_handler
+  *
+@@ -1676,6 +1716,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     {
+         CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
+ 
++        mgt_diag_usr2( data, frame, user_context );
+         data->teb->ChpeV2CpuAreaInfo->InSimulation = 1;
+         user_context->ContextFlags = CONTEXT_FULL;
+         NtGetContextThread( GetCurrentThread(), user_context );
+-- 
+2.54.0 (Apple Git-157)
+

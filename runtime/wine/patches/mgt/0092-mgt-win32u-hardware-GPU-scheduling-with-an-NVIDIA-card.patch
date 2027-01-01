@@ -1,0 +1,87 @@
+Subject: 0092-mgt-win32u-hardware-GPU-scheduling-with-an-NVIDIA-card.patch
+
+0092-mgt-win32u-hardware-GPU-scheduling-with-an-NVIDIA-card.patch
+
+Decision: reworked (context only: 11.23 changed the dpi types in the lines around the declaration in win32u_private.h; same added and removed lines)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/win32u/d3dkmt.c b/dlls/win32u/d3dkmt.c
+index bd35fc82659927f952bc9adf56eede57f3a51b75..eed086af21aafd79071bd44696ee222d54891457 100644
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -35,6 +35,7 @@
+ #include <d3d10.h>
+ #include <d3d11.h>
+ #include <d3d12.h>
++#include <d3dkmdt.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d3dkmt);
+ 
+@@ -852,6 +853,32 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
+         *value = KMT_DRIVERVERSION_WDDM_3_1;
+         return STATUS_SUCCESS;
+     }
++    /* MGT: hardware-accelerated GPU scheduling is on for a program that is shown an NVIDIA card, as on a Windows PC
++     * with one that uses frame generation. Any other program gets the answer it had before. */
++    case KMTQAITYPE_WDDM_2_7_CAPS:
++    {
++        D3DKMT_WDDM_2_7_CAPS *caps = desc->pPrivateDriverData;
++
++        if (!mgt_shows_nvidia_card()) goto not_handled;
++        if (desc->PrivateDriverDataSize < sizeof(*caps)) return STATUS_INVALID_PARAMETER;
++
++        memset( caps, 0, sizeof(*caps) );
++        caps->HwSchSupported = caps->HwSchEnabled = caps->HwSchEnabledByDefault = 1;
++        return STATUS_SUCCESS;
++    }
++    case KMTQAITYPE_WDDM_2_9_CAPS:
++    {
++        D3DKMT_WDDM_2_9_CAPS *caps = desc->pPrivateDriverData;
++
++        if (!mgt_shows_nvidia_card()) goto not_handled;
++        if (desc->PrivateDriverDataSize < sizeof(*caps)) return STATUS_INVALID_PARAMETER;
++
++        memset( caps, 0, sizeof(*caps) );
++        caps->HwSchSupportState = 2; /* stable */
++        caps->HwSchEnabled = 1;
++        return STATUS_SUCCESS;
++    }
++    not_handled:
+     default:
+     {
+         FIXME( "type %d not handled.\n", desc->Type );
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 4af0ccf3170bc722239a2d708f8ba5cfb821d3bf..2d0efb02b2ad1d00dba1479333469fa094ef9eec 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -1113,6 +1113,17 @@ static BOOL mgt_list_gpu_identity( struct mgt_gpu_identity *id )
+     return mgt_parse_gpu_identity( str, id );
+ }
+ 
++/* whether this program is shown an NVIDIA card: its own identity, or the session's when it was not given one */
++BOOL mgt_shows_nvidia_card(void)
++{
++    char str[MGT_IDENTITY_SIZE];
++    struct mgt_gpu_identity id;
++    const char *own = mgt_own_gpu_identity();
++
++    if (!own && !mgt_get_session_identity( str )) return FALSE;
++    return mgt_parse_gpu_identity( own ? own : str, &id ) && id.vendor == 0x10de;
++}
++
+ /* An event that programs with this identity keep open while they run: it is there as long as one of them is, also
+  * after a crash of another. With hold it is kept open, without it only looked for. */
+ static BOOL mgt_identity_event( const char *str, BOOL hold )
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index c925af36b835b878b3cb45857d2dedd70823119b..7701aed06b0fbd6dfad0c2e759c2e1212d983f0f 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -187,6 +187,7 @@ extern UINT set_thread_dpi_awareness_context( UINT context );
+ extern UINT get_thread_dpi_awareness_context(void);
+ extern RECT get_virtual_screen_rect( UINT dpi, MONITOR_DPI_TYPE type );
+ extern const char *gpu_device_name( UINT16 vendor, UINT16 device, const char *name );
++extern BOOL mgt_shows_nvidia_card(void);
+ extern BOOL is_exiting_thread( DWORD tid );
+ extern UINT map_user_dpi( UINT value, UINT dpi_from );
+ extern POINT map_dpi_point( POINT pt, UINT dpi_from, UINT dpi_to );

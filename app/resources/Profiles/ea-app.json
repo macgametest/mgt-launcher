@@ -1,0 +1,104 @@
+{
+  "id": "ea-app",
+  "name": "EA app",
+  "order": 40,
+  "stores": [],
+  "exeNames": [
+    "EADesktop.exe"
+  ],
+  "defaultDriver": "winemetalgl",
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "--use-angle=swiftshader-webgl --no-sandbox --in-process-gpu --disable-gpu-compositing --use-gl=angle --use-angle=d3d11",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "Experimental: EA's own launcher, installed in a Wine setup of its own. Its window is drawn by Wine's Direct3D through WineMetalGL; with a DirectX driver on Metal its pages were hidden behind the window. Its installer and its updates need .NET, which is on for it.",
+  "shortNote": "Experimental. EA's launcher.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "MGT_DOTNET",
+      "value": "1"
+    }
+  ],
+  "folderNames": [
+    "EA Desktop"
+  ],
+  "installer": {
+    "fileNames": [
+      "EAappInstaller*.exe"
+    ],
+    "arguments": [
+      "/quiet",
+      "/norestart",
+      "/log",
+      "{log}",
+      "EAX_LAUNCH_CLIENT=0"
+    ],
+    "folder": "C:\\Program Files\\Electronic Arts\\EA Desktop",
+    "exe": "*/EA Desktop/EADesktop.exe",
+    "registryName": "EA app",
+    "setupName": "EA app",
+    "setupType": "64",
+    "windowsVersion": "win10",
+    "sizeGB": 1.5,
+    "sourceName": "ea.com",
+    "source": "https://www.ea.com/ea-app",
+    "download": "https://origin-a.akamaihd.net/EA-Desktop-Client-Download/installer-releases/EAappInstaller.exe",
+    "downloadHosts": [
+      "origin-a.akamaihd.net"
+    ],
+    "dotNet": true,
+    "logKind": "burn",
+    "terms": "https://www.ea.com/legal/user-agreement",
+    "selfUpdating": true,
+    "experimental": true,
+    "intro": "MGT Launcher runs EA's installer by itself, inside a Wine setup of its own, and gives the EA app a tab of its own.",
+    "installedIntro": "Installed in a Wine setup of its own. The EA app updates itself.",
+    "setupCaption": "the EA app's own setup",
+    "hint": "Closing the EA app's window does not end it: use Stop in its tab.",
+    "guided": {
+      "startName": "EA app",
+      "firstStart": "The EA app may update itself before it opens.",
+      "startedByInstaller": [
+        "EA Desktop\\EADesktop.exe"
+      ]
+    },
+    "launcherGames": {
+      "key": "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+      "uninstallKey": "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+      "folderValue": "InstallLocation",
+      "onlyWhen": {
+        "UninstallString": "\\EAInstaller\\"
+      },
+      "installFile": "__Installer\\installerdata.xml",
+      "installerFolders": [
+        "__Installer"
+      ],
+      "ownPrograms": [
+        "C:\\windows\\system32\\msiexec.exe",
+        "C:\\windows\\syswow64\\msiexec.exe"
+      ],
+      "noMetalHUD": true,
+      "mainProgram": "EADesktop.exe",
+      "readySeconds": 20,
+      "ownFolders": [
+        "C:\\Program Files\\Electronic Arts\\EA Desktop"
+      ],
+      "gamesDrive": "G",
+      "oldGamesDrive": "E",
+      "drivePaths": true,
+      "argumentsThroughWine": true,
+      "removeUninstalled": true,
+      "watch": {},
+      "tabTitle": "EA app",
+      "emptyText": "Games you install in the EA app appear here.",
+      "gamesFolderHint": "No games folder yet. A folder or disk you choose becomes drive {drive} in the EA app; choose {drive} there when you install a game.",
+      "minimizeForGames": false,
+      "windowPrograms": [
+        "\\Electronic Arts\\EA Desktop\\"
+      ]
+    }
+  }
+}

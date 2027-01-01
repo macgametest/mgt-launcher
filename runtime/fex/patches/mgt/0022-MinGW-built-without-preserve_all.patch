@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Fri, 4 Dec 2026 15:10:00 +0300
+Subject: [PATCH] MinGW built without preserve_all
+
+The Windows modules (ARM64EC and WOW64) are built without preserve_all again, as FEX 2610 built them; FEX main uses it
+for MinGW with clang 22.1 and newer.
+
+Built with preserve_all by clang 23.1.4 for ARM64EC (llvm-mingw 20261020), X80SoftFloat::FPREM (base/0010) had a 4-byte
+spill slot inside its own register save area: after "sub sp, sp, #0x10" it stored "str w3, [sp, #0x14]", the upper half
+of the saved x19, and returned x19 with that half cleared. x19 is the guest's R12 under ARM64EC, so every FPREM and
+FPREM1 at full x87 precision cut R12 to its low 32 bits. Chromium's JavaScript engine computes % with an FPREM loop and
+then used R12 as a pointer: the page's renderer crashed and was restarted, over and over (Rockstar's Social Club
+sign-in window). Building only that function without preserve_all moved the fault to its caller, the FPREM handler
+(preserve_all), which then stored x19 at "[sp, #0x30]", its own saved-x19 slot: the fault is the compiler's, not one
+function's.
+
+Without preserve_all the JIT saves the registers around these calls itself, as in FEX 2610 (11.22's FEX), and
+-fno-asynchronous-unwind-tables (added only with preserve_all on MinGW) is not used either.
+runtime/fex/check-preserve-all.py checks every build for preserve_all functions storing into their own save area.
+Tests: fex/fpremregs (64-bit, every register after FPREM and FPREM1), fex/fprem32 (32-bit, both precisions);
+x64-fidelity x87test's FPREM rows unchanged.
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 138d7ff..9ecc996 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -256,7 +256,10 @@ unset(CMAKE_REQUIRED_FLAGS)
+ if (HAS_CLANG_PRESERVE_ALL)
+   message(STATUS "Clang version ${CMAKE_CXX_COMPILER_VERSION}")
+   set(CLANG_MINIMUM_VERSION 22.1)
+-  if (MINGW AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS ${CLANG_MINIMUM_VERSION})
++  # Windows builds (MinGW) never use preserve_all, as FEX 2610: clang 23 for ARM64EC (llvm-mingw 20261020) placed
++  # spill slots of preserve_all functions inside their own register save area, so a guest register came back changed
++  # (R12 after FPREM). The build checks every DLL for that again (check-preserve-all.py).
++  if (MINGW)
+     message(STATUS "Ignoring broken clang::preserve_all support")
+     set(HAS_CLANG_PRESERVE_ALL FALSE)
+   else()
+-- 
+2.50.1
+

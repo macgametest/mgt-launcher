@@ -1,0 +1,44 @@
+MGT Launcher: link both halves of the 64-bit files as Wine modules. The ARM64 half of d3d9.dll had no import library of the
+bridge (undefined dxmt9_winemetal_unix_call), and Wine's start code came before the bridge's own DllMain. LGPL-2.1+ like dxmt9.
+
+diff --git a/scripts/tools/link_arm64x.py b/scripts/tools/link_arm64x.py
+index d3815b68..0eecdd88 100644
+--- a/scripts/tools/link_arm64x.py
++++ b/scripts/tools/link_arm64x.py
+@@ -376,19 +376,21 @@ def main() -> int:
+             ec_archives=winemetal_ec_archives,
+             arm64_objs=winemetal_a64_objs,
+             arm64_archives=winemetal_a64_archives,
+-            ec_extra_inputs=wine_inputs,
+-            arm64_extra_inputs=[],
++            ec_extra_inputs=[],
++            arm64_extra_inputs=wine_inputs,
+             arm64_runtime_inputs=arm64_runtime,
+             output_dll=winemetal_out,
+             allow_multiple_def=builtin_mode,
+         )
+ 
+         d3d9_extra_ec: list[str] = []
++        d3d9_extra_arm64: list[str] = []
+         if builtin_mode:
+-            imp_lib = arm64ec_dir / "src" / "winemetal" / "winemetal_dxmt9.dll.a"
+-            if not imp_lib.is_file():
+-                raise FileNotFoundError(f"missing builtin import library: {imp_lib}")
+-            d3d9_extra_ec.append(str(imp_lib))
++            for build_dir, extra in ((arm64ec_dir, d3d9_extra_ec), (arm64_dir, d3d9_extra_arm64)):
++                imp_lib = build_dir / "src" / "winemetal" / "winemetal_dxmt9.dll.a"
++                if not imp_lib.is_file():
++                    raise FileNotFoundError(f"missing builtin import library: {imp_lib}")
++                extra.append(str(imp_lib))
+ 
+         link_one_arm64x_dll(
+             compiler=compiler,
+@@ -398,7 +400,7 @@ def main() -> int:
+             arm64_objs=d3d9_a64_objs,
+             arm64_archives=d3d9_a64_archives,
+             ec_extra_inputs=d3d9_extra_ec,
+-            arm64_extra_inputs=[],
++            arm64_extra_inputs=d3d9_extra_arm64,
+             arm64_runtime_inputs=arm64_runtime,
+             output_dll=d3d9_out,
+             allow_multiple_def=builtin_mode,

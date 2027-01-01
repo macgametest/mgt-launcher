@@ -1,0 +1,26 @@
+{
+  "id": "forza-horizon-6",
+  "name": "Forza Horizon 6",
+  "order": 40,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9NR1R1XWLCNB"
+    }
+  ],
+  "exeNames": [
+    "forzahorizon6.exe"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, from the Xbox store, with DLSS. The game prepares its shaders on its first start.",
+  "shortNote": "Direct3D 12, with DLSS.",
+  "checkedByDefault": false
+}

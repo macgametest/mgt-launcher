@@ -1,0 +1,12 @@
+{
+  "wine": "Ubisoft Wine",
+  "label": "Ubisoft",
+  "base": [
+    "lib/wine/aarch64-windows/ntdll.dll",
+    "lib/wine/i386-windows/ntdll.dll"
+  ],
+  "files": {
+    "lib/wine/aarch64-unix/ntdll.so": "dlls/ntdll/ntdll.so",
+    "bin/wineserver": "server/wineserver"
+  }
+}

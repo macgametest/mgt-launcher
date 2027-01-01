@@ -1,0 +1,129 @@
+MGT Launcher
+  GPL-3.0-or-later. Copyright (C) 2026 MacGameTest. contact@macgametest.com
+  Licence text: licenses/MGT-Launcher-GPL-3.0.txt. Source: the source archive published with each release.
+
+No games included
+  MGT Launcher contains no games and no artwork, shaders or program code from any game. It runs copies you own,
+  from your own store accounts or your own disk. Game names, covers and logos belong to their owners: covers are loaded
+  from online stores and game databases while you use the app and are not part of MGT Launcher. MGT Launcher is not
+  affiliated with Apple, Microsoft, GOG, Epic Games, Amazon, Ubisoft, Rockstar Games, Electronic Arts, Blizzard
+  Entertainment or any game publisher.
+
+The parts below are open source, unless they say otherwise, and keep their own licences.
+Their licence texts are in licenses/ (and in the folders
+named below). The exact versions, where their source comes from, and which changes MGT Launcher made are listed in
+licenses/SOURCES.txt. The complete source of every GPL and LGPL part, with MGT Launcher's changes and build scripts, is
+in the source archive published with each release.
+
+Wine
+  LGPL-2.1-or-later. Wine 12.0-rc3 with MGT Launcher's patch series, built for Apple silicon. Many patches come from
+  Highball (https://github.com/gauthierpiarrette/highball-engine) and MetalSharp-Wine
+  (https://github.com/metalsharp/MetalSharp-Wine), two from athei/wine; a few are adapted from
+  MetalHorizon (https://github.com/alexandreunitypro/MetalHorizon-FH6-Mac-Launcher), which is GPL-3.0, so the Wine in
+  this app is distributed under GPL-3.0 as a whole. https://www.winehq.org
+  Built with it: FEX (MIT, https://github.com/FEX-Emu/FEX, with patches from Highball and MetalSharp), which runs the
+  games' x86 code; the Khronos Vulkan-Loader
+  (Apache-2.0); SDL2 (zlib); FreeType (FreeType Licence; portions of this software are copyright The FreeType Project,
+  https://freetype.org); GnuTLS (LGPL-2.1-or-later) with Nettle and GMP (each LGPL-3.0 or GPL-2.0) for secure
+  connections.
+
+Wine Mono
+  Wine's .NET runtime, the official arm64 package, unmodified. Its parts are under MIT, LGPL, MS-PL, zlib and other
+  licences (licenses/WineMono-COPYING.txt). https://github.com/wine-mono/wine-mono
+
+Wine Gecko
+  Wine's web page engine, the official x86 and x86_64 packages, unmodified. MPL-2.0 and others
+  (licenses/WineGecko-license.txt). https://gitlab.winehq.org/wine/wine-gecko
+
+GStreamer and video and audio decoders
+  From the official GStreamer macOS runtime, unmodified except for keeping only arm64 and signing again: GStreamer, its
+  plugins and GLib (LGPL-2.1-or-later), FFmpeg as an LGPL build (LGPL-2.1-or-later), libvpx (BSD-3-Clause), dav1d
+  (BSD-2-Clause) and others; decoders only, nothing GPL. Licence texts: wine/share/licenses/gstreamer. They are separate
+  libraries you can replace. Some of these formats may be covered by patents in some countries.
+  https://gstreamer.freedesktop.org
+
+[apple]
+D3DMetal and CrossArchitecture (Game Porting Toolkit 4.0, beta 4)
+  DirectX 11 and 12 on Metal, and a translator for x86 code, by Apple Inc. Not open source and not part of MGT Launcher's
+  GPL code: Apple's own files, unmodified and with Apple's signatures, under Apple's licence. It allows use for
+  developing, testing and evaluating video games, and passing the files on only for non-commercial purposes.
+  The licence and Apple's acknowledgements: licenses/Apple-GamePortingToolkit-*.rtf, and beside the files in
+  graphics/d3dmetal and translators/crossarchitecture. Apple does not support or endorse MGT Launcher.
+  https://developer.apple.com/games/game-porting-toolkit/
+  The files in graphics/d3dmetal/sizes, blocks, volumes and missing-query are MGT Launcher's own (GPL-3.0-or-later): each
+  is loaded only for a game that needs it.
+
+[/apple]
+MGT DXMT
+  LGPL-2.1-or-later. Direct3D 10 to 12 on Metal: DXMT (https://github.com/3Shain/dxmt) in Flake's version for the Alloy
+  Game Engine 3.1.1 (https://github.com/FlakeIdea/alloy), with MGT Launcher's patches. The ray tracing and other parts
+  of the patches are ported from Mullion (https://github.com/dttdrv/mullion, LGPL-2.1-or-later). Not made or endorsed by
+  their authors. Built with LLVM 15 (Apache-2.0 WITH LLVM-exception). licenses/MGT-DXMT-LICENSE.txt.
+
+WineMetalGL
+  LGPL-3.0-or-later. OpenGL 4.6 on Metal, built from https://github.com/metalsharp/WineMetalGL with small MGT
+  Launcher patches. licenses/WineMetalGL-*.
+
+MTLd3D
+  zlib. Direct3D 8 and 9 on Metal, built from https://github.com/athei/mtld3d with a small MGT Launcher patch.
+  licenses/MTLd3D-LICENSE.txt.
+
+KosmicKrisp and MGT Detroit
+  MIT. Mesa's Vulkan driver for Metal (https://docs.mesa3d.org/drivers/kosmickrisp.html), built for arm64 with small
+  MGT Launcher patches: KosmicKrisp for id Tech games, and MGT Detroit, a build of it for Detroit: Become Human.
+  licenses/KosmicKrisp-MIT.txt.
+
+MGT Kiln
+  MGT Launcher's own Vulkan driver on Metal for id Tech's Vulkan games (GPL-3.0-or-later), built on the Metal renderer
+  of DOOM Eternal Recomp by NightSightProductions (MIT, https://github.com/NightSightProductions/DOOM-Eternal-Recomp)
+  and one file of its Recomp-Framework (MIT), with SPIRV-Cross (Apache-2.0), the Vulkan headers (Apache-2.0 / MIT) and
+  NVIDIA's NVAPI headers (MIT). Its sharpening pass follows AMD FidelityFX RCAS (MIT). Licence texts beside the driver:
+  graphics/mgt-kiln/LICENSE-*.txt and graphics/mgt-kiln/nvext/LICENSE-NVAPI.txt.
+
+MGT Orbit
+  GPL-3.0 or later. MGT Kiln made for Kitten Space Agency, offered only for that game, with MGT Kiln's parts (above).
+  Its MetalFX and frame generation steps, and part of its add-on and shader fixes, come from the native Mac port of
+  Kitten Space Agency by renancamm (MIT, https://github.com/renancamm/ksa-macos-port). The add-on uses Harmony (MIT,
+  https://github.com/pardeike/Harmony). Licence texts beside the driver: graphics/mgt-orbit/LICENSE-*.txt and
+  graphics/mgt-orbit/addon/LICENSE-*.txt.
+
+Legendary
+  GPL-3.0. A separate helper program for Epic Games sign-in, library, install, launch and cloud saves.
+  https://github.com/derrod/legendary
+
+nile
+  GPL-3.0. A separate helper program for Amazon Games, run on the bundled Python. https://github.com/imLinguin/nile
+  Its libraries, unchanged: requests, urllib3, idna, certifi, charset-normalizer (MIT, Apache-2.0, BSD, MPL-2.0),
+  protobuf (BSD-3-Clause), pycryptodome (BSD-2-Clause and public domain), zstandard (BSD-3-Clause), json5 (Apache-2.0),
+  platformdirs (MIT); their licence files are inside each package in nile/site-packages.
+
+Xodus
+  GPL-3.0. Separate helper programs (xodus-cli, xodus-service) for Xbox sign-in, library, install and launch,
+  with four small patches, one adapted from MetalHorizon (GPL-3.0). https://github.com/icex/xodus
+
+cabextract
+  GPL-3.0. Unmodified, used by Winetricks to unpack Windows cabinet files. https://www.cabextract.org.uk
+
+Python
+  PSF License. The launcher's engine runs on Python 3.11 from python-build-standalone
+  (https://github.com/astral-sh/python-build-standalone), which includes Tcl/Tk (BSD-style licence).
+  licenses/Python-PSF-LICENSE.txt, licenses/Tcl-Tk-license.terms.txt.
+
+Downloaded when first needed, not part of the app
+  gogdl (GPL-3.0, https://github.com/Heroic-Games-Launcher/heroic-gogdl), for GOG installs and updates.
+  Winetricks (LGPL-2.1-or-later, https://github.com/Winetricks/winetricks), after you confirm.
+
+Windows runtimes
+  The makers' own redistributable installers, unchanged, run in new Windows setups for games, each under its maker's
+  licence terms: Microsoft Visual C++ 2005 to 2022, the DirectX End-User Runtime (June 2010; D3DX and D3DCompiler
+  only), OpenAL (Creative Labs) and NVIDIA PhysX System Software. The list is in redist/redist.json.
+
+Windows root certificates
+  Public root certificates from Microsoft's trusted root list that macOS no longer carries, added to each Windows
+  setup so that older programs can make secure connections.
+
+Store marks
+  The store icons come from Simple Icons (CC0, https://simpleicons.org); the marks stay their owners' trademarks.
+  licenses/StoreIcons.txt.
+
+Windows fonts are not included: Windows setups link to the fonts that come with macOS.

@@ -1,0 +1,10 @@
+--- a/src/render/rn_pipeline.h
++++ b/src/render/rn_pipeline.h
+@@ -17 +17 @@
+-#define RN_SETS 8
++#define RN_SETS 16
+--- a/src/render/rn_device.m
++++ b/src/render/rn_device.m
+@@ -171 +171 @@
+-    l->maxBoundDescriptorSets = 8;
++    l->maxBoundDescriptorSets = 16;

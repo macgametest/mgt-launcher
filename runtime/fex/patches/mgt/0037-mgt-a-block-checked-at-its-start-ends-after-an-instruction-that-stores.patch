@@ -1,0 +1,48 @@
+Subject: mgt: a block checked at its start ends after an instruction that stores
+
+MGT_FEX_SHARED_VIEWS=block checks the bytes of a block in a shared section view once, where the block starts. Code
+that stores into the instructions it runs next (through another view of the section) ran the old instructions; hardware
+runs the changed ones. A protected game's start does this all the time (hundreds of thousands of failed block checks
+in ten seconds) and did not get through.
+
+Such a block now ends after an instruction that stored to memory; the instructions after it start a block of their
+own, with its own check.
+
+---
+diff -ruN a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 21:24:18
++++ b/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 21:24:18
+@@ -792,6 +792,8 @@
+       uint64_t BlockInstructionsLength {};
+       // Highball HB_FEX_SMC_INLINE: the previous instruction wrote guest memory, so the rest of the block is checked
+       bool HbCheckAfterWrite = false;
++      // MGT (trial): the previous instruction of a block checked at its start stored to memory
++      bool MGTCheckAfterStore = false;
+       // That instruction made exactly one write
+       bool HbSingleWrite = false;
+       for (size_t i = 0; i < InstsInBlock; ++i) {
+@@ -849,6 +851,15 @@
+           }
+         }
+ 
++        // MGT (trial): a block of a shared section view that is checked once, where it starts (MGT_FEX_SHARED_VIEWS=block),
++        // ends after an instruction that stored to memory. The store may have rewritten the next instructions through
++        // another view of the section, and hardware runs the changed ones (a protector's code does this at its start);
++        // they start a block of their own, with its own check.
++        if (MGTCheckAfterStore && i != 0) {
++          Thread->OpDispatcher->ExitFunction(Thread->OpDispatcher->_InlineEntrypointOffset(GPRSize, InstAddress - GuestRIP));
++          break;
++        }
++
+         // Ends the current block with the given conditional jump: taken, the unit's entry is removed and the thread
+         // resumes at ResumeAddress through the dispatcher; not taken, the instructions go on in a new block.
+         auto EmitChangedExit = [&](auto InvalidateCodeCond, uint64_t ResumeAddress) {
+@@ -974,6 +985,8 @@
+           const uint64_t HbWritesBefore = Thread->OpDispatcher->GuestMemoryWrites;
+           std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
+           HbCheckAfterWrite = HbInlineUnit && Thread->OpDispatcher->GuestMemoryWrites != HbWritesBefore;
++          MGTCheckAfterStore = !HbInlineUnit && Block.CheckAtBlockStart && !Block.ForceFullSMCDetection &&
++                               Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL && Thread->OpDispatcher->GuestMemoryWrites != HbWritesBefore;
+           HbSingleWrite = Thread->OpDispatcher->GuestMemoryWrites == HbWritesBefore + 1;
+           if (Thread->OpDispatcher->HadDecodeFailure()) {
+             HadDispatchError = true;

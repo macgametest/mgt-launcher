@@ -1,0 +1,41 @@
+{
+  "id": "ninja-gaiden-4",
+  "name": "NINJA GAIDEN 4",
+  "order": 41,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9P0SQ1S72G4J"
+    }
+  ],
+  "exeNames": [
+    "NINJAGAIDEN4-WinGDK.exe"
+  ],
+  "defaultDriver": "d3dmetal",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, from the Xbox store, with DLSS.",
+  "shortNote": "Direct3D 12, with DLSS.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "MGT_DLL_LAYERS",
+      "value": "d3d12.dll=sizes",
+      "whenDriver": "d3dmetal"
+    },
+    {
+      "name": "MGT_VIDEO_IN_MEMORY",
+      "value": "1",
+      "whenDriver": "d3dmetal"
+    }
+  ],
+  "folderNames": [
+    "NINJA GAIDEN 4"
+  ],
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture"
+}

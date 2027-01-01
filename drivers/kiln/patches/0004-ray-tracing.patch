@@ -1,0 +1,185 @@
+Ray tracing in idtech-metal (round 15a), on DOOM Eternal Recomp's own (src/render/rn_rt.m, MIT).
+
+- rn_device.m: ray tracing is offered on an M3 or later, as upstream's rule (Apple9); IDM_RT=0 turns it off (until
+  MGT Kiln it needed IDM_RT=1).
+- rn_rt.m: each ray tracing pipeline has its own kernel, made from its stages when the game creates it (the driver's
+  rtprog.m and rtconv.cpp); upstream uses one kernel built ahead of time from every ray tracing shader of the game.
+  The modules are the driver's (IdmShader); the frame dump's notes and the capture flag are left out.
+
+diff --git a/src/render/rn_device.m b/src/render/rn_device.m
+index 2a0e76c..24e4196 100644
+--- a/src/render/rn_device.m
++++ b/src/render/rn_device.m
+@@ -88,7 +88,12 @@ bool rn_family(int n) {
+ // Ray tracing is offered to the engine from the M3 on (Apple9), unless RT_RN_NO_RT: the build inputs are the engine's
+ // row-major transforms and, on Metal 4, buffer addresses, which the M1 and M2 do not take (Metal Feature Set Tables).
+ // Without it the engine's own "ray tracing supported" flag stays off and its menu does not offer it.
+-bool rn_rt_enabled(void) { return false; }   // idtech-metal: no ray tracing yet
++// Kiln: offered from the M3 on, as upstream's; IDM_RT=0 turns it off (the game asks for it in its own settings)
++bool rn_rt_enabled(void) {
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("IDM_RT"); on = !(e && *e == '0') && rn_family(9); }
++    return on;
++}
+ void I_vulkan_1_dll_vkEnumerateDeviceExtensionProperties(CPU *c) {
+     if (A1) { RET(VK_ERROR_LAYER_NOT_PRESENT); return; }
+     static const char *all[64]; static uint32_t n;
+diff --git a/src/render/rn_rt.m b/src/render/rn_rt.m
+index 087e42b..a0e1365 100644
+--- a/src/render/rn_rt.m
++++ b/src/render/rn_rt.m
+@@ -20,9 +20,9 @@
+ #include "rn_pipeline.h"
+ #include "rn_mtl.h"
+ #include <string.h>
++#include "idm.h"   // idtech-metal: the shader modules, the pipeline's program (rtprog.m)
+ 
+ #define RT_MAGIC 0x52545049u   // 'RTPI': group handle word 0
+-static void rt_kernel_start(void);
+ 
+ // ---------------- buffer device addresses ----------------
+ // A buffer's device address is its MTLBuffer's gpuAddress (+ the VkBuffer's offset in a shared allocation). Every
+@@ -90,15 +90,15 @@ static uint64_t buffer_address(const VkBufferDeviceAddressInfo *info) {
+ typedef struct RnRtPipeline {
+     uint32_t magic;
+     uint32_t nstage, ngroup;
+-    RnShader **shader; uint32_t *stage;   // per stage: the module, VkShaderStageFlagBits
++    IdmShader **shader; uint32_t *stage;   // per stage: the module, VkShaderStageFlagBits
+     RnRtGroup *group;
+     uint32_t max_recursion;
+     void *layout;
++    void *prog;                            // idtech-metal: the pipeline's own kernel (rtprog.m)
+ } RnRtPipeline;
+ 
+ // vkCreateRayTracingPipelinesKHR(device, deferredOp, cache, count, infos, alloc, pipelines)
+ void I_vulkan_1_dll_vkCreateRayTracingPipelinesKHR(CPU *c) {
+-    { extern _Atomic int rn_capture_rt; rn_capture_rt = 1; }
+     uint32_t n = (uint32_t)A3;
+     const VkRayTracingPipelineCreateInfoKHR *ci = PTR(AN(4));
+     uint64_t *out = PTR(AN(6));
+@@ -109,7 +109,7 @@ void I_vulkan_1_dll_vkCreateRayTracingPipelinesKHR(CPU *c) {
+         rp->max_recursion = p->maxPipelineRayRecursionDepth; rp->layout = (void *)(uintptr_t)p->layout;
+         rp->shader = calloc(p->stageCount, sizeof *rp->shader); rp->stage = calloc(p->stageCount, sizeof *rp->stage);
+         for (uint32_t s = 0; s < p->stageCount; s++) {
+-            rp->shader[s] = (RnShader *)(uintptr_t)p->pStages[s].module; rp->stage[s] = p->pStages[s].stage;
++            rp->shader[s] = (IdmShader *)(uintptr_t)p->pStages[s].module; rp->stage[s] = p->pStages[s].stage;
+         }
+         rp->group = calloc(p->groupCount, sizeof *rp->group);
+         for (uint32_t g = 0; g < p->groupCount; g++) {
+@@ -124,9 +124,9 @@ void I_vulkan_1_dll_vkCreateRayTracingPipelinesKHR(CPU *c) {
+             RN_LOG("rt:   group %u type %u: general %016llx closest %016llx any %016llx\n", g, G->type, SH(G->general), SH(G->closest), SH(G->any));
+             #undef SH
+         }
++        rp->prog = idm_rt_program(p);   // converted and compiled meanwhile: traces wait for it
+         out[i] = RN_TOKEN(rp);
+     }
+-    rt_kernel_start();   // compiled meanwhile: ready by the first trace
+     RET(VK_SUCCESS);
+ }
+ // vkGetRayTracingShaderGroupHandlesKHR(device, pipeline, firstGroup, groupCount, dataSize, pData): 32 bytes a handle
+@@ -909,10 +909,6 @@ void I_vulkan_1_dll_vkCmdBindDescriptorSets(CPU *c) {
+ uint64_t rn_rt_set(void *enc, const RnShaderInfo *si, uint32_t s, RnSet *set);   // rn_draw.m
+ typedef struct RtCtx { uint64_t raygen, miss, miss_stride, hit, hit_stride; uint32_t size_x, size_y, size_z, ngroup; } RtCtx;   // rt.metal's
+ 
+-static int module_index(RnShader *s) {
+-    RnShaderInfo *si = s ? rn_shader_info(s->hash) : NULL;
+-    return si ? si->rt_index - 1 : -1;
+-}
+ // the pipeline's group table for rt.metal: per group {closest hit, any hit, general, 0} module indices, -1 none
+ static id<MTLBuffer> group_table(RnRtPipeline *rp) {
+     static NSMapTable *tables; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+@@ -922,7 +918,7 @@ static int module_index(RnShader *s) {
+     id<MTLBuffer> b = [tables objectForKey:(__bridge id)(void *)rp];
+     if (!b) {
+         int32_t *t = calloc(rp->ngroup ? rp->ngroup : 1, 16);
+-        #define MOD(i) ((i) < rp->nstage ? module_index(rp->shader[i]) : -1)
++        #define MOD(i) ((i) < rp->nstage ? idm_rt_module_of(rp->prog, i) : -1)
+         for (uint32_t g = 0; g < rp->ngroup; g++) {
+             RnRtGroup *G = &rp->group[g];
+             t[4 * g] = MOD(G->closest); t[4 * g + 1] = MOD(G->any); t[4 * g + 2] = MOD(G->general); t[4 * g + 3] = 0;
+@@ -936,33 +932,7 @@ static int module_index(RnShader *s) {
+     pthread_mutex_unlock(&mu);
+     return b;
+ }
+-// The ray tracing kernel (rt.metal's rt_main: the raygens, the intersection loop, one shared copy of the hit / miss
+-// shaders): a couple of seconds to compile, started when the engine creates its pipeline. nil until ready. (Visible
+-// function tables page-fault when called from a ray query kernel, so everything is in the one kernel.)
+-static void *rt_pso;   // id<MTLComputePipelineState>, retained once ready (published last)
+-static void rt_kernel_start(void) {
+-    static dispatch_once_t once;
+-    dispatch_once(&once, ^{
+-        id<MTLFunction> main = (__bridge_transfer id<MTLFunction>)rn_library_function("rt_main");
+-        int nmod = rn_rt_modules();
+-        if (!main || !nmod) { RN_LOG("rt: no rt_main in the shader library (make shaders)\n"); return; }
+-        MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
+-        pd.computeFunction = main;
+-        uint64_t t0 = rn_now();
+-        [dev() newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone
+-                                   completionHandler:^(id<MTLComputePipelineState> p, MTLComputePipelineReflection *r, NSError *e) {
+-            if (!p) { RN_LOG("rt: ray tracing kernel failed: %s\n", e.localizedDescription.UTF8String); return; }
+-            __atomic_store_n(&rt_pso, (void *)CFBridgingRetain(p), __ATOMIC_RELEASE);
+-            RN_LOG("rt: ray tracing kernel ready in %.1f s (%d modules)\n", (rn_now() - t0) / 1e9, nmod);
+-        }];
+-    });
+-}
+-static id<MTLComputePipelineState> rt_kernel(void) {
+-    rt_kernel_start();
+-    return (__bridge id<MTLComputePipelineState>)__atomic_load_n(&rt_pso, __ATOMIC_ACQUIRE);
+-}
+-
+-
++// idtech-metal: the kernel is the pipeline's own (rtprog.m: its stages, joined and compiled when it was made)
+ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
+     RnCmd *cmd = PTR(A0);
+     const VkStridedDeviceAddressRegionKHR *rg_ = PTR(A1), *ms_ = PTR(A2), *ht_ = PTR(A3);
+@@ -989,8 +959,8 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
+         }
+     }
+     pthread_mutex_unlock(&rt_mu);
+-    id<MTLComputePipelineState> pso = rt_kernel();
+-    int nmod = rn_rt_modules();
++    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)idm_rt_pso(rp->prog);
++    int nmod = (int)idm_rt_nmod(rp->prog);
+     if (!ready || !pso || !nmod) {
+         static int said; if (said++ < 5) RN_LOG("rt: trace skipped: %s\n", !ready ? "a bound acceleration structure holds no build yet" : "the ray tracing kernel is not ready");
+         return;
+@@ -1008,28 +978,9 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
+         uint8_t *cpu; uint64_t table = rn_ring_gpu((uint32_t)nmod * 64, &cpu);
+         memset(cpu, 0, (size_t)nmod * 64);
+         uint64_t *slots = (uint64_t *)cpu;
+-        bool *done = calloc((size_t)nmod, 1);
+-        for (uint32_t i = 0; i < rp->nstage; i++) {
+-            RnShaderInfo *si = rp->shader[i] ? rn_shader_info(rp->shader[i]->hash) : NULL;
+-            if (!si || !si->rt_index || (int)si->rt_index > nmod || done[si->rt_index - 1]) continue;
+-            done[si->rt_index - 1] = true;
+-            for (uint32_t s = 0; s < 7; s++)   // (set 7 is the record: the kernel passes its address)
+-                slots[(si->rt_index - 1) * 8 + s] = rn_rt_set((__bridge void *)e, si, s, cmd->rt_sets[s]);
+-        }
+-        free(done);
+-        if (rn_dbg_capturing()) {   // debugging (RT_RN_DUMP_FRAME): the images the trace writes
+-            extern void rn_dbg_compute_wrote(RnCmd *, void *);
+-            for (uint32_t i = 0; i < rp->nstage; i++) {
+-                RnShaderInfo *si = rp->shader[i] ? rn_shader_info(rp->shader[i]->hash) : NULL;
+-                for (uint32_t f = 0; si && f < si->nfield; f++) {
+-                    const RnField *fl = &si->field[f];
+-                    RnSet *set = fl->set < 8 ? cmd->rt_sets[fl->set] : NULL;
+-                    if (fl->kind != 'w' || !set) continue;
+-                    uint32_t slot = rn_slot_of(set->layout, fl->binding, 0, set->nslot);
+-                    RnImageView *v = slot == UINT32_MAX ? NULL : set->slot[slot].obj;
+-                    if (v && v->tex) rn_dbg_compute_wrote(cmd, v->tex);
+-                }
+-            }
++        for (uint32_t k = 0; k < (uint32_t)nmod; k++) {   // (set 7 is the record: the kernel passes its address)
++            const RnShaderInfo *si = idm_rt_info(rp->prog, k);
++            for (uint32_t s = 0; si && s < 7; s++) slots[k * 8 + s] = rn_rt_set((__bridge void *)e, si, s, cmd->rt_sets[s]);
+         }
+         id<MTLBuffer> ring = (__bridge id<MTLBuffer>)rn_ring_buffer();
+         RtCtx ctx = {rg->deviceAddress, ms ? ms->deviceAddress : 0, ms ? ms->stride : 0, ht ? ht->deviceAddress : 0, ht ? ht->stride : 0, w, h, d, rp->ngroup};
+@@ -1040,7 +991,6 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
+         rn_resident_commit();
+         NSUInteger tw = MIN(pso.threadExecutionWidth, 8), th = MAX(1, MIN(pso.maxTotalThreadsPerThreadgroup / tw, 8));
+         [e dispatchThreads:MTLSizeMake(w, h, d) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
+-        if (rn_dbg_capturing()) rn_enc_end(cmd);   // (its outputs dumped on their own)
+     }
+     static uint64_t traces;
+     if (traces++ % 6000 == 0) RN_LOG("rt: %llu traces, this one %ux%ux%u\n", (unsigned long long)traces, w, h, d);

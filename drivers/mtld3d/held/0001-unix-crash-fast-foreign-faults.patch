@@ -1,0 +1,141 @@
+diff --git a/unix/unix/src/crash.rs b/unix/unix/src/crash.rs
+index c739f8b..9659a35 100644
+--- a/unix/unix/src/crash.rs
++++ b/unix/unix/src/crash.rs
+@@ -84,7 +84,7 @@ use core::{
+     ffi::{c_int, c_void},
+     mem, ptr,
+ };
+-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ 
+ use mtld3d_core::crash_report::{
+     FaultSite, MACHO_HEADER_LEN, fault_site, macho_commands_len, macho_segments,
+@@ -203,6 +203,7 @@ pub fn install() {
+     }
+ 
+     resolve_wine_current_teb();
++    fast_faults_init();
+ 
+     install_signal_handler(libc::SIGSEGV);
+     install_signal_handler(libc::SIGBUS);
+@@ -292,7 +293,75 @@ fn wine_serves_this_thread() -> bool {
+ /// our crumb dump, which is the price of staying out of the emulator's way.
+ fn fault_is_ours(ctx: *mut c_void) -> bool {
+     let pc = fault_pc(ctx);
+-    pc != 0 && dladdr_is_ours(pc)
++    if pc == 0 {
++        return false;
++    }
++    if FAST_FAULTS.load(Ordering::Relaxed) {
++        // Same answer as `dladdr_is_ours`: the only unix image whose file name
++        // starts with `mtld3d` is this one, and `dladdr` places a PC in an
++        // image by its segments, which is the span read at install.
++        let lo = OUR_START.load(Ordering::Relaxed);
++        return pc >= lo && pc < OUR_END.load(Ordering::Relaxed);
++    }
++    dladdr_is_ours(pc)
++}
++
++/// MGT (mgt-wine patches/mtld3d-next/0001): `MGT_MTLD3D_FAST_FAULTS=1` takes the
++/// two `dladdr` calls off the path of every fault that is not ours.
++///
++/// Under an x86 emulator on arm64 most faults are the emulator's own, taken in
++/// code it generated, which no image holds: `dladdr` walks every loaded image
++/// for each and finds none. With the switch the ownership test is a compare with
++/// our image's span, and the foreign-fault report skips `dladdr` once its
++/// budget is spent or for a page already found in no image. Off: upstream's path.
++static FAST_FAULTS: AtomicBool = AtomicBool::new(false);
++/// Our image's span in memory, read from our Mach-O header at install.
++static OUR_START: AtomicU64 = AtomicU64::new(0);
++static OUR_END: AtomicU64 = AtomicU64::new(0);
++/// Pages (16 KiB) of PCs `dladdr` placed in no image, direct-mapped; 0 is empty.
++/// A hit only skips an informational report, never decides where a fault goes.
++static NO_IMAGE_PAGES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
++
++fn fast_faults_init() {
++    if std::env::var_os("MGT_MTLD3D_FAST_FAULTS").is_none_or(|v| v != "1") {
++        return;
++    }
++    let here = fast_faults_init as *const () as usize as u64;
++    let Some(info) = dladdr_info(here) else {
++        return;
++    };
++    let base = info.dli_fbase.cast::<u8>().cast_const();
++    if base.is_null() {
++        return;
++    }
++    // SAFETY: `dli_fbase` is our own loaded Mach-O header, readable for the header.
++    let header = unsafe { core::slice::from_raw_parts(base, MACHO_HEADER_LEN) };
++    let Some(len) = macho_commands_len(header) else {
++        return;
++    };
++    // SAFETY: the load commands follow the header in the same mapped segment.
++    let image = unsafe { core::slice::from_raw_parts(base, len) };
++    let (mut lo, mut hi) = (u64::MAX, 0u64);
++    for segment in macho_segments(image, base as usize as u64) {
++        if segment.size() == 0 {
++            continue;
++        }
++        lo = lo.min(segment.start());
++        hi = hi.max(segment.start().saturating_add(segment.size()));
++    }
++    // Fails closed: without a span that holds this very function, keep upstream's path.
++    if lo >= hi || here < lo || here >= hi {
++        return;
++    }
++    OUR_START.store(lo, Ordering::Relaxed);
++    OUR_END.store(hi, Ordering::Relaxed);
++    FAST_FAULTS.store(true, Ordering::Release);
++}
++
++/// The cache slot and tag of the 16 KiB page `pc` lies in (the tag is never 0).
++const fn no_image_slot(pc: u64) -> (usize, u64) {
++    let page = pc >> 14;
++    ((page % 64) as usize, page | 1 << 63)
+ }
+ 
+ /// Hand a signal back to whoever owned it before us.
+@@ -574,7 +643,19 @@ fn report_foreign_fault(signo: c_int, ctx: *mut c_void, terminal: bool) {
+     static REPORTS: AtomicU32 = AtomicU32::new(0);
+ 
+     let pc = fault_pc(ctx);
++    let fast = FAST_FAULTS.load(Ordering::Relaxed);
++    let (slot, page) = no_image_slot(pc);
++    if fast
++        && !terminal
++        && (REPORTS.load(Ordering::Relaxed) >= FOREIGN_REPORT_LIMIT
++            || NO_IMAGE_PAGES[slot].load(Ordering::Relaxed) == page)
++    {
++        return;
++    }
+     let Some(info) = dladdr_info(pc) else {
++        if fast {
++            NO_IMAGE_PAGES[slot].store(page, Ordering::Relaxed);
++        }
+         return;
+     };
+     if REPORTS.fetch_add(1, Ordering::AcqRel) >= FOREIGN_REPORT_LIMIT && !terminal {
+diff --git a/windows/core/src/crash_report.rs b/windows/core/src/crash_report.rs
+index d94287d..933a752 100644
+--- a/windows/core/src/crash_report.rs
++++ b/windows/core/src/crash_report.rs
+@@ -160,6 +160,18 @@ impl ImageSegment {
+         }
+     }
+ 
++    /// Where the segment starts, slide applied.
++    #[must_use]
++    pub const fn start(&self) -> u64 {
++        self.start
++    }
++
++    /// The segment's size in memory.
++    #[must_use]
++    pub const fn size(&self) -> u64 {
++        self.size
++    }
++
+     /// True when `addr` lies in the segment.
+     const fn contains(&self, addr: u64) -> bool {
+         addr >= self.start && addr - self.start < self.size

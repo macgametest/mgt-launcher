@@ -1,0 +1,28 @@
+From 17b8274932904e98d6372e66d9eb92e8a993d48c Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:27 +0300
+Subject: [PATCH 17/80] main Wine
+ 1021-ms0023-shell32-Pre-create-KFDF_PRECREATE-known-folders
+
+Carried unchanged from our earlier Wine series, patch 1021-ms0023-shell32-Pre-create-KFDF_PRECREATE-known-folders.patch.
+---
+ dlls/shell32/shellpath.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/dlls/shell32/shellpath.c b/dlls/shell32/shellpath.c
+index ccc44d09..bb8dbbb5 100644
+--- a/dlls/shell32/shellpath.c
++++ b/dlls/shell32/shellpath.c
+@@ -3635,6 +3635,9 @@ HRESULT WINAPI SHGetKnownFolderPath(REFKNOWNFOLDERID rfid, DWORD flags, HANDLE t
+     }
+ 
+     folder |= flags & CSIDL_FLAG_MASK;
++    /* MetalSharp-Internal: launcher-compat/rockstar-precreate-known-folders-v1. */
++    if (CSIDL_Data[folder & CSIDL_FOLDER_MASK].flags & KFDF_PRECREATE)
++        folder |= CSIDL_FLAG_CREATE;
+     shgfp_flags = flags & KF_FLAG_DEFAULT_PATH ? SHGFP_TYPE_DEFAULT : SHGFP_TYPE_CURRENT;
+ 
+     hr = SHGetFolderPathAndSubDirW( 0, folder, token, shgfp_flags, NULL, pathW );
+-- 
+2.54.0 (Apple Git-157)
+

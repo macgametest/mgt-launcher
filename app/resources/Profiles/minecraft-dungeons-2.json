@@ -1,0 +1,30 @@
+{
+  "id": "minecraft-dungeons-2",
+  "name": "Minecraft Dungeons II",
+  "order": 69,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9P5786PJB9RP"
+    }
+  ],
+  "exeNames": [
+    "Dungeons.exe"
+  ],
+  "programs": [],
+  "folderNames": [
+    "Minecraft Dungeons II"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-amd",
+  "nvidiaDLSS": false,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, from the Xbox store. With the High-end AMD PC; the game has no DLSS.",
+  "shortNote": "Direct3D 12. The game has no DLSS.",
+  "checkedByDefault": false
+}

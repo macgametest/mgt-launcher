@@ -1,0 +1,1857 @@
+diff -ruN a/src/cmd.m b/src/cmd.m
+--- a/src/cmd.m	2026-12-25 21:28:14
++++ b/src/cmd.m	2026-12-25 21:28:15
+@@ -223,7 +223,7 @@
+         if (a.texture && (a.loadAction == MTLLoadActionClear || a.resolveTexture)) return true;
+     }
+     return (rp.depthAttachment.texture && (rp.depthAttachment.loadAction == MTLLoadActionClear || rp.depthAttachment.resolveTexture)) ||
+-           (rp.stencilAttachment.texture && rp.stencilAttachment.loadAction == MTLLoadActionClear);
++           (rp.stencilAttachment.texture && (rp.stencilAttachment.loadAction == MTLLoadActionClear || rp.stencilAttachment.resolveTexture));
+ }
+ static bool idm_count_seen;   // a count draw has been made: render encoders give their store actions at their end
+ // The open render encoder's store actions: the pass's own (end), or every attachment stored (a split)
+@@ -518,7 +518,7 @@
+ // recording is dropped. No mark and no other command buffer can free them. A buffer is added when none is free; from
+ // four on, a recording first waits up to a second for the GPU to give pieces back. IDM_CMD_ARGS=0: the ring, as before.
+ // (Ray tracing's tables come from the renderer's own code without a command buffer: still the ring.)
+-#define ARG_PIECE (64u << 10)
++#define ARG_PIECE (256u << 10)
+ #define ARG_SLAB (64u << 20)
+ #define ARG_SLABS 16
+ #define ARG_SOFT 4
+@@ -676,16 +676,20 @@
+     if (off + len > b->size) rn_wr_past(kind, off, len, b->size, si->hash);
+     if (rn_wr_on) rn_wr_note(kind, addr, len, si->hash);
+ }
++static __thread const uint32_t (*rt_dyn_now)[16];   // the traced command buffer's dynamic offsets (idm_CmdTraceRaysKHR); NULL: no trace
++bool rn_accel_built(void *accel); uint64_t rn_rt_empty_tlas(void);   // rn_rt.m (renderer patch 0003)
+ static uint64_t buffer_address(const RnSlot *s, Uses *u, bool write, uint64_t dyn) {
+     if (s->type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {   // an argument buffer holds its resource ID (rn_draw.m's)
++        if (rt_dyn_now && !rn_accel_built(s->obj)) return rn_rt_empty_tlas();   // (tracing one not built hangs the GPU)
+         void *m = NULL; uint64_t rid = rn_accel_rid(s->obj, &m);
+         if (u && m) use(u, (__bridge id<MTLResource>)m, false);
+         return rid;
+     }
+     RnBuffer *b = s->obj;
+-    if (!b || !b->mtl) return 0;
+-    id<MTLBuffer> __unsafe_unretained m = (__bridge id<MTLBuffer>)b->mtl;
+-    if (b->gpu_of != b->mtl) { b->gpu = m.gpuAddress; b->gpu_of = b->mtl; }
++    void *mt = b ? __atomic_load_n(&b->mtl, __ATOMIC_ACQUIRE) : NULL;   // NULL: destroyed (icd.m, buf_retire)
++    if (!mt) return 0;
++    id<MTLBuffer> __unsafe_unretained m = (__bridge id<MTLBuffer>)mt;
++    if (b->gpu_of != mt) { b->gpu = m.gpuAddress; b->gpu_of = mt; }
+     if (u) use(u, m, write);
+     return b->gpu + b->offset + s->offset + dyn;
+ }
+@@ -1116,13 +1120,29 @@
+                         uint64_t at, uint32_t index) {
+     rn_bind_buffer((__bridge void *)e, tabs, stage, b, at, index);   // (Metal 4: the task and mesh stages have tables 3 and 4)
+ }
++// bound with a dynamic offset other than 0: the shared copy of a large set cannot hold it
++static bool set_moved(const RnShaderInfo *si, uint32_t s, const RnSet *set, const uint32_t *dyn) {
++    const RnSetLayout *l = set->layout;
++    for (uint32_t f = 0; l && f < si->nfield; f++) {
++        const RnField *fl = &si->field[f];
++        if (fl->set != s || (fl->kind != 'b' && fl->kind != 'B')) continue;
++        for (uint32_t i = 0; i < l->nbind; i++) if (l->bind[i].binding == fl->binding && is_dynamic(l->bind[i].descriptorType)) {
++            uint32_t d = dyn_index(l, fl->binding, 0);
++            for (uint32_t k = 0; k < l->bind[i].descriptorCount && d + k < 16; k++) if (dyn[d + k]) {
++                IDM_ONCE(4, "a large set (%u bytes) is written for each bind: a moving buffer is still in it (shader %016llx)\n", si->set_size[s], (unsigned long long)si->hash);
++                return true;
++            }
++        }
++    }
++    return false;
++}
+ static void bind_sets(IdmCmd *ic, id<MTL4CommandEncoder> __unsafe_unretained e, void **tabs, const RnShaderInfo *si, int stage, RnSet **sets,
+                       uint32_t (*dyn)[16], Uses *u) {
+     for (uint32_t s = 0; s < RN_SETS; s++) {
+         if (si->set_index[s] < 0 || !si->set_size[s]) continue;
+-        RnSet *set = sets[s];
++        RnSet *set = sets[IDM_REAL_SET(s)]; const uint32_t *d = dyn[IDM_REAL_SET(s)];
+         id<MTLBuffer> __unsafe_unretained buf; uint64_t at = 0;
+-        if (set && si->set_size[s] > BIG_SET) {
++        if (set && si->set_size[s] > BIG_SET && !set_moved(si, s, set, d)) {
+             uint32_t idx;
+             buf = (__bridge id<MTLBuffer>)big_set(si, s, set, &idx);
+             table_used(ic, set, set_sig(si, s), idx);
+@@ -1138,8 +1158,8 @@
+             if (!set || si->set_gaps[s] == 2) memset(cpu, 0, si->set_size[s]);
+             if (set) {
+                 uint64_t version = __atomic_load_n(&set->version, __ATOMIC_ACQUIRE);   // (read first: a write during encoding counts as late)
+-                encode_set(cpu, gpu, si, s, set, u, dyn[s]);
+-                late_note(ic, set, version, si, s, cpu, gpu, dyn[s]);
++                encode_set(cpu, gpu, si, s, set, u, d);
++                late_note(ic, set, version, si, s, cpu, gpu, d);
+             } else encode_set(cpu, gpu, si, s, NULL, NULL, NULL);
+             if (u && !own && buf != ring) use(u, buf, false);   // an overflow buffer is declared like any other resource
+         }
+@@ -1178,7 +1198,9 @@
+         if (ic->closed) { rn_cb_drop(ic->closed); ic->closed = NULL; }
+     }
+ }
+-static void cmd_free(IdmCmd *ic) { cmd_drop(ic); free(ic->late); free(ic->chain); free(ic->clamp); free(ic); }
++void idm_sec_free(void *);   // secondary.m
++static void tess_mem_free(void *m);
++static void cmd_free(IdmCmd *ic) { cmd_drop(ic); idm_sec_free(ic->sec); free(ic->late); free(ic->chain); free(ic->clamp); tess_mem_free(ic->tess); free(ic); }
+ void VKAPI_CALL idm_DestroyCommandPool(VkDevice d, VkCommandPool pool, const VkAllocationCallbacks *a) {
+     (void)d; (void)a;
+     IdmCmdPool *p = (IdmCmdPool *)pool;
+@@ -1198,7 +1220,6 @@
+ VkResult VKAPI_CALL idm_AllocateCommandBuffers(VkDevice d, const VkCommandBufferAllocateInfo *ai, VkCommandBuffer *out) {
+     (void)d;
+     IdmCmdPool *p = (IdmCmdPool *)ai->commandPool;
+-    if (ai->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) IDM_ONCE(4, "secondary command buffers are not supported\n");
+     for (uint32_t i = 0; i < ai->commandBufferCount; i++) {
+         IdmCmd *c = calloc(1, sizeof *c);
+         c->rn.magic = IDM_MAGIC; c->rn.level = ai->level; c->rn.prof = -1;
+@@ -1252,9 +1273,6 @@
+     return VK_SUCCESS;
+ }
+ VkResult VKAPI_CALL idm_ResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags f) { (void)f; VKCMD(cb); cmd_drop(ic); return VK_SUCCESS; }
+-void VKAPI_CALL idm_CmdExecuteCommands(VkCommandBuffer cb, uint32_t n, const VkCommandBuffer *cbs) {
+-    (void)cb; (void)n; (void)cbs; IDM_ONCE(4, "vkCmdExecuteCommands: secondary command buffers are not supported\n");
+-}
+ 
+ // ---------------- bound state ----------------
+ void VKAPI_CALL idm_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+@@ -1266,12 +1284,15 @@
+ void VKAPI_CALL idm_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t first, uint32_t n,
+                                           const VkDescriptorSet *sets, uint32_t ndyn, const uint32_t *dyn) {
+     VKCMD(cb);
+-    if (bp == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {   // rn_rt.m reads them at the trace (no dynamic offsets, as upstream)
+-        for (uint32_t i = 0; i < n && first + i < RN_SETS; i++) cmd->rt_sets[first + i] = (void *)sets[i];
+-        if (ndyn) IDM_ONCE(4, "rt: %u dynamic offsets on the ray tracing bind point (left out)\n", ndyn);
++    IdmPipelineLayout *l = (IdmPipelineLayout *)layout;
++    if (bp == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {   // rn_rt.m reads the sets at the trace, rn_rt_set the offsets (KSA's cockpit)
++        for (uint32_t i = 0, used = 0; i < n && first + i < 8; i++) {
++            uint32_t s = first + i, k = l && s < l->nset ? l->ndyn[s] : 0;
++            cmd->rt_sets[s] = (void *)sets[i];
++            for (uint32_t j = 0; j < k && used < ndyn; j++, used++) if (j < 16) ic->rt_dyn[s][j] = dyn[used];
++        }
+         return;
+     }
+-    IdmPipelineLayout *l = (IdmPipelineLayout *)layout;
+     RnSet **to = bp == VK_PIPELINE_BIND_POINT_COMPUTE ? ic->comp_sets : ic->gfx_sets;
+     uint32_t (*to_dyn)[16] = bp == VK_PIPELINE_BIND_POINT_COMPUTE ? ic->comp_dyn : ic->gfx_dyn;
+     uint32_t used = 0;
+@@ -1413,6 +1434,22 @@
+                 if (a < ncv) rp.stencilAttachment.clearStencil = cv[a].depthStencil.stencil;
+                 if (part && ad->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) clear_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+             }
++            uint32_t zr = pass->zres - 1;
++            if (pass->zres && zr < fb->n && fb->view[zr] && fb->view[zr]->tex && t.sampleCount > 1) {   // KSA: its clouds, sea and transparencies read the resolved depth
++                id<MTLTexture> rt = RN_OBJ(id<MTLTexture>, fb->view[zr]->tex);
++                if (rn_wr_on) rn_wr_image(9, fb->view[zr]->image);
++                if (pass->zmode && rp.depthAttachment.texture) {
++                    rp.depthAttachment.resolveTexture = rt;
++                    rp.depthAttachment.depthResolveFilter = pass->zmode == VK_RESOLVE_MODE_MIN_BIT ? MTLMultisampleDepthResolveFilterMin :
++                                                            pass->zmode == VK_RESOLVE_MODE_MAX_BIT ? MTLMultisampleDepthResolveFilterMax : MTLMultisampleDepthResolveFilterSample0;
++                    rp.depthAttachment.storeAction = store_of(part ? VK_ATTACHMENT_STORE_OP_STORE : ad->storeOp, true);
++                }
++                if (pass->smode && rp.stencilAttachment.texture && idm_has_stencil(rt.pixelFormat)) {
++                    rp.stencilAttachment.resolveTexture = rt;   // (sample 0)
++                    rp.stencilAttachment.storeAction = store_of(part ? VK_ATTACHMENT_STORE_OP_STORE : ad->stencilStoreOp, true);
++                }
++                IDM_ONCE(4, "depth resolve: %lux%lu, format %lu, depth mode %u, stencil mode %u\n", (unsigned long)t.width, (unsigned long)t.height, (unsigned long)rt.pixelFormat, pass->zmode, pass->smode);
++            }
+             if (clear_aspects && a < ncv) clr[nclr++] = (VkClearAttachment){clear_aspects, 0, cv[a]};
+             samples = (uint32_t)t.sampleCount; used++;
+         }
+@@ -1501,6 +1538,11 @@
+                 p->att[k].stencilStoreOp = fl & VK_RENDERING_SUSPENDING_BIT ? VK_ATTACHMENT_STORE_OP_STORE : sa->storeOp;
+                 cv[k].depthStencil.stencil = sa->clearValue.depthStencil.stencil;
+             }
++            bool dr = da && da->resolveMode != VK_RESOLVE_MODE_NONE && da->resolveImageView, sr = sa && sa->resolveMode != VK_RESOLVE_MODE_NONE && sa->resolveImageView;
++            if (dr || sr) {
++                uint32_t zr = dyn_att(ic, (RnImageView *)(dr ? da : sa)->resolveImageView, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, 0, NULL, cv);
++                if (zr != VK_ATTACHMENT_UNUSED) { p->zres = zr + 1; p->zmode = dr ? da->resolveMode : 0; p->smode = sr && (!dr || sa->resolveImageView == da->resolveImageView) ? sa->resolveMode : 0; }
++            }
+         }
+     }
+     if (!p->samples) p->samples = 1;
+@@ -1659,13 +1701,13 @@
+     const RnShaderInfo *si = ip->rn.stage[RN_COMP];
+     for (uint32_t f = 0; si && f < si->nfield; f++) {
+         const RnField *fl = &si->field[f];
+-        if (fl->kind != 'B' || fl->set >= RN_SETS || !ic->comp_sets[fl->set]) continue;
+-        RnSet *set = ic->comp_sets[fl->set];
++        if (fl->kind != 'B' || fl->set >= RN_SETS || !ic->comp_sets[IDM_REAL_SET(fl->set)]) continue;
++        RnSet *set = ic->comp_sets[IDM_REAL_SET(fl->set)];
+         uint32_t base = rn_slot_of(set->layout, fl->binding, 0, set->nslot);
+         if (base == UINT32_MAX) continue;
+         const RnSlot *sl = &set->slot[base];
+         uint32_t di = is_dynamic(sl->type) ? dyn_index(set->layout, fl->binding, 0) : UINT32_MAX;
+-        uint64_t off = sl->offset + (di < 16 ? ic->comp_dyn[fl->set][di] : 0);
++        uint64_t off = sl->offset + (di < 16 ? ic->comp_dyn[IDM_REAL_SET(fl->set)][di] : 0);
+         RnBuffer *b = sl->obj;
+         if (!b) continue;
+         uint64_t len = sl->range == VK_WHOLE_SIZE ? b->size - MIN(off, b->size) : sl->range;
+@@ -1882,23 +1924,36 @@
+     *b = RN_OBJ(id<MTLBuffer>, ic->ib->mtl); *off = ic->ib->offset + ic->ib_off;
+     return true;
+ }
++#include "tess_cmd.h"
+ void VKAPI_CALL idm_CmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t inst, uint32_t first, uint32_t first_inst) {
+     VKCMD(cb);
+     if (!vc || !inst) return;
++    if (tess_direct(ic, false, vc, inst, first, first_inst, 0)) return;
+     @autoreleasepool {
+         id<MTL4RenderCommandEncoder> e = draw_prepare(ic, false, false);
+         if (e && idm_drawlog_active) idm_drawlog_draw(ic, 'D', vc, inst, first, 0, first_inst);
++        if (e && ic->gfx->fan) {   // Metal has no fans: triangles (k + 1, k + 2, 0) from an index list
++            uint32_t nt = vc < 3 ? 0 : vc - 2; if (!nt) return;
++            if (nt * 12ull > ARG_PIECE) { IDM_ONCE(4, "a triangle fan of %u corners is too large (not drawn)\n", vc); return; }
++            uint8_t *cpu; id<MTLBuffer> __unsafe_unretained ib; bool own; uint64_t at = cmd_arg_alloc(ic, nt * 12, &cpu, &ib, &own);
++            for (uint32_t k = 0; k < nt; k++) { uint32_t *x = (uint32_t *)cpu + 3 * k; x[0] = k + 1; x[1] = k + 2; x[2] = 0; }
++            [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:nt * 3 indexType:MTLIndexTypeUInt32 indexBuffer:ib.gpuAddress + at indexBufferLength:nt * 12
++                       instanceCount:inst baseVertex:first baseInstance:first_inst];
++            return;
++        }
+         if (e) [e drawPrimitives:(MTLPrimitiveType)ic->gfx->rn.prim vertexStart:first vertexCount:vc instanceCount:inst baseInstance:first_inst];
+     }
+ }
+ void VKAPI_CALL idm_CmdDrawIndexed(VkCommandBuffer cb, uint32_t count, uint32_t inst, uint32_t first, int32_t vo, uint32_t first_inst) {
+     VKCMD(cb);
+     if (!count || !inst) return;
++    if (tess_direct(ic, true, count, inst, first, (uint32_t)vo, first_inst)) return;
+     @autoreleasepool {
+         id<MTLBuffer> __unsafe_unretained ib; uint64_t off;
+         if (!index_buffer(ic, &ib, &off)) return;
+         id<MTL4RenderCommandEncoder> e = draw_prepare(ic, false, false);
+         if (!e) return;
++        if (ic->gfx->fan) IDM_ONCE(4, "an indexed triangle fan (drawn as a list)\n");
+         if (idm_drawlog_active) idm_drawlog_draw(ic, 'I', count, inst, first, vo, first_inst);
+         uint32_t isz = ic->ib32 ? 4 : 2;
+         uint64_t start = off + (uint64_t)first * isz;
+@@ -1911,6 +1966,7 @@
+     if (idm_drawlog_active) idm_drawlog_note(ic, "DrawIndirect %s buf=%p+%llu n=%u", ic->gfx ? ic->gfx->rn.name : "-", (void *)buf, (unsigned long long)off, n);
+     RnBuffer *b = (RnBuffer *)buf;
+     if (!n || !b || !b->mtl) return;
++    if (tess_indirect(ic, false, b, off, n, stride)) return;
+     @autoreleasepool {
+         id<MTL4RenderCommandEncoder> e = draw_prepare(ic, false, true);
+         if (!e) return;
+@@ -2084,6 +2140,7 @@
+     if (idm_drawlog_active) idm_drawlog_note(ic, "DrawIndexedIndirect %s buf=%p+%llu n=%u", ic->gfx ? ic->gfx->rn.name : "-", (void *)buf, (unsigned long long)off, n);
+     RnBuffer *b = (RnBuffer *)buf;
+     if (!n || !b || !b->mtl) return;
++    if (tess_indirect(ic, true, b, off, n, stride)) return;
+     @autoreleasepool {
+         id<MTLBuffer> __unsafe_unretained ib; uint64_t ioff;
+         if (!index_buffer(ic, &ib, &ioff)) return;
+@@ -2972,7 +3029,11 @@
+     *tg = MTLSizeMake(MAX(si->wg[0], 1u), MAX(si->wg[1], 1u), MAX(si->wg[2], 1u));
+     idm_prof_name(cmd, ip->rn.name);
+     idm_hw_work(cmd->mtl, ip->rn.name, ind != NULL);
+-    if (idm_dump_capturing()) idm_dump_note(ic, ip->rn.name);
++    if (idm_dump_capturing()) {
++        idm_dump_note(ic, ip->rn.name);
++        const RnShaderInfo *stages[2] = {si, NULL};
++        idm_dump_sets(ip->rn.name, stages, ic->comp_sets);
++    }
+     if (idm_detail) [e insertDebugSignpost:[NSString stringWithFormat:@"dispatch %s", ip->rn.name ?: "?"]];   // named if the GPU kills it
+     if (idm_detail && nwbuf) watch_dispatch(ic, ip);
+     if (idm_strict() & 1) rn_enc_barrier(cmd->enc, RN_ENC_COMPUTE);
+@@ -3226,6 +3287,10 @@
+             "vertex VO idm_quad_vs(uint i [[vertex_id]], constant float4 &r [[buffer(0)]], constant float &z [[buffer(1)]]) {\n"
+             "  float2 t = float2((i << 1) & 2, i & 2); VO o; o.p = float4(t * float2(2, -2) + float2(-1, 1), z, 1);\n"
+             "  o.uv = mix(r.xy, r.zw, t); return o; }\n"
++            "fragment float4 idm_blit3_fs(VO i [[stage_in]], texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float &w [[buffer(0)]]) {\n"
++            "  return t.sample(s, float3(i.uv, w), level(0)); }\n"
++            "struct DO { float d [[depth(any)]]; };\n"
++            "fragment DO idm_blitd_fs(VO i [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { DO o; o.d = t.sample(s, i.uv, level(0)); return o; }\n"
+             "fragment float4 idm_blit_fs(VO i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+             "  return t.sample(s, i.uv, level(0)); }\n";
+         NSError *err = nil;
+@@ -3234,19 +3299,19 @@
+     });
+     return lib;
+ }
+-static id<MTLRenderPipelineState> blit_pipeline(MTLPixelFormat pf) {
++static id<MTLRenderPipelineState> blit_pipeline(MTLPixelFormat pf, int kind) {   // kind: 0 2D, 1 from a 3D image, 2 depth
+     static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *cache; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+     pthread_mutex_lock(&mu);
+     if (!cache) cache = [NSMutableDictionary new];
+-    id<MTLRenderPipelineState> ps = cache[@(pf)];
++    id<MTLRenderPipelineState> ps = cache[@(pf * 4 + kind)];
+     if (!ps) {
+         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+         d.vertexFunction = [own_library() newFunctionWithName:@"idm_quad_vs"];
+-        d.fragmentFunction = [own_library() newFunctionWithName:@"idm_blit_fs"];
+-        d.colorAttachments[0].pixelFormat = pf;
++        d.fragmentFunction = [own_library() newFunctionWithName:kind == 2 ? @"idm_blitd_fs" : kind ? @"idm_blit3_fs" : @"idm_blit_fs"];
++        if (kind == 2) { d.depthAttachmentPixelFormat = pf; if (pf == MTLPixelFormatDepth32Float_Stencil8) d.stencilAttachmentPixelFormat = pf; } else d.colorAttachments[0].pixelFormat = pf;
+         NSError *err = nil;
+         ps = [dev() newRenderPipelineStateWithDescriptor:d error:&err];
+-        if (ps) cache[@(pf)] = ps; else IDM_ONCE(8, "blit pipeline (format %lu): %s\n", (unsigned long)pf, err.localizedDescription.UTF8String);
++        if (ps) cache[@(pf * 4 + kind)] = ps; else IDM_ONCE(8, "blit pipeline (format %lu): %s\n", (unsigned long)pf, err.localizedDescription.UTF8String);
+     }
+     pthread_mutex_unlock(&mu);
+     return ps;
+@@ -3259,17 +3324,19 @@
+     if (rn_wr_on) rn_wr_image(11, di);
+     @autoreleasepool {
+         id<MTLTexture> s = RN_OBJ(id<MTLTexture>, si->tex), d = RN_OBJ(id<MTLTexture>, di->tex);
+-        if (idm_is_depth(d.pixelFormat) || s.textureType == MTLTextureType3D || d.textureType == MTLTextureType3D) {
+-            IDM_ONCE(4, "vkCmdBlitImage: depth or 3D images are not blitted\n"); return;
+-        }
+-        id<MTLRenderPipelineState> ps = blit_pipeline(d.pixelFormat);
++        bool zs = idm_is_depth(d.pixelFormat), s3 = s.textureType == MTLTextureType3D, d3 = d.textureType == MTLTextureType3D;
++        IDM_ONCE(12, "vkCmdBlitImage: %s%s to %s, format %lu, %lux%lux%lu, %lu mips\n", zs ? "depth " : "", s3 ? "3D" : "2D", d3 ? "3D" : "2D", (unsigned long)d.pixelFormat, (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.depth, (unsigned long)d.mipmapLevelCount);
++        if (s3 || d3) IDM_ONCE(30, "3D blit: %p to %p, format %lu, %u regions, first: mip %u z %d..%d to mip %u z %d..%d (%d,%d..%d,%d), filter %d\n", (__bridge void *)s, (__bridge void *)d, (unsigned long)d.pixelFormat, n, r->srcSubresource.mipLevel, r->srcOffsets[0].z, r->srcOffsets[1].z,
++                               r->dstSubresource.mipLevel, r->dstOffsets[0].z, r->dstOffsets[1].z, r->dstOffsets[0].x, r->dstOffsets[0].y, r->dstOffsets[1].x, r->dstOffsets[1].y, filter);
++        if (zs && (s3 || d3 || !idm_is_depth(s.pixelFormat) || s.sampleCount > 1)) { IDM_ONCE(4, "vkCmdBlitImage: this depth image is not blitted\n"); return; }
++        id<MTLRenderPipelineState> ps = blit_pipeline(d.pixelFormat, zs ? 2 : s3);
+         if (!ps) return;
+         static id<MTLSamplerState> samplers[2]; static dispatch_once_t once;
+         dispatch_once(&once, ^{
+             for (int k = 0; k < 2; k++) {
+                 MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+                 sd.minFilter = sd.magFilter = k ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+-                sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
++                sd.sAddressMode = sd.tAddressMode = sd.rAddressMode = MTLSamplerAddressModeClampToEdge;
+                 sd.supportArgumentBuffers = YES;   // (Metal 4: bound by its resource id)
+                 samplers[k] = [dev() newSamplerStateWithDescriptor:sd];
+             }
+@@ -3284,15 +3351,30 @@
+             if (dx1 < dx0) { int32_t t = dx0; dx0 = dx1; dx1 = t; float f = u0; u0 = u1; u1 = f; }
+             if (dy1 < dy0) { int32_t t = dy0; dy0 = dy1; dy1 = t; float f = v0; v0 = v1; v1 = f; }
+             if (dx1 <= dx0 || dy1 <= dy0) continue;
+-            for (uint32_t l = 0; l < MAX(r->dstSubresource.layerCount, 1u); l++) {
+-                id<MTLTexture> sv = [s newTextureViewWithPixelFormat:s.pixelFormat textureType:MTLTextureType2D
+-                                                              levels:NSMakeRange(sm, 1) slices:NSMakeRange(r->srcSubresource.baseArrayLayer + l, 1)];
++            // a 3D image is written slice by slice, each read at its middle
++            int32_t dz0 = d3 ? MIN(r->dstOffsets[0].z, r->dstOffsets[1].z) : 0, dz1 = d3 ? MAX(r->dstOffsets[0].z, r->dstOffsets[1].z) : 1;
++            float sd = MAX((float)(s.depth >> sm), 1.f), w0 = r->srcOffsets[0].z / sd, w1 = r->srcOffsets[1].z / sd;
++            if (d3 && r->dstOffsets[1].z < r->dstOffsets[0].z) { float f = w0; w0 = w1; w1 = f; }
++            uint32_t nl = d3 ? (uint32_t)MAX(dz1 - dz0, 0) : MAX(r->dstSubresource.layerCount, 1u);
++            for (uint32_t l = 0; l < nl; l++) {
++                id<MTLTexture> sv = [s newTextureViewWithPixelFormat:s.pixelFormat textureType:s3 ? MTLTextureType3D : MTLTextureType2D
++                                                              levels:NSMakeRange(sm, 1) slices:NSMakeRange(s3 ? 0 : r->srcSubresource.baseArrayLayer + (d3 ? 0 : l), 1)];
++                if (!sv) { IDM_ONCE(4, "vkCmdBlitImage: no view of the source\n"); continue; }
+                 MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+-                rp.colorAttachments[0].texture = d;
+-                rp.colorAttachments[0].level = dm;
+-                rp.colorAttachments[0].slice = r->dstSubresource.baseArrayLayer + l;
+-                rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+-                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++                if (zs) {
++                    rp.depthAttachment.texture = d; rp.depthAttachment.level = dm; rp.depthAttachment.slice = r->dstSubresource.baseArrayLayer + l;
++                    rp.depthAttachment.loadAction = MTLLoadActionLoad; rp.depthAttachment.storeAction = MTLStoreActionStore;
++                    if (d.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
++                        rp.stencilAttachment.texture = d; rp.stencilAttachment.level = dm; rp.stencilAttachment.slice = r->dstSubresource.baseArrayLayer + l;
++                        rp.stencilAttachment.loadAction = MTLLoadActionLoad; rp.stencilAttachment.storeAction = MTLStoreActionStore;
++                    }
++                } else {
++                    rp.colorAttachments[0].texture = d;
++                    rp.colorAttachments[0].level = dm;
++                    if (d3) rp.colorAttachments[0].depthPlane = (NSUInteger)dz0 + l; else rp.colorAttachments[0].slice = r->dstSubresource.baseArrayLayer + l;
++                    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
++                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++                }
+                 rn_enc_end(cmd);
+                 id<MTL4RenderCommandEncoder> e = (__bridge_transfer id<MTL4RenderCommandEncoder>)rn_cb_encoder(cmd->mtl, RN_ENC_RENDER, rp, NULL);
+                 rn_order_begin((__bridge void *)e, RN_ENC_RENDER);
+@@ -3302,6 +3384,8 @@
+                 rn_bind_address(NULL, NULL, RN_VERT, cmd_bytes(ic, rect, sizeof rect), 0);   // (the encoder has the thread's spare tables)
+                 rn_bind_address(NULL, NULL, RN_VERT, cmd_bytes(ic, &z, sizeof z), 1);
+                 rn_bind_texture(NULL, NULL, RN_FRAG, sv, 0);
++                if (s3) { float w = w0 + (w1 - w0) * (l + 0.5f) / nl; rn_bind_address(NULL, NULL, RN_FRAG, cmd_bytes(ic, &w, sizeof w), 0); }
++                if (zs) { static id<MTLDepthStencilState> ds; static dispatch_once_t o2; dispatch_once(&o2, ^{ MTLDepthStencilDescriptor *q = [MTLDepthStencilDescriptor new]; q.depthCompareFunction = MTLCompareFunctionAlways; q.depthWriteEnabled = YES; ds = [dev() newDepthStencilStateWithDescriptor:q]; }); [e setDepthStencilState:ds]; }
+                 [(__bridge id<MTL4ArgumentTable>)rn_spare_tables()[RN_FRAG] setSamplerState:smp.gpuResourceID atIndex:0];
+                 [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                 rn_defer_release(RN_RETAIN(sv));   // (Metal 4 command buffers don't keep it alive)
+@@ -3533,10 +3617,12 @@
+ void *rn_ring_buffer(void) { return (__bridge void *)(ring_last ?: ring); }
+ // rn_rt.m: one module's set encoded for a trace, at a GPU address (the trace kernel finds it through its table); its
+ // resources declared on the compute encoder. A large set is its argument buffer of its own, as for a dispatch.
++void idm_rt_dyn(const void *dyn) { rt_dyn_now = (const uint32_t (*)[16])dyn; }
+ uint64_t rn_rt_set(void *encp, const RnShaderInfo *si, uint32_t s, RnSet *set) {
++    const uint32_t *d = rt_dyn_now && s < RN_SETS ? rt_dyn_now[s] : NULL;
+     id<MTL4ComputeCommandEncoder> __unsafe_unretained e = (__bridge id<MTL4ComputeCommandEncoder>)encp;
+     if (s >= RN_SETS || !si->set_size[s]) return 0;
+-    if (set && si->set_size[s] > BIG_SET) {
++    if (set && si->set_size[s] > BIG_SET && !(d && set_moved(si, s, set, d))) {
+         uint32_t idx;
+         id<MTLBuffer> __unsafe_unretained b = (__bridge id<MTLBuffer>)big_set(si, s, set, &idx);
+         (void)e;
+@@ -3545,7 +3631,7 @@
+     uint8_t *cpu; id<MTLBuffer> __unsafe_unretained rb;
+     uint64_t at = ring_alloc(si->set_size[s], &cpu, &rb);
+     memset(cpu, 0, si->set_size[s]);
+-    encode_set(cpu, ring_address(rb, at), si, s, set, NULL, NULL);
++    encode_set(cpu, ring_address(rb, at), si, s, set, NULL, d);
+     return ring_address(rb, at);
+ }
+ 
+diff -ruN a/src/conv.h b/src/conv.h
+--- a/src/conv.h	2026-12-25 21:28:14
++++ b/src/conv.h	2026-12-25 21:28:15
+@@ -22,6 +22,8 @@
+     int rt;                         // a ray tracing stage rewritten as compute (rtconv.cpp): set 7 discrete (the shader
+                                     // record), rt_* names kept, specialization constants as plain constants
+     int first;                      // a mesh or task stage that is its pipeline's first (an NV one gets idm_draw: nvmesh.cpp)
++    int tess_index;                 // IDM_TVERT: the size of an index, 0 without an index buffer
++    int tess_points;                // IDM_TESC, IDM_TESE: a patch's control points after the control stage
+ } IdmConvIn;
+ 
+ typedef struct IdmConvField { uint8_t set; uint8_t kind; uint16_t binding; uint32_t offset, count; } IdmConvField;
+@@ -29,8 +31,8 @@
+     char *msl;                      // malloc'd
+     char *error;                    // malloc'd, when the conversion failed
+     int push_index;                 // -1: none
+-    int set_index[8];               // buffer index of the set's argument buffer, -1: unused
+-    uint32_t set_size[8];
++    int set_index[16];               // buffer index of the set's argument buffer, -1: unused
++    uint32_t set_size[16];
+     IdmConvField *field; uint32_t nfield;   // malloc'd
+     uint32_t wg[3];
+     uint32_t unparsed;              // argument buffer members that are not resources (counted as 8 bytes, left 0)
+diff -ruN a/src/convcache.cpp b/src/convcache.cpp
+--- a/src/convcache.cpp	2026-12-25 21:28:14
++++ b/src/convcache.cpp	2026-12-25 21:28:15
+@@ -100,8 +100,8 @@
+ extern "C" const char *idm_convert_cache_dir(void) { return cc_dir(); }
+ // A file holds IdmConvOut as it is in memory. It may grow, at its end only: a field that an older file does not have reads
+ // 0, one that a newer file has more is passed over. 1.83's size is the least a file has.
+-#define CC_OUT_LEAST 936
+-static_assert(sizeof(IdmConvOut) >= CC_OUT_LEAST && offsetof(IdmConvOut, guard_left) == 928 && offsetof(IdmConvOut, nkonst) == 900 && sizeof(IdmConvField) == 12,
++#define CC_OUT_LEAST 1000
++static_assert(sizeof(IdmConvOut) >= CC_OUT_LEAST && offsetof(IdmConvOut, guard_left) == 992 && offsetof(IdmConvOut, nkonst) == 964 && sizeof(IdmConvField) == 12,
+               "IdmConvOut grows at its end only, or no older file can be read (convcache.cpp)");
+ struct CcHead { char magic[8]; uint8_t key[32]; uint32_t out_size, nfield; uint64_t msl_len, check; };
+ static uint64_t cc_sum(const void *p, size_t n, uint64_t h = 1469598103934665603ull) {
+@@ -118,6 +118,7 @@
+     add(&in->hash, sizeof in->hash);
+     add(in->entry, strlen(in->entry) + 1);
+     int32_t ints[3] = {in->stage, in->rt, in->first}; add(ints, sizeof ints);
++    if (in->stage > MESH) { int32_t t[2] = {in->tess_index, in->tess_points}; add(t, sizeof t); }
+     n32 = in->nbind; add(&n32, 4); if (in->nbind) add(in->bind, sizeof *in->bind * in->nbind);
+     n32 = in->nspec; add(&n32, 4); if (in->nspec) add(in->spec, sizeof *in->spec * in->nspec);
+     Has h = has(in);
+diff -ruN a/src/convert.cpp b/src/convert.cpp
+--- a/src/convert.cpp	2026-12-25 21:28:14
++++ b/src/convert.cpp	2026-12-25 21:28:15
+@@ -22,7 +22,8 @@
+ 
+ using namespace spirv_cross;
+ 
+-enum { ST_VERT, ST_FRAG, ST_COMP, ST_TASK, ST_MESH };   // RN_VERT, RN_FRAG, RN_COMP, IDM_TASK, IDM_MESH
++enum { ST_VERT, ST_FRAG, ST_COMP, ST_TASK, ST_MESH,   // RN_VERT, RN_FRAG, RN_COMP, IDM_TASK, IDM_MESH
++       ST_TVERT, ST_TESC, ST_TESE };                  // IDM_TVERT, IDM_TESC, IDM_TESE (tess.m)
+ std::vector<uint32_t> idm_nv_mesh_to_ext(const uint32_t *spirv, size_t n, const char *entry, bool first);   // nvmesh.cpp
+ std::vector<uint32_t> idm_per_vertex(const uint32_t *code, size_t words, const char *entry, uint32_t &n);   // pervtx.cpp
+ bool idm_per_vertex_msl(std::string &msl, uint32_t n);
+@@ -196,7 +197,7 @@
+         auto t = type.find(it->second);
+         if (t == type.end() || op(t->second) != 21 || t->second[2] != 32) return false;   // a 32-bit index
+         auto vs = vset.find(p);
+-        if (vs == vset.end() || vs->second >= 8) return false;   // in an argument buffer
++        if (vs == vset.end() || vs->second >= 16) return false;   // in an argument buffer
+         var = p; member = m->second; index = idx[1];
+         return true;
+     };
+@@ -412,6 +413,7 @@
+ }
+ class KilnMSL : public CompilerMSL {
+ public:
++    uint32_t size_of(uint32_t id) const { return evaluate_constant_u32(id); }   // an array size worked out from specialization constants too
+     using CompilerMSL::CompilerMSL;
+     uint32_t n_cas64 = 0;
+ protected:
+@@ -495,10 +497,67 @@
+     msl.swap(out);
+ }
+ 
++// The evaluation stage as SPIRV-Cross writes it is Metal's post-tessellation vertex function: the patch's number and the
++// coordinate come from Metal's tessellator. Here it is an ordinary vertex function that takes both from the list our own
++// tessellator wrote (tess.m): for each corner {patch, x, y}, by the vertex number.
++static void tese_vertex(std::string &msl, const char *fn) {
++    size_t at = msl.find("[[ patch("), sig = msl.find(std::string(" ") + fn + "(");
++    if (at == std::string::npos || sig == std::string::npos) throw std::runtime_error("evaluation stage: no patch function");
++    size_t e = msl.find("]]", at);
++    msl.erase(at, e + 3 - at);
++    sig = msl.find(std::string(" ") + fn + "(");
++    size_t end = msl.find(")\n{", sig);
++    if (end == std::string::npos) throw std::runtime_error("evaluation stage: no parameters");
++    std::string args = msl.substr(sig, end - sig), body;
++    auto take = [&](const char *attr) {   // a parameter "<type> <name> [[attr]]" out of the list: its name
++        size_t q = args.find(attr);
++        if (q == std::string::npos) return std::string();
++        size_t b = args.rfind(',', q), n = args.rfind(' ', q - 2);
++        if (b == std::string::npos || b < args.find('(')) b = args.find('(');
++        std::string name = args.substr(n + 1, q - 1 - (n + 1));
++        size_t z = q + strlen(attr);
++        if (args[b] == '(') { b++; if (args.compare(z, 2, ", ") == 0) z += 2; }
++        args.erase(b, z - b);
++        return name;
++    };
++    std::string coord = take("[[position_in_patch]]"), patch = take("[[patch_id]]");
++    args += std::string(args.back() == '(' ? "" : ", ") + "const device packed_uint3* idm_corner [[buffer(19)]], uint idm_vid [[vertex_id]]";
++    body = "\n    const uint3 idm_c = uint3(idm_corner[idm_vid]);\n";
++    if (!patch.empty()) body += "    const uint " + patch + " = idm_c.x;\n";
++    if (!coord.empty()) body += "    const float3 " + coord + " = float3(as_type<float>(idm_c.y), as_type<float>(idm_c.z), 1.0 - as_type<float>(idm_c.y) - as_type<float>(idm_c.z));\n";
++    msl.replace(sig, end - sig, args);
++    msl.insert(msl.find(")\n{", sig) + 3, body);
++}
++// The vertex stage of a tessellated draw as SPIRV-Cross writes it takes the draw's size and start from Metal's stage-in
++// region and indices from the index buffer's start. Metal 4 has no such region, and an indirect draw's values are known
++// to the GPU only: here they come from a buffer our first step wrote (tess_msl.h prep: count, instances, first index,
++// vertex offset, first instance, bytes an index).
++static void tess_vertex_kernel(std::string &msl, const char *fn) {
++    size_t sig = msl.find(std::string(" ") + fn + "("), end = sig == std::string::npos ? sig : msl.find(")\n{", sig);
++    if (end == std::string::npos) throw std::runtime_error("vertex stage of a tessellation: no parameters");
++    if (msl.substr(sig, end - sig).find("[[stage_in]]") != std::string::npos) throw std::runtime_error("vertex stage of a tessellation: vertex attributes");
++    std::string args = msl.substr(sig, end - sig);
++    for (const char *p : {"uint3 spvStageInputSize [[grid_size]]", "uint3 spvDispatchBase [[grid_origin]]"}) {
++        size_t q = args.find(p); if (q == std::string::npos) continue;
++        size_t n = strlen(p);
++        if (args.compare(q + n, 2, ", ") == 0) n += 2; else if (q >= 2 && args.compare(q - 2, 2, ", ") == 0) { q -= 2; n += 2; }
++        args.erase(q, n);
++    }
++    args += ", constant uint* idm_td [[buffer(20)]]";
++    msl.replace(sig, end - sig, args);
++    end = msl.find(")\n{", sig) + 3;
++    msl.insert(end, "\n    const uint3 spvStageInputSize = uint3(idm_td[0], idm_td[1], 1u), spvDispatchBase = uint3(idm_td[3], idm_td[4], 0u);\n");
++    for (size_t q = msl.find("spvIndices[gl_GlobalInvocationID.x]", end); q != std::string::npos; q = msl.find("spvIndices[gl_GlobalInvocationID.x]", q))
++        msl.replace(q, 35, "idm_index(spvIndices, gl_GlobalInvocationID.x, idm_td)");
++    size_t at = msl.find("using namespace metal;\n");
++    if (at == std::string::npos) throw std::runtime_error("vertex stage of a tessellation: no header");
++    msl.insert(at + 23, "\nstatic inline uint idm_index(const device uint* p, uint i, constant uint* t)\n{\n    if (t[5] == 0u) return i;\n    i += t[2];\n"
++                        "    return t[5] == 2u ? uint(((const device ushort*)p)[i]) : p[i];\n}\n");
++}
+ static int convert(const IdmConvIn *in, IdmConvOut *o, bool guard) {
+     memset(o, 0, sizeof *o);
+     o->push_index = o->draw_index = -1;
+-    for (int i = 0; i < 8; i++) o->set_index[i] = -1;
++    for (int i = 0; i < 16; i++) o->set_index[i] = -1;
+     char fn[32];
+     snprintf(fn, sizeof fn, "s_%016llx", (unsigned long long)in->hash);
+     try {
+@@ -543,7 +602,10 @@
+         spv::ExecutionModel model = in->stage == ST_VERT ? spv::ExecutionModelVertex
+                                   : in->stage == ST_FRAG ? spv::ExecutionModelFragment
+                                   : in->stage == ST_TASK ? spv::ExecutionModelTaskEXT
+-                                  : in->stage == ST_MESH ? spv::ExecutionModelMeshEXT : spv::ExecutionModelGLCompute;
++                                  : in->stage == ST_MESH ? spv::ExecutionModelMeshEXT
++                                  : in->stage == ST_TVERT ? spv::ExecutionModelVertex
++                                  : in->stage == ST_TESC ? spv::ExecutionModelTessellationControl
++                                  : in->stage == ST_TESE ? spv::ExecutionModelTessellationEvaluation : spv::ExecutionModelGLCompute;
+         c.set_entry_point(in->entry, model);
+         c.rename_entry_point(in->entry, fn, model);
+         c.set_entry_point(fn, model);
+@@ -558,8 +620,20 @@
+         // [[threads_per_simdgroup]] input in a vertex function (Indiana Jones and the Great Circle: 7 vertex shaders)
+         mo.fixed_subgroup_size = 32;
+         if (in->stage == ST_VERT) mo.draw_id_buffer_index = IDM_DRAW_INFO_INDEX;   // gl_DrawID: the draw's info (below)
++        // Tessellation (tess.m; Metal 4 draws no patches): the vertex and the control stage are kernels that write buffers, the
++        // evaluation stage reads them. Each stage declares only a part of the modes: the pipeline's come in tess
++        if (in->stage == ST_TVERT) {
++            mo.vertex_for_tessellation = true; mo.capture_output_to_buffer = true;
++            mo.vertex_index_type = in->tess_index == 4 ? CompilerMSL::Options::IndexType::UInt32
++                                 : in->tess_index == 2 ? CompilerMSL::Options::IndexType::UInt16 : CompilerMSL::Options::IndexType::None;
++        } else if (in->stage == ST_TESC) { mo.capture_output_to_buffer = true; mo.multi_patch_workgroup = true; }
++        else if (in->stage == ST_TESE) mo.raw_buffer_tese_input = true;
++        if (in->stage == ST_TESC || in->stage == ST_TESE) {
++            c.set_execution_mode(spv::ExecutionModeTriangles);
++            if (in->tess_points) c.set_execution_mode(spv::ExecutionModeOutputVertices, in->tess_points);
++        }
+         c.set_msl_options(mo);
+-        if (in->stage == ST_VERT || in->stage == ST_MESH) {
++        if (in->stage == ST_VERT || in->stage == ST_MESH || in->stage == ST_TESE) {
+             CompilerGLSL::Options co = c.get_common_options();
+             co.vertex.flip_vert_y = true;   // Vulkan clip space y points down, Metal's up
+             c.set_common_options(co);
+@@ -600,10 +674,10 @@
+                 if (!in->rt || c.get_name(r.id).compare(0, 3, "rt_")) c.set_name(r.id, "idm" + std::to_string((uint32_t)r.id));
+                 uint32_t set = c.get_decoration(r.id, spv::DecorationDescriptorSet);
+                 uint32_t binding = c.get_decoration(r.id, spv::DecorationBinding);
+-                var[(uint32_t)r.id] = {set, binding, kind};
+                 const SPIRType &t = c.get_type(r.type_id);
++                var[(uint32_t)r.id] = {set, binding, kind};
+                 if (t.array.size() == 1) {
+-                    uint32_t declared = t.array_size_literal.back() ? t.array.back() : c.get_constant(t.array.back()).scalar();
++                    uint32_t declared = t.array_size_literal.back() ? t.array.back() : c.size_of(t.array.back());
+                     uint32_t count = 0;
+                     for (uint32_t i = 0; i < in->nbind; i++)
+                         if (in->bind[i].set == set && in->bind[i].binding == binding) count = in->bind[i].count;
+@@ -611,6 +685,7 @@
+                         MSLResourceBinding b;
+                         b.stage = model; b.desc_set = set; b.binding = binding; b.count = count;
+                         b.msl_buffer = b.msl_texture = b.msl_sampler = big_id;
++                        if (t.basetype == SPIRType::SampledImage) { b.msl_sampler = big_id + count; big_id += count; }   // the samplers after the textures
+                         big_id += count;   // an array takes one id per element
+                         c.add_msl_resource_binding(b);
+                         if (declared) o->widened++;
+@@ -625,6 +700,17 @@
+         for (auto &r : res.push_constant_buffers) c.set_name(r.id, "idm" + std::to_string((uint32_t)r.id));
+ 
+         std::string msl = c.compile();
++        // an array of top-level structures without a size: SPIRV-Cross declares it with one element whatever the binding
++        // holds, and Metal then reads element 0 for every index (Kitten Space Agency: two, one for each frame in flight)
++        for (auto &r : res.acceleration_structures) {
++            uint32_t set = c.get_decoration(r.id, spv::DecorationDescriptorSet), binding = c.get_decoration(r.id, spv::DecorationBinding), count = 0;
++            if (c.get_type(r.type_id).array.size() != 1) continue;
++            for (uint32_t i = 0; i < in->nbind; i++) if (in->bind[i].set == set && in->bind[i].binding == binding) count = in->bind[i].count;
++            if (count < 2) continue;
++            const std::string name = "idm" + std::to_string((uint32_t)r.id), n = std::to_string(count);
++            msl = std::regex_replace(msl, std::regex("(acceleration_structure<[^>]*> " + name + R"( \[\[id\(\d+\)\]\])\[1\])"), "$1[" + n + "]");
++            msl = std::regex_replace(msl, std::regex(R"((acceleration_structure<[^>]*>), 1>((?: const)? \w+(?: \w+)?& )" + name + R"(\b))"), "$1, " + n + ">$2");
++        }
+         if (o->per_vertex && !idm_per_vertex_msl(msl, o->per_vertex)) throw std::runtime_error("a corner value's input not found in the Metal source");
+         uint32_t n_vec_atomics = 0;
+         vector_atomics(msl, n_vec_atomics);
+@@ -692,12 +778,12 @@
+         // binding the number of 8-byte slots before the table of buffer sizes the driver puts after them, one uint per
+         // slot) and idm_drop (guard_writes' counter: field 'd')
+         std::vector<IdmConvField> fields;
+-        std::map<uint32_t, uint32_t> idslot[8];   // a set's member [[id(N)]] -> its first slot (offset / 8)
++        std::map<uint32_t, uint32_t> idslot[16];   // a set's member [[id(N)]] -> its first slot (offset / 8)
+         for (size_t at = msl.find("struct spvDescriptorSetBuffer"); at != std::string::npos;
+              at = msl.find("struct spvDescriptorSetBuffer", at + 1)) {
+             uint32_t s = (uint32_t)strtoul(msl.c_str() + at + 29, nullptr, 10);
+             size_t open = msl.find("{\n", at), close = msl.find("\n};", at);
+-            if (open == std::string::npos || close == std::string::npos || s >= 8) continue;
++            if (open == std::string::npos || close == std::string::npos || s >= 16) continue;
+             uint32_t off = 0;
+             int table = -1;
+             size_t p = open + 2;
+@@ -708,6 +794,10 @@
+                 p = e + 1;
+                 size_t idp = line.find("[[id(");
+                 if (idp == std::string::npos) continue;
++                // several arrays at one binding (a bindless table read as 2D, cube and array textures): SPIRV-Cross declares the
++                // first and names the others in a comment, "// Overlapping binding: ... [[id(N)]]". A comment takes no place:
++                // counted, it moved every member after it (KSA's samplers: read at 8192, written at 24576).
++                if (line.compare(std::min(line.find_first_not_of(" \t"), line.size()), 2, "//") == 0) continue;
+                 idslot[s][(uint32_t)strtoul(line.c_str() + idp + 5, nullptr, 10)] = off / 8;
+                 if (line.find(" spvBufferSizeConstants [[") != std::string::npos) {
+                     table = (int)fields.size();
+@@ -725,6 +815,7 @@
+                 if (smplr) end += 5;
+                 while (*end == ' ') end++;
+                 uint32_t cnt = *end == '[' ? (uint32_t)strtoul(end + 1, nullptr, 10) : 1;
++                if (size_t br = line.find("]][", idp); br != std::string::npos) cnt = (uint32_t)strtoul(line.c_str() + br + 3, nullptr, 10);   // an array of buffers: type* name [[id(k)]][N]
+                 std::string head = line.substr(0, m);   // the type
+                 size_t a = head.find("array<");
+                 if (a != std::string::npos) {   // array<texture2d<float>, N> idm<id>
+@@ -756,7 +847,7 @@
+             if (d == std::string::npos) continue;
+             char *e;
+             uint32_t s = (uint32_t)strtoul(msl.c_str() + d + 16, &e, 10);
+-            if (e != msl.c_str() + q || s >= 8) continue;
++            if (e != msl.c_str() + q || s >= 16) continue;
+             size_t a = q + 24;
+             uint32_t id = (uint32_t)strtoul(msl.c_str() + a, &e, 10);
+             size_t n = (size_t)(e - (msl.c_str() + a));
+@@ -764,6 +855,8 @@
+             if (!n || f == idslot[s].end()) { o->unparsed++; continue; }
+             msl.replace(a, n, std::to_string(f->second));
+         }
++        if (in->stage == ST_TESE) tese_vertex(msl, fn);
++        if (in->stage == ST_TVERT) tess_vertex_kernel(msl, fn);
+         // Every vertex shader takes its draw's info at buffer IDM_DRAW_INFO_INDEX (cmd.m's draw_info): {the draw's index
+         // in a multi-draw (gl_DrawID, which SPIRV-Cross reads from there), 0, the GPU address of a count draw's count
+         // (0: none)}. A draw at or past the count returns at once with its position NaN: nothing is drawn, and nothing
+@@ -797,7 +890,7 @@
+             for (size_t q = args.find("spvDescriptorSetBuffer"); q != std::string::npos; q = args.find("spvDescriptorSetBuffer", q + 1)) {
+                 uint32_t s = (uint32_t)strtoul(args.c_str() + q + 22, nullptr, 10);
+                 size_t b = args.find("[[buffer(", q), comma = args.find(',', q);
+-                if (b == std::string::npos || (comma != std::string::npos && comma < b) || s >= 8) continue;
++                if (b == std::string::npos || (comma != std::string::npos && comma < b) || s >= 16) continue;
+                 o->set_index[s] = (int)strtol(args.c_str() + b + 9, nullptr, 10);
+             }
+             for (auto &r : res.push_constant_buffers) {
+diff -ruN a/src/drawlog.m b/src/drawlog.m
+--- a/src/drawlog.m	2026-12-25 21:28:14
++++ b/src/drawlog.m	2026-12-25 21:28:15
+@@ -249,7 +249,7 @@
+         const RnShaderInfo *si = ip->rn.stage[g ? RN_FRAG : RN_VERT];
+         for (uint32_t s = 0; si && s < RN_SETS; s++) {
+             if (si->set_index[s] < 0 || !si->set_size[s]) continue;
+-            RnSet *set = ic->gfx_sets[s];
++            RnSet *set = ic->gfx_sets[IDM_REAL_SET(s)];
+             const RnSetLayout *l = set ? set->layout : NULL;
+             if (!l) continue;
+             A(" %c%u=%p/v%llu/n%u[", g ? 'f' : 'v', s, (void *)set, (unsigned long long)set->version, set->nslot);
+diff -ruN a/src/dump.m b/src/dump.m
+--- a/src/dump.m	2026-12-25 21:28:14
++++ b/src/dump.m	2026-12-25 21:28:15
+@@ -23,6 +23,8 @@
+ #include <time.h>
+ #include <unistd.h>
+ #include "idm.h"
++static int bytes_per_pixel(MTLPixelFormat f);
++void idm_tex3d_run(int frame);
+ 
+ static int dump_at = -1;              // the frame to dump; -1: not read yet, 0: off
+ static bool by_file;                  // IDM_DUMP=1
+@@ -58,15 +60,68 @@
+     IDM_LOG("dump: frame %d into %s\n", frame, path);
+ }
+ // swap.m, at every present
++bool idm_dump_capturing(void); void idm_dump_late(void);
+ void idm_dump_presented(void) {
++    { static int n3; idm_tex3d_run(++n3); }
++    { static int left = -1; if (left < 0 && idm_dump_capturing()) left = 12; else if (left > 0 && --left == 0) idm_dump_late(); }
+     if (dump_at < 0) dump_read();
+     if (!dump_at && !by_file) return;
+     int f = ++frames;
+-    if (by_file && f % 30 == 0 && access(trig, F_OK) == 0) { unlink(trig); dump_at = f + 1; }
++    if (by_file && f % 4 == 0 && access(trig, F_OK) == 0) { unlink(trig); dump_at = f + 1; }
+     if (dump_at > 0 && f == dump_at) dump_folder(f);
+     if (dump_at > 0 && f == dump_at + 1) IDM_LOG("dump: frame %d done: %u encoders, %u pictures\n", dump_at, (unsigned)seq, (unsigned)pictures);
+ }
+-bool idm_dump_capturing(void) { return dump_at > 0 && frames == dump_at && dir && !rn_m4; }   // (its copies are Metal 3's: not on Metal 4)
++static NSHashTable *t3d; static int t3d_at = -1;
++void idm_tex3d_note(id<MTLTexture> t) {
++    if (t3d_at < 0) { const char *e = getenv("IDM_TEX3D"); t3d_at = e ? atoi(e) : 0; if (t3d_at) t3d = [NSHashTable weakObjectsHashTable]; }
++    if (t3d_at && ((t.textureType == MTLTextureTypeCube && t.width >= 1024 && t.pixelFormat == MTLPixelFormatBC4_RUnorm) || t.textureType == MTLTextureType3D || ((t.textureType == MTLTextureType2D || t.textureType == MTLTextureType2DArray) && ((t.width >= 160 && t.width <= 1400 && (t.usage & MTLTextureUsageShaderWrite)) || (t.width == 2048 && t.height == 2048 && t.arrayLength == 1) || (t.width <= 512 && t.height <= 512 && t.width != t.height) || (t.width <= 128 && t.width == t.height))))) @synchronized(t3d) { [t3d addObject:t]; }
++}
++static float half_f(uint16_t h) { uint32_t s = h >> 15, e = h >> 10 & 31, m = h & 1023; float f = e == 0 ? m / 16777216.f : e == 31 ? 1e9f : ldexpf(1.f + m / 1024.f, (int)e - 15); return s ? -f : f; }
++static float ch0(const uint8_t *p, MTLPixelFormat f) {
++    switch (f) {
++    case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm: return p[0] / 255.f;
++    case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: return half_f(*(const uint16_t *)p);
++    case MTLPixelFormatR32Float: return *(const float *)p;
++    default: return p[0];
++    }
++}
++void idm_tex3d_run(int frame) {
++    if (t3d_at <= 0 || frame != t3d_at) return;
++    @autoreleasepool {
++        id<MTLDevice> dv = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [dv newCommandQueue]; NSArray *all; @synchronized(t3d) { all = t3d.allObjects; }
++        for (id<MTLTexture> t in all) if (t.textureType == MTLTextureTypeCube) for (int f = 0; f < 6; f++) {   // BC4 cube maps: each face's blocks
++            NSUInteger bw = t.width / 4, len = bw * bw * 8; id<MTLBuffer> b = [t.device newBufferWithLength:len options:MTLResourceStorageModeShared]; id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++            [e copyFromTexture:t sourceSlice:f sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.width, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:bw * 8 destinationBytesPerImage:len];
++            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++            [[NSData dataWithBytes:b.contents length:len] writeToFile:[NSString stringWithFormat:@"%s/cube_%p_%lu_face%d.bc4", getenv("IDM_DUMP_DIR") ?: ".", (__bridge void *)t, (unsigned long)t.width, f] atomically:NO];
++        }
++        for (id<MTLTexture> t in all) if (t.textureType != MTLTextureType3D && t.textureType != MTLTextureTypeCube && t.sampleCount == 1 && bytes_per_pixel(t.pixelFormat)) {   // computed 2D images: as pictures (0..1), alpha apart
++            NSString *p = [NSString stringWithFormat:@"%s/tex2d", getenv("IDM_DUMP_DIR") ?: "."]; [[NSFileManager defaultManager] createDirectoryAtPath:p withIntermediateDirectories:YES attributes:nil error:nil];
++            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:t.width height:t.height mipmapped:NO]; td.storageMode = MTLStorageModeShared; td.usage = MTLTextureUsageShaderRead;
++            id<MTLTexture> c = [t.device newTextureWithDescriptor:td]; id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++            [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1) toTexture:c destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++            int bpp = bytes_per_pixel(t.pixelFormat); NSMutableData *raw = [NSMutableData dataWithLength:t.width * t.height * bpp]; [c getBytes:raw.mutableBytes bytesPerRow:t.width * bpp fromRegion:MTLRegionMake2D(0, 0, t.width, t.height) mipmapLevel:0];
++            NSString *name = [NSString stringWithFormat:@"%@/%p_%lux%lu_f%lu_l%lu.raw", p, (__bridge void *)t, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, (unsigned long)t.arrayLength];
++            [raw writeToFile:name atomically:NO];
++        }
++        for (id<MTLTexture> t in all) if (t.textureType == MTLTextureType3D) for (NSUInteger m = 0; m < t.mipmapLevelCount; m++) {
++            int bpp = bytes_per_pixel(t.pixelFormat); if (!bpp) { IDM_LOG("tex3d: format %lu not read\n", (unsigned long)t.pixelFormat); break; }
++            NSUInteger w = MAX(t.width >> m, 1u), h = MAX(t.height >> m, 1u), d = MAX(t.depth >> m, 1u), row = w * bpp;
++            id<MTLBuffer> b = [t.device newBufferWithLength:row * h * d options:MTLResourceStorageModeShared]; id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++            [e copyFromTexture:t sourceSlice:0 sourceLevel:m sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, d) toBuffer:b destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h];
++            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++            if (t.width == 128 && t.depth == 128 && m < 2) [[NSData dataWithBytes:b.contents length:b.length] writeToFile:[NSString stringWithFormat:@"%s/noise_%p_f%lu_m%lu.raw", getenv("IDM_DUMP_DIR") ?: ".", (__bridge void *)t, (unsigned long)t.pixelFormat, (unsigned long)m] atomically:NO];
++            const uint8_t *p = b.contents; double lo = 1e30, hi = -1e30, sum = 0, dx = 0, dz = 0; NSUInteger n = w * h * d, nx = 0, nz = 0;
++            for (NSUInteger i = 0; i < n; i++) { float v = ch0(p + i * bpp, t.pixelFormat); lo = MIN(lo, v); hi = MAX(hi, v); sum += v;
++                if (i % w + 1 < w) { dx += fabs(ch0(p + (i + 1) * bpp, t.pixelFormat) - v); nx++; } if (i + w * h < n) { dz += fabs(ch0(p + (i + w * h) * bpp, t.pixelFormat) - v); nz++; } }
++            IDM_LOG("tex3d: %p format %lu %lux%lux%lu mip %lu: min %.4f max %.4f mean %.4f step x %.4f z %.4f%s\n", (__bridge void *)t, (unsigned long)t.pixelFormat, (unsigned long)w, (unsigned long)h, (unsigned long)d, (unsigned long)m,
++                    lo, hi, sum / n, nx ? dx / nx : 0, nz ? dz / nz : 0, cb.error ? " ERROR" : "");
++        }
++        IDM_LOG("tex3d: done, %lu images\n", (unsigned long)all.count);
++    }
++}
++bool idm_dump_capturing(void) { return dump_at > 0 && frames == dump_at && dir; }   // (its copies are Metal 3's: not on Metal 4)
+ 
+ static void write_png(id<MTLTexture> t, NSString *path, bool full) {   // full: never halved
+     static CIContext *ci; static dispatch_once_t once;
+@@ -83,7 +138,6 @@
+ }
+ // IDM_SHOT=<n>: the picture shown at every n-th present saved as "shot <program> (<pid>) f<frame>.png" in the Logs
+ // folder's kiln/ (or IDM_DUMP_DIR): what the game shows, for checking without a screen capture. Nothing else is copied.
+-static int bytes_per_pixel(MTLPixelFormat f);
+ static int shot_every;
+ static bool shot_folder;
+ static char shot_base[1024];
+@@ -105,6 +159,7 @@
+         shot_every = every;
+     });
+ }
++void idm_png_save(id<MTLTexture> t, NSString *path) { write_png(t, path, true); }   // ksafg.m
+ void idm_shot_ask(const char *name) {
+     shot_init();
+     if (!shot_folder) { IDM_ONCE(1, "shot: no folder (IDM_DUMP_DIR or the app's Logs folder): no picture of \"%s\"\n", name); return; }
+@@ -119,6 +174,12 @@
+ }
+ void idm_shot_save(id<MTLTexture> t, uint64_t frame) {   // (a Shared copy, after the GPU wrote it)
+     const char *name = atomic_load(&shot_named[frame % 8].frame) == frame ? shot_named[frame % 8].name : NULL;
++    if (name && name[0] == '/') {   // a whole path (ksa.m): there at once, complete
++        NSString *to = @(name), *part = [to stringByAppendingString:@".part"];
++        write_png(t, part, true); rename(part.fileSystemRepresentation, to.fileSystemRepresentation);
++        IDM_LOG("shot: f%llu %s\n", (unsigned long long)frame, to.lastPathComponent.UTF8String);
++        return;
++    }
+     NSString *path = [NSString stringWithFormat:@"%s/shot %s (%d) f%llu%s%s.png", shot_base, idm_program_name(), (int)getpid(),
+                       (unsigned long long)frame, name ? " " : "", name ? name : ""];
+     uint8_t px[16] = {0};
+@@ -168,11 +229,34 @@
+     CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs); free(g); free(v);
+ }
+ 
++// Metal 4: copies into shared buffers and textures from an encoder of their own; written when the GPU is long done (idm_dump_presented)
++static NSMutableArray *late;   // blocks
++static pthread_mutex_t late_mu = PTHREAD_MUTEX_INITIALIZER;
++void idm_dump_late(void) { NSArray *l; pthread_mutex_lock(&late_mu); l = late; late = nil; pthread_mutex_unlock(&late_mu); if (l) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ dispatch_apply(l.count, DISPATCH_APPLY_AUTO, ^(size_t i) { @autoreleasepool { ((void (^)(void))l[i])(); } }); IDM_LOG("dump: written\n"); }); }
++static void later(void (^b)(void)) { pthread_mutex_lock(&late_mu); if (!late) late = [NSMutableArray array]; [late addObject:b]; pthread_mutex_unlock(&late_mu); }
++static void dump4(RnCmd *cmd, uint32_t n) {
++    id<MTL4ComputeCommandEncoder> b = nil;
++    for (int i = 0; i < 9; i++) {
++        id<MTLTexture> t = (__bridge id<MTLTexture>)(i < 8 ? cmd->dbg_tex[i] : cmd->dbg_depth);
++        if (!t || t.sampleCount > 1 || t.textureType == MTLTextureType3D || t.width > 4096) continue;
++        bool z = i == 8; NSUInteger bpp = z ? (t.pixelFormat == MTLPixelFormatDepth16Unorm ? 2 : 4) : (NSUInteger)bytes_per_pixel(t.pixelFormat), w = t.width, h = t.height;
++        if (!bpp || (z && t.pixelFormat != MTLPixelFormatDepth32Float && t.pixelFormat != MTLPixelFormatDepth16Unorm && t.pixelFormat != MTLPixelFormatDepth32Float_Stencil8) || !take_picture((int64_t)(w * h * bpp))) continue;
++        if (!b) { b = [(__bridge id<MTL4CommandBuffer>)rn_cb_mtl4(cmd->mtl) computeCommandEncoder]; [b barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice]; }
++        NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"p%04u_%@_%lux%lu_fmt%lu_d%u.png", n, z ? @"depth" : [NSString stringWithFormat:@"c%d", i], (unsigned long)w, (unsigned long)h, (unsigned long)t.pixelFormat, cmd->dbg_draws]];
++        id<MTLBuffer> db = [t.device newBufferWithLength:w * h * bpp options:MTLResourceStorageModeShared]; rn_resident((__bridge void *)db, true); rn_resident_commit();
++        [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:db destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:w * h * bpp options:z && t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : 0];
++        MTLPixelFormat pf = t.pixelFormat; id<MTLDevice> dv = t.device;
++        if (z) later(^{ depth_png(db, w, h, bpp, path); });
++        else later(^{ MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO]; d.storageMode = MTLStorageModeShared;
++            id<MTLTexture> c = [dv newTextureWithDescriptor:d]; [c replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:db.contents bytesPerRow:w * bpp]; write_png(c, path, false); });
++    }
++    if (b) { [b barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice]; [b endEncoding]; }
++}
+ // cmd.m: a draw or dispatch with this pipeline (while capturing)
+ void idm_dump_note(IdmCmd *ic, const char *pipe) {
+     ic->rn.dbg_draws++;
+     for (uint32_t i = 0; i < ic->dbg_npipe; i++) if (!strcmp(ic->dbg_pipe[i], pipe)) return;
+-    if (ic->dbg_npipe < 6) snprintf(ic->dbg_pipe[ic->dbg_npipe++], sizeof ic->dbg_pipe[0], "%s", pipe);
++    if (ic->dbg_npipe < sizeof ic->dbg_pipe / sizeof ic->dbg_pipe[0]) snprintf(ic->dbg_pipe[ic->dbg_npipe++], sizeof ic->dbg_pipe[0], "%s", pipe);
+     else ic->dbg_more++;
+ }
+ // cmd.m: an encoder of the frame ended (after endEncoding): its line, and a render pass's targets saved
+@@ -180,7 +264,7 @@
+     RnCmd *cmd = &ic->rn;
+     if (kind != RN_ENC_RENDER && kind != RN_ENC_COMPUTE) return;
+     uint32_t n = ++seq;
+-    char tg[400] = "", pp[160] = ""; int at = 0, ap = 0;
++    char tg[400] = "", pp[1400] = ""; int at = 0, ap = 0;
+     for (int i = 0; i < 8 && kind == RN_ENC_RENDER; i++) if (cmd->dbg_tex[i]) {
+         id<MTLTexture> t = (__bridge id<MTLTexture>)cmd->dbg_tex[i];
+         at += snprintf(tg + at, sizeof tg - at, " c%d=%lux%lu/%lu%s", i, (unsigned long)t.width, (unsigned long)t.height,
+@@ -195,6 +279,7 @@
+     IDM_LOG("dump: #%04u %s: %u %s;%s; pipelines%s\n", n, kind == RN_ENC_RENDER ? "pass" : "compute", cmd->dbg_draws,
+             kind == RN_ENC_RENDER ? "draws" : "dispatches", at ? tg : " no targets", ap ? pp : " none");
+     if (kind != RN_ENC_RENDER || (int)n < from_seq || !cmd->mtl) return;
++    if (rn_m4) { @autoreleasepool { dump4(cmd, n); } return; }
+     @autoreleasepool {
+         id<MTLCommandBuffer> cb = RN_OBJ(id<MTLCommandBuffer>, cmd->mtl);
+         id<MTLBlitCommandEncoder> b = nil;
+@@ -292,7 +377,7 @@
+         if (!si) continue;
+         for (uint32_t s = 0; s < RN_SETS; s++) {
+             if (si->set_index[s] < 0 || !si->set_size[s]) continue;
+-            RnSet *set = sets[s];
++            RnSet *set = sets[IDM_REAL_SET(s)];
+             if (!set) { IDM_LOG("sets: %s %s set %u: none bound\n", pipe, sname[st], s); continue; }
+             const RnSetLayout *l = set->layout;
+             char lay[1200]; int at = 0;
+diff -ruN a/src/icd.m b/src/icd.m
+--- a/src/icd.m	2026-12-25 21:28:14
++++ b/src/icd.m	2026-12-25 21:28:15
+@@ -44,13 +44,16 @@
+     }
+     return !named;
+ }
++extern bool idm_ksa;
+ static void probe_game(const VkApplicationInfo *a) {
++    if (a && a->pApplicationName && !strcmp(a->pApplicationName, "KittenSpaceAgency")) idm_ksa = true;
+     if (!a || a->apiVersion < VK_API_VERSION_1_3 || probe_env() >= 0 || probe_helper(a)) return;
+     if (!atomic_exchange(&probe_auto, true))
+         IDM_LOG("probe: on by itself: '%s' asks for Vulkan %u.%u (IDM_PROBE=0: off): every extension listed, every feature yes, Vulkan 1.3\n",
+                 a->pApplicationName && *a->pApplicationName ? a->pApplicationName : a->pEngineName, VK_API_VERSION_MAJOR(a->apiVersion), VK_API_VERSION_MINOR(a->apiVersion));
+ }
+ bool idm_probe_on(void) { return probe_on(); }
++bool idm_ksa;   // the game is Kitten Space Agency
+ static const ProbeFeat *probe_feat(VkStructureType s) {
+     for (size_t i = 0; i < PROBE_N(probe_feats); i++) if (probe_feats[i].s == s) return &probe_feats[i];
+     return NULL;
+@@ -253,6 +256,7 @@
+     if (probe_on()) p->apiVersion = VK_API_VERSION_1_3;
+     IDM_ONCE(4, "dlss check: the game reads the device's properties (vendor %04x)\n", p->vendorID);
+ }
++void idm_shown_properties(VkPhysicalDeviceProperties *p) { IDM_CALL(vkGetPhysicalDeviceProperties, U((VkPhysicalDevice)&the_phys), U(p)); show_vendor(p); }
+ // Mesh shaders (VK_EXT_mesh_shader; VK_NV_mesh_shader with the NVIDIA identity, its shaders rewritten as EXT's:
+ // nvmesh.cpp): Metal's mesh pipelines, from the M3 on (Apple family 9: indirect mesh draws). IDM_NO_MESH=1: not offered.
+ bool idm_mesh_on(void) {
+@@ -456,6 +460,11 @@
+ static void probe_features(VkPhysicalDeviceFeatures2 *f) {
+     VkBool32 *core = (VkBool32 *)&f->features;
+     for (size_t i = 0; i < N(probe_core); i++) core[i] = VK_TRUE;
++    if (idm_ksa) {
++        VkPhysicalDeviceFeatures *c = &f->features;
++        c->robustBufferAccess = c->geometryShader = c->tessellationShader = c->logicOp = c->depthBounds = c->wideLines = c->shaderStorageImageMultisample = c->shaderFloat64 = VK_FALSE;
++        IDM_ONCE(1, "KSA: told no tessellation, geometry shaders, writes to multisampled images, 64-bit floats, logic operations, depth bounds, wide lines\n");
++    }
+     for (VkBaseOutStructure *s = (VkBaseOutStructure *)f->pNext; s; s = s->pNext) {
+         const ProbeFeat *pf = probe_feat(s->sType);
+         if (!pf) { IDM_LOG("probe: the game asks for features structure %d (not in the registry's list): left as it is\n", (int)s->sType); continue; }
+@@ -1049,13 +1058,44 @@
+         IDM_LOG("skipped: %s carries %s (structure %d), not read by Kiln\n", where, n ? n : "an unknown structure", (int)c->sType);
+     }
+ }
++// Destroyed buffers' records, as views' (view_retire below): kept, empty, reused only after 16,384 others, so no reader
++// of a stale slot meets freed memory or a record changing under it. Sparse ones keep their record's address: not reused into.
++enum { BUF_KEEP = 16384 };
++static pthread_mutex_t buf_mu = PTHREAD_MUTEX_INITIALIZER;
++static RnBuffer **buf_q; static uint64_t buf_head, buf_tail, buf_cap;   // a ring, oldest first
++static void buf_retire(RnBuffer *b) {
++    pthread_mutex_lock(&buf_mu);
++    if (buf_tail - buf_head == buf_cap) {
++        uint64_t cap = buf_cap ? buf_cap * 2 : 2 * BUF_KEEP; RnBuffer **q = malloc(cap * sizeof *q);
++        if (q) { uint64_t n = buf_tail - buf_head; for (uint64_t k = 0; k < n; k++) q[k] = buf_q[(buf_head + k) % buf_cap]; free(buf_q); buf_q = q; buf_cap = cap; buf_head = 0; buf_tail = n; }
++    }
++    if (buf_tail - buf_head < buf_cap) buf_q[buf_tail++ % buf_cap] = b;   // (no room: it stays empty, never freed)
++    pthread_mutex_unlock(&buf_mu);
++}
++static RnBuffer *buf_take(RnBuffer *fresh) {
++    if (fresh->sparse_api) return fresh;
++    pthread_mutex_lock(&buf_mu);
++    RnBuffer *r = buf_tail - buf_head > BUF_KEEP ? buf_q[buf_head++ % buf_cap] : NULL;
++    pthread_mutex_unlock(&buf_mu);
++    if (!r) return fresh;
++    void *m = fresh->mtl; fresh->mtl = NULL; *r = *fresh; __atomic_store_n(&r->mtl, m, __ATOMIC_RELEASE);
++    free(fresh);
++    return r;
++}
+ static VkResult VKAPI_CALL idm_CreateBuffer(VkDevice d, const VkBufferCreateInfo *i, const VkAllocationCallbacks *a, VkBuffer *b) {
+     idm_chain_note("vkCreateBuffer", i->pNext, NULL, 0);
+-    return (VkResult)IDM_CALL(vkCreateBuffer, U(d), U(i), U(a), U(b));
++    VkResult r = (VkResult)IDM_CALL(vkCreateBuffer, U(d), U(i), U(a), U(b));
++    if (r == VK_SUCCESS && *b) *b = (VkBuffer)buf_take((RnBuffer *)*b);
++    return r;
+ }
+ static void VKAPI_CALL idm_DestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) {
+     if (b) idm_place_gone((void *)b, ((RnBuffer *)b)->mem);
+-    IDM_CALL(vkDestroyBuffer, U(d), U(b), U(a));
++    if (!b) return;
++    RnBuffer *rec = (RnBuffer *)b, *gone = malloc(sizeof *gone);   // the renderer takes down and frees a copy
++    if (!gone) return;
++    *gone = *rec; __atomic_store_n(&rec->mtl, NULL, __ATOMIC_RELEASE); memset(rec, 0, sizeof *rec);
++    IDM_CALL(vkDestroyBuffer, U(d), U(gone), U(a));
++    buf_retire(rec);
+ }
+ static void VKAPI_CALL idm_GetBufferMemoryRequirements(VkDevice d, VkBuffer b, VkMemoryRequirements *r) { IDM_CALL(vkGetBufferMemoryRequirements, U(d), U(b), U(r)); }
+ static void dedicated(void *next) {
+@@ -1109,7 +1149,35 @@
+     if (im) idm_place_gone((void *)im, ((RnImage *)im)->mem);
+     IDM_CALL(vkDestroyImage, U(d), U(im), U(a));
+ }
+-static void VKAPI_CALL idm_GetImageMemoryRequirements(VkDevice d, VkImage im, VkMemoryRequirements *r) { IDM_CALL(vkGetImageMemoryRequirements, U(d), U(im), U(r)); }
++// A linear image: a Metal texture over a shared buffer. 0 when it is none (or none Metal can make so), else its row pitch.
++static uint32_t linear_pitch(const RnImage *im) {
++    if (!im || im->ci.tiling != VK_IMAGE_TILING_LINEAR) return 0;
++    uint32_t bw, bh, bytes = rn_format_block(im->ci.format, &bw, &bh);
++    bool ok = im->ci.imageType == VK_IMAGE_TYPE_2D && im->ci.mipLevels == 1 && im->ci.arrayLayers == 1 && im->ci.samples <= 1 && bw == 1 && bytes && rn_format_features(im->ci.format, 0);
++    IDM_ONCE(6, "linear image %ux%u, format %d, usage 0x%x%s\n", im->ci.extent.width, im->ci.extent.height, im->ci.format, im->ci.usage, ok ? "" : ": not made linear");
++    if (!ok) return 0;
++    uint32_t al = MAX(256u, (uint32_t)[RN_OBJ(id<MTLDevice>, rn_gpu.mtl) minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)im->format]);
++    return (im->ci.extent.width * bytes + al - 1) / al * al;
++}
++static VkResult linear_bind(RnImage *im, RnMemory *m, VkDeviceSize off, uint32_t pitch) {
++    @autoreleasepool {
++        id<MTLBuffer> b = m ? RN_OBJ(id<MTLBuffer>, m->buffer) : nil;
++        if (!b) { IDM_ONCE(4, "linear image: bound to memory of type %u, no shared buffer\n", m ? m->type : 99); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
++        MTLTextureDescriptor *t = [RN_OBJ(MTLTextureDescriptor *, im->desc) copy];
++        t.resourceOptions = b.resourceOptions;
++        id<MTLTexture> x = [b newTextureWithDescriptor:t offset:off bytesPerRow:pitch];
++        if (!x) { IDM_ONCE(4, "linear image: Metal made no texture over the buffer\n"); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
++        im->tex = RN_RETAIN(x); im->mem = m; im->offset = off;
++        extern _Atomic int64_t rn_mem_placed_img; rn_mem_placed_img += im->size;
++        void rn_mem_image_bound(RnMemory *); rn_mem_image_bound(m);
++        return VK_SUCCESS;
++    }
++}
++static void VKAPI_CALL idm_GetImageMemoryRequirements(VkDevice d, VkImage im, VkMemoryRequirements *r) {
++    IDM_CALL(vkGetImageMemoryRequirements, U(d), U(im), U(r));
++    RnImage *x = (RnImage *)im; uint32_t p = linear_pitch(x);
++    if (p) { x->size = r->size = (uint64_t)p * x->ci.extent.height; x->align = r->alignment = 256; r->memoryTypeBits = 1u << RN_MEM_SHARED | 1u << RN_MEM_CACHED; }
++}
+ static void VKAPI_CALL idm_GetImageMemoryRequirements2(VkDevice d, const VkImageMemoryRequirementsInfo2 *i, VkMemoryRequirements2 *r) {
+     idm_GetImageMemoryRequirements(d, i->image, &r->memoryRequirements); dedicated(r->pNext);
+ }
+@@ -1142,9 +1210,11 @@
+     (void)d; (void)i; (void)r; *count = 0;
+ }
+ static VkResult VKAPI_CALL idm_BindImageMemory(VkDevice d, VkImage im, VkDeviceMemory m, VkDeviceSize off) {
++    uint32_t lp = linear_pitch((RnImage *)im); if (lp) return linear_bind((RnImage *)im, (RnMemory *)m, off, lp);
+     if (im) idm_place_gone((void *)im, ((RnImage *)im)->mem);   // (bound before: that place is given up)
+     VkResult r = (VkResult)IDM_CALL(vkBindImageMemory, U(d), U(im), U(m), off);
+     if (r == VK_SUCCESS && im) idm_place_note(1, (void *)im, (void *)m, off, ((RnImage *)im)->size);
++    if (r == VK_SUCCESS && im && ((RnImage *)im)->tex) { extern void idm_tex3d_note(id<MTLTexture>); idm_tex3d_note(RN_OBJ(id<MTLTexture>, ((RnImage *)im)->tex)); }   // (debug: IDM_TEX3D)
+     return r;
+ }
+ static VkResult VKAPI_CALL idm_BindImageMemory2(VkDevice d, uint32_t n, const VkBindImageMemoryInfo *i) {
+@@ -1152,7 +1222,8 @@
+     return VK_SUCCESS;
+ }
+ static void VKAPI_CALL idm_GetImageSubresourceLayout(VkDevice d, VkImage im, const VkImageSubresource *s, VkSubresourceLayout *l) {
+-    (void)d; (void)im; (void)s; memset(l, 0, sizeof *l);   // optimal images only: no linear layout to report
++    (void)d; (void)s; memset(l, 0, sizeof *l);   // optimal images have none to report
++    uint32_t p = linear_pitch((RnImage *)im); if (p) { l->rowPitch = p; l->size = l->arrayPitch = l->depthPitch = (uint64_t)p * ((RnImage *)im)->ci.extent.height; }
+ }
+ static RnImageView *view_take(RnImageView *fresh);   // (below: records reused)
+ int idm_block_kind(uint32_t image_format, uint32_t view_format);   // upload.m: block views
+@@ -1615,6 +1686,7 @@
+ };
+ static PFN_vkVoidFunction lookup(const char *name, int max_level) {
+     if (!name || strncmp(name, "vk", 2)) return NULL;
++    extern PFN_vkVoidFunction idm_sec_lookup(const char *); if (max_level >= 2) { PFN_vkVoidFunction s = idm_sec_lookup(name); if (s) return s; }
+     for (size_t i = 0; i < N(entries); i++)
+         if (!strcmp(entries[i].name, name)) return entries[i].level <= max_level ? entries[i].fn : NULL;
+     return NULL;
+@@ -1651,6 +1723,7 @@
+ #define STUB100(X, a) STUB10(X,a,0) STUB10(X,a,1) STUB10(X,a,2) STUB10(X,a,3) STUB10(X,a,4) STUB10(X,a,5) STUB10(X,a,6) STUB10(X,a,7) STUB10(X,a,8) STUB10(X,a,9)
+ #define STUB1000(X) STUB100(X,0) STUB100(X,1) STUB100(X,2) STUB100(X,3) STUB100(X,4) STUB100(X,5) STUB100(X,6) STUB100(X,7) STUB100(X,8) STUB100(X,9)
+ STUB1000(STUB_DEF)
++PFN_vkVoidFunction idm_fn(const char *n) { return lookup(n, 2); }   // detroit.m
+ static const PFN_vkVoidFunction stub_fn[PROBE_STUBS] = { STUB1000(STUB_REF) };
+ static PFN_vkVoidFunction probe_stub(const char *name) {
+     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static uint32_t n;
+diff -ruN a/src/idm.h b/src/idm.h
+--- a/src/idm.h	2026-12-25 21:28:14
++++ b/src/idm.h	2026-12-25 22:35:58
+@@ -75,6 +75,7 @@
+     uint32_t ncolor;
+     uint32_t color[8], resolve[8];   // attachment indices (VK_ATTACHMENT_UNUSED: none)
+     uint32_t depth;
++    uint32_t zres; VkResolveModeFlagBits zmode, smode;   // the depth and stencil resolve: attachment index + 1 (0: none), how
+     uint32_t samples;
+     VkPipelineStageFlags dep_in, dep_out;   // the external dependencies' later stages: of this pass, of what follows it
+     RnPassInfo info;                 // the formats pipelines are made for (subpass 0)
+@@ -97,7 +98,7 @@
+ RnShaderInfo *idm_shader_stage(IdmShader *s, const char *entry, int stage, const VkSpecializationInfo *spec,
+                                const IdmPipelineLayout *layout, void **function);
+ // mesh shaders (VK_EXT_mesh_shader, VK_NV_mesh_shader as EXT's: nvmesh.cpp): their stages after the renderer's
+-enum { IDM_TASK = RN_STAGES, IDM_MESH };
++enum { IDM_TASK = RN_STAGES, IDM_MESH, IDM_TVERT, IDM_TESC, IDM_TESE };   // (the last three: tessellation, tess.m)
+ bool idm_probe_on(void);   // IDM_PROBE=1, or a game that asks for Vulkan 1.3 (icd.m)
+ typedef struct IdmMeshStage { int nv; int draw_index; int draw_id; } IdmMeshStage;   // an NV stage; its idm_draw buffer index (-1: none); a vertex shader reads gl_DrawID
+ // as idm_shader_stage, for a task or mesh stage; first: the pipeline's first stage
+@@ -113,6 +114,14 @@
+        IDM_DYN_WR_MASK = 32, IDM_DYN_REF = 64, IDM_DYN_CULL = 128, IDM_DYN_FRONT = 256 };
+ typedef struct IdmVa { uint8_t loc, binding; uint32_t offset, fmt; } IdmVa;   // a vertex attribute (VkFormat fmt)
+ typedef struct IdmKonst { uint32_t id; char type; uint32_t value; } IdmKonst;     // a function constant (shader.m)
++// a pipeline with tessellation: the stages that run as kernels before the draw (tess.m)
++typedef struct IdmTess {
++    RnShaderInfo *vs, *cs; void *vs_pso, *cs_pso;   // vertex and control stage
++    uint32_t vsize, csize;           // bytes of a vertex, of a control point
++    uint32_t cp, op;                 // a patch's points before and after the control stage
++    uint32_t spacing, ccw;           // 0 equal, 1 fractional even, 2 fractional odd
++    uint32_t vs_group, cs_group;     // threads in a group
++} IdmTess;
+ typedef struct IdmPipeline {
+     RnPipeline rn;                   // first: what the draw code reads
+     IdmPipelineLayout *layout;
+@@ -125,6 +134,7 @@
+     pthread_mutex_t mu;              // depth-stencil states for dynamic stencil masks
+     struct { uint32_t key; void *dss; } masks[32]; uint32_t nmasks;
+     // a mesh pipeline (rn.mtl from MTLMeshRenderPipelineDescriptor; rn.stage[RN_FRAG] its fragment stage)
++    bool fan;                        // a triangle fan (cmd.m, idm_CmdDraw)
+     bool mesh, nv;                   // nv: drawn with vkCmdDrawMeshTasks*NV
+     RnShaderInfo *task, *mesh_si;    // the task (object) and mesh stages
+     uint32_t obj_wg[3], mesh_wg[3];  // threads per object and mesh threadgroup
+@@ -138,7 +148,12 @@
+     // indirect draw, the form (id<MTLRenderPipelineState>), 1 made / -1 not, the buffer index of the bound lengths
+     IdmVa va[32]; uint32_t nva;
+     void *desc, *vchk; int vchk_state, vchk_len_index;
++    IdmTess *tess;                   // NULL: none
+ } IdmPipeline;
++IdmTess *idm_tess_new(const VkGraphicsPipelineCreateInfo *ci, const IdmPipelineLayout *layout, const char *name);
++void idm_tess_free(IdmTess *t);
++void *idm_tess_kernel(int k);        // 0 prep, 1 count, 2 sum, 3 emit
++void idm_split_ready(void);          // cmd.m: render passes can be split from now on
+ int idm_vtx_check(void);                     // 0 off, 1 indirect draws, 2 every draw (IDM_VTX_CHECK)
+ void *idm_vchk_pipeline(IdmPipeline *ip);    // its checked form, made on first use; NULL: none
+ char *idm_vchk_source(const char *msl, const char *fn, const IdmPipeline *ip, int *len_index, const char **why);
+@@ -157,6 +172,7 @@
+     RnCmd rn;                        // first: the dispatchable word, the open Metal command buffer and encoder
+     struct IdmCmdPool *pool;
+     struct IdmCmd *pool_next;
++    void *sec;   // a secondary buffer's kept calls (secondary.m)
+     uint8_t stream;                  // this recording's order (idm_stream's values), chosen when it begins
+     IdmLate *late; uint32_t cap_late;   // kept from one recording to the next (nlate is reset)
+     struct IdmArgPiece *arg_pieces; uint32_t arg_at;   // its own argument memory (cmd.m): the pieces this recording took, the fill of the newest
+@@ -167,11 +183,12 @@
+     // (here, above what vkBeginCommandBuffer zeroes. Below it the pointer was zeroed at each
+     // begin and its 60 KB never freed: one block for each command buffer begun that had an indirect dispatch.)
+     void *clamp;                     // the indirect dispatch counts checked since the last barrier (cmd.m, IDM_CLAMP); kept from one recording to the next, emptied at each begin
++    void *tess;                      // a tessellated draw's memory (tess_cmd.h); kept from one recording to the next
+     uint32_t submits;                // times submitted since it was recorded
+     // bound state
+     IdmPipeline *gfx, *comp;
+     RnSet *gfx_sets[RN_SETS], *comp_sets[RN_SETS];
+-    uint32_t gfx_dyn[RN_SETS][16], comp_dyn[RN_SETS][16];   // dynamic offsets per set
++    uint32_t gfx_dyn[RN_SETS][16], comp_dyn[RN_SETS][16], rt_dyn[RN_SETS][16];   // dynamic offsets per set
+     struct { RnBuffer *b; VkDeviceSize off; } vb[16];
+     RnBuffer *ib; VkDeviceSize ib_off; bool ib32;
+     uint32_t push[64];
+@@ -197,7 +214,7 @@
+     // recording (cmd.m, idm_cmd_tables_refresh)
+     struct { RnSet *set; uint64_t sig; uint32_t idx; } tables[64]; uint32_t ntables, tables_over;
+     // the frame dump (dump.m): the pipelines the open encoder ran
+-    char dbg_pipe[6][17]; uint32_t dbg_npipe, dbg_more;
++    char dbg_pipe[64][17]; uint32_t dbg_npipe, dbg_more;
+     uint32_t nlate, late_over;       // small sets noted (IdmLate), notes over the limit
+     IdmRb rb[4]; uint32_t nrb;       // IDM_LOG=1's indirect readback (cmd.m)
+ } IdmCmd;
+@@ -314,6 +331,7 @@
+ typedef struct IdmCmdPool { uint32_t family; IdmCmd *cmds; pthread_mutex_t mu; } IdmCmdPool;
+ 
+ // ---- ray tracing (rtprog.m, rtconv.cpp; upstream's rn_rt.m does the rest): an M3 or later, IDM_RT=0: off ----
++#define IDM_REAL_SET(s) (s)   // KSA: up to 16 sets, none for moving buffers alone. Was ((s) & 3)   // Detroit: a shader's table s + 4 holds the moving buffers of the game's set s (convert.cpp)
+ struct IdmConvBind; struct IdmConvSpec;
+ uint32_t idm_layout_binds(const IdmPipelineLayout *layout, struct IdmConvBind *bind, uint32_t max);   // shader.m
+ uint32_t idm_spec_values(const VkSpecializationInfo *spec, struct IdmConvSpec *sp, uint32_t max);
+diff -ruN a/src/idm_funcs.h b/src/idm_funcs.h
+--- a/src/idm_funcs.h	2026-12-25 21:28:14
++++ b/src/idm_funcs.h	2026-12-25 21:28:15
+@@ -43,6 +43,22 @@
+ // compute
+ IDM_EXTERN(void, CmdDispatch, (VkCommandBuffer, uint32_t, uint32_t, uint32_t))
+ IDM_EXTERN(void, CmdDispatchIndirect, (VkCommandBuffer, VkBuffer, VkDeviceSize))
++// detroit.m
++IDM_EXTERN(VkResult, CreateEvent, (VkDevice, const VkEventCreateInfo *, const VkAllocationCallbacks *, VkEvent *))
++IDM_EXTERN(void, DestroyEvent, (VkDevice, VkEvent, const VkAllocationCallbacks *))
++IDM_EXTERN(VkResult, GetEventStatus, (VkDevice, VkEvent))
++IDM_EXTERN(VkResult, SetEvent, (VkDevice, VkEvent))
++IDM_EXTERN(VkResult, ResetEvent, (VkDevice, VkEvent))
++IDM_EXTERN(void, CmdSetEvent, (VkCommandBuffer, VkEvent, VkPipelineStageFlags))
++IDM_EXTERN(void, CmdResetEvent, (VkCommandBuffer, VkEvent, VkPipelineStageFlags))
++IDM_EXTERN(void, CmdWaitEvents, (VkCommandBuffer, uint32_t, const VkEvent *, VkPipelineStageFlags, VkPipelineStageFlags, uint32_t, const VkMemoryBarrier *,
++                                 uint32_t, const VkBufferMemoryBarrier *, uint32_t, const VkImageMemoryBarrier *))
++IDM_EXTERN(void, CmdSetDepthBounds, (VkCommandBuffer, float, float))
++IDM_EXTERN(void, GetDeviceMemoryCommitment, (VkDevice, VkDeviceMemory, VkDeviceSize *))
++IDM_EXTERN(void, TrimCommandPool, (VkDevice, VkCommandPool, VkCommandPoolTrimFlags))
++IDM_EXTERN(VkResult, CreateDescriptorUpdateTemplate, (VkDevice, const VkDescriptorUpdateTemplateCreateInfo *, const VkAllocationCallbacks *, VkDescriptorUpdateTemplate *))
++IDM_EXTERN(void, DestroyDescriptorUpdateTemplate, (VkDevice, VkDescriptorUpdateTemplate, const VkAllocationCallbacks *))
++IDM_EXTERN(void, UpdateDescriptorSetWithTemplate, (VkDevice, VkDescriptorSet, VkDescriptorUpdateTemplate, const void *))
+ // barriers and transfers
+ IDM_EXTERN(void, CmdPipelineBarrier, (VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, uint32_t,
+                                       const VkMemoryBarrier *, uint32_t, const VkBufferMemoryBarrier *, uint32_t, const VkImageMemoryBarrier *))
+diff -ruN a/src/pipeline.m b/src/pipeline.m
+--- a/src/pipeline.m	2026-12-25 21:28:14
++++ b/src/pipeline.m	2026-12-25 23:18:28
+@@ -45,6 +45,7 @@
+     if (ci->setLayoutCount > RN_SETS) IDM_ONCE(4, "a pipeline layout with %u sets (%d are taken)\n", ci->setLayoutCount, RN_SETS);
+     for (uint32_t i = 0; i < l->nset; i++) {
+         RnSetLayout *s = (RnSetLayout *)ci->pSetLayouts[i];
++        rn_set_layout_hold(s);   // (the game may destroy it before the pipelines are made)
+         l->set[i] = s;
+         for (uint32_t b = 0; s && b < s->nbind; b++)
+             if (s->bind[b].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || s->bind[b].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+@@ -60,15 +61,27 @@
+ }
+ 
+ // ---------------- pipeline caches: none (each stage is converted once per process, macOS keeps the compiled code) ----
++typedef struct { size_t size; } IdmPCache;   // the size it was given; the content is only the header, zeros after it
+ VkResult VKAPI_CALL idm_CreatePipelineCache(VkDevice d, const VkPipelineCacheCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineCache *out) {
+-    (void)d; (void)ci; (void)a;
+-    *out = (VkPipelineCache)calloc(1, 16);
++    (void)d; (void)a;
++    IdmPCache *k = calloc(1, sizeof *k); k->size = ci && ci->initialDataSize > 32 ? ci->initialDataSize : 32;
++    IDM_ONCE(8, "pipeline cache made, %zu bytes given\n", ci ? ci->initialDataSize : 0);
++    *out = (VkPipelineCache)k;
+     return VK_SUCCESS;
+ }
+ void VKAPI_CALL idm_DestroyPipelineCache(VkDevice d, VkPipelineCache c, const VkAllocationCallbacks *a) { (void)d; (void)a; free((void *)c); }
++void idm_shown_properties(VkPhysicalDeviceProperties *p);   // icd.m: as the game reads them
+ VkResult VKAPI_CALL idm_GetPipelineCacheData(VkDevice d, VkPipelineCache c, size_t *size, void *data) {
+-    (void)d; (void)c; (void)data;
+-    *size = 0;
++    (void)d;
++    size_t n = c ? ((IdmPCache *)c)->size : 32;
++    IDM_ONCE(4, "pipeline cache data asked: %s, %zu bytes\n", data ? "content" : "size", n);
++    if (!data) { *size = n; return VK_SUCCESS; }
++    if (*size < 32) { *size = 0; return VK_INCOMPLETE; }
++    VkPhysicalDeviceProperties pr; idm_shown_properties(&pr);
++    uint32_t h[4] = {32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, pr.vendorID, pr.deviceID};
++    n = MIN(n, *size); memset(data, 0, n);
++    memcpy(data, h, 16); memcpy((uint8_t *)data + 16, pr.pipelineCacheUUID, 16);
++    *size = n;
+     return VK_SUCCESS;
+ }
+ VkResult VKAPI_CALL idm_MergePipelineCaches(VkDevice d, VkPipelineCache dst, uint32_t n, const VkPipelineCache *src) {
+@@ -131,6 +144,16 @@
+ void VKAPI_CALL idm_DestroyFramebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { (void)d; (void)a; free((void *)f); }
+ 
+ // ---------------- the Vulkan to Metal tables (rn_pipeline.m) ----------------
++static bool int_format(MTLPixelFormat f) {   // integer colour formats: Metal cannot blend them
++    switch (f) {
++    case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint: case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint:
++    case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint: case MTLPixelFormatRGB10A2Uint:
++    case MTLPixelFormatR16Uint: case MTLPixelFormatR16Sint: case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint:
++    case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint:
++    case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: return true;
++    default: return false;
++    }
++}
+ static MTLVertexFormat vertex_format(VkFormat f) {
+     switch (f) {
+     case VK_FORMAT_R32_SFLOAT: return MTLVertexFormatFloat;
+@@ -163,10 +186,10 @@
+     case VK_FORMAT_R8G8_UNORM: return MTLVertexFormatUChar2Normalized;
+     case VK_FORMAT_R8G8_SNORM: return MTLVertexFormatChar2Normalized;
+     case VK_FORMAT_R8G8_UINT: return MTLVertexFormatUChar2;
+-    case VK_FORMAT_R8G8B8A8_UNORM: return MTLVertexFormatUChar4Normalized;
+-    case VK_FORMAT_R8G8B8A8_SNORM: return MTLVertexFormatChar4Normalized;
+-    case VK_FORMAT_R8G8B8A8_UINT: return MTLVertexFormatUChar4;
+-    case VK_FORMAT_R8G8B8A8_SINT: return MTLVertexFormatChar4;
++    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return MTLVertexFormatUChar4Normalized;
++    case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_A8B8G8R8_SNORM_PACK32: return MTLVertexFormatChar4Normalized;
++    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_A8B8G8R8_UINT_PACK32: return MTLVertexFormatUChar4;
++    case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_A8B8G8R8_SINT_PACK32: return MTLVertexFormatChar4;
+     case VK_FORMAT_B8G8R8A8_UNORM: return MTLVertexFormatUChar4Normalized_BGRA;
+     case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return MTLVertexFormatUInt1010102Normalized;
+     case VK_FORMAT_A2B10G10R10_SNORM_PACK32: return MTLVertexFormatInt1010102Normalized;
+@@ -241,7 +264,7 @@
+     if (p->rn.dsd) RN_RELEASE(p->rn.dsd);
+     for (uint32_t i = 0; i < p->nmasks; i++) rn_defer_release(p->masks[i].dss);
+     for (int i = 0; i < RN_STAGES; i++) idm_shader_info_free(p->rn.stage[i]);
+-    idm_shader_info_free(p->task); idm_shader_info_free(p->mesh_si);
++    idm_shader_info_free(p->task); idm_shader_info_free(p->mesh_si); idm_tess_free(p->tess);
+     if (p->desc) CFRelease(p->desc);
+     if (p->vchk) rn_defer_release(p->vchk);
+     pthread_mutex_destroy(&p->mu);
+@@ -350,6 +373,109 @@
+                        (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - pipe_slots[i].t0) / 1e9, pipe_slots[i].info);
+     }
+ }
++// (Found with Detroit: Become Human.) Metal wants every pixel shader input written by the vertex shader and a colour output of the image's kind; Vulkan leaves both undefined.
++// The shader's source again: the missing inputs as (unwritten) vertex outputs, float4 outputs into a uint image as uint4.
++extern char *idm_shader_vertex_source(void *fn, IdmKonst **k, uint32_t *nk);
++static id<MTLFunction> again(NSString *src, NSString *name, IdmKonst *k, uint32_t nk, NSError **e) {
++    MTLCompileOptions *o = [MTLCompileOptions new]; o.languageVersion = [src containsString:@"vertex_value<"] ? MTLLanguageVersion4_0 : MTLLanguageVersion3_0;
++    extern void idm_math_mode(void *); idm_math_mode((__bridge void *)o);
++    id<MTLLibrary> lib = [dev() newLibraryWithSource:src options:o error:e];
++    if (!lib) return nil;
++    if (!nk && ![src containsString:@"[[function_constant("]) return [lib newFunctionWithName:name];
++    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
++    for (uint32_t i = 0; i < nk; i++) { uint32_t v = k[i].value; bool b = v != 0;
++        if (k[i].type == 'b') [cv setConstantValue:&b type:MTLDataTypeBool atIndex:k[i].id];
++        else [cv setConstantValue:&v type:k[i].type == 'f' ? MTLDataTypeFloat : k[i].type == 'i' ? MTLDataTypeInt : MTLDataTypeUInt atIndex:k[i].id]; }
++    return [lib newFunctionWithName:name constantValues:cv error:e];
++}
++// A pipeline that may run from an indirect command buffer is refused ("Internal error during function compilation"; AGX: second-level
++// indirections) when its fragment shader asks for sample positions while it reads its tables: the positions are Metal's fixed ones, written in as numbers.
++static id<MTLRenderPipelineState> positions_as_numbers(MTLRenderPipelineDescriptor *d, NSError **err, const char *name) {
++    if (!d.supportIndirectCommandBuffers || !d.fragmentFunction) return nil;
++    IdmKonst *k = NULL; uint32_t nk = 0; NSError *e = nil; id<MTLRenderPipelineState> ps = nil;
++    char *f = idm_shader_vertex_source((__bridge void *)d.fragmentFunction, &k, &nk);
++    if (f && strstr(f, "get_sample_position(gl_SampleID)")) {
++        NSUInteger n = MAX(d.rasterSampleCount, 1u); MTLSamplePosition at[16] = {{0.5f, 0.5f}};
++        if (n > 1 && n <= 16) [dev() getDefaultSamplePositions:at count:n];
++        NSString *t = @""; for (NSUInteger i = 0; i < n && i < 16; i++) t = [t stringByAppendingFormat:@"%s%.4f %.4f", i ? ", " : "", at[i].x, at[i].y];
++        NSString *src = [@(f) stringByReplacingOccurrencesOfString:@"get_sample_position(gl_SampleID)" withString:@"idm_sample_at[gl_SampleID]"];
++        // (pairs of numbers as float2)
++        NSMutableString *tab = [NSMutableString stringWithFormat:@"using namespace metal;\nconstant float2 idm_sample_at[%lu] = {", (unsigned long)MIN(n, 16u)];
++        for (NSUInteger i = 0; i < n && i < 16; i++) [tab appendFormat:@"%sfloat2(%.6ff, %.6ff)", i ? ", " : "", at[i].x, at[i].y];
++        [tab appendString:@"};\n"];
++        NSRange u = [src rangeOfString:@"using namespace metal;\n"];
++        id<MTLFunction> fn = u.location == NSNotFound ? nil : again([src stringByReplacingCharactersInRange:u withString:tab], d.fragmentFunction.name, k, nk, &e);
++        if (fn) { d.fragmentFunction = fn; ps = [dev() newRenderPipelineStateWithDescriptor:d error:&e]; }
++        IDM_ONCE(8, "pipeline %s: sample positions (%lu: %s) written in as numbers: %s\n", name, (unsigned long)n, t.UTF8String, ps ? "made" : e.localizedDescription.UTF8String ?: "no source");
++        if (!ps && e) *err = e;
++    }
++    free(f); free(k);
++    return ps;
++}
++static id<MTLRenderPipelineState> matched(MTLRenderPipelineDescriptor *d, NSError *err, const char *name) {
++    NSString *why = err.localizedDescription ?: @"";
++    bool link = [why containsString:@"mismatching vertex shader output"], kind = [why containsString:@"is not compatible with a MTLPixelFormat"];
++    if (!link && !kind) return nil;
++    IdmKonst *kv = NULL, *kf = NULL; uint32_t nv = 0, nf = 0;
++    char *v = idm_shader_vertex_source((__bridge void *)d.vertexFunction, &kv, &nv), *f = idm_shader_vertex_source((__bridge void *)d.fragmentFunction, &kf, &nf);
++    id<MTLRenderPipelineState> ps = nil; NSError *e = nil;
++    if (v && f && link) {
++        NSString *vs = @(v), *fs = @(f), *add = @"";
++        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"^\\s*(\\w+) (\\w+) \\[\\[(user\\(locn\\d+(?:_\\d+)?\\))([^\\]]*)\\]\\];" options:NSRegularExpressionAnchorsMatchLines error:nil];
++        for (NSTextCheckingResult *m in [re matchesInString:fs options:0 range:NSMakeRange(0, fs.length)]) {
++            NSString *loc = [fs substringWithRange:[m rangeAtIndex:3]], *ty = [fs substringWithRange:[m rangeAtIndex:1]];
++            if (![vs containsString:loc]) add = [add stringByAppendingFormat:@"    %@ idm_unwritten_%lu [[%@]];\n", ty, (unsigned long)add.length, loc];
++        }
++        NSRange st = [vs rangeOfString:[d.vertexFunction.name stringByAppendingString:@"_out\n{\n"]];
++        if (st.location == NSNotFound) { NSRange q = [vs rangeOfString:@"_out\n{\n"]; st = q; }
++        // an input wider, narrower or of another kind than the output at the same place: read as the output is, then converted
++        NSString *fs2 = fs; NSString *conv = @"";
++        for (NSTextCheckingResult *m in [re matchesInString:fs options:0 range:NSMakeRange(0, fs.length)]) {
++            NSString *ty = [fs substringWithRange:[m rangeAtIndex:1]], *nm = [fs substringWithRange:[m rangeAtIndex:2]], *loc = [fs substringWithRange:[m rangeAtIndex:3]], *rest = [fs substringWithRange:[m rangeAtIndex:4]];
++            for (NSTextCheckingResult *q in [re matchesInString:vs options:0 range:NSMakeRange(0, vs.length)]) {
++                if (![[vs substringWithRange:[q rangeAtIndex:3]] isEqualToString:loc]) continue;
++                NSString *tv = [vs substringWithRange:[q rangeAtIndex:1]];
++                if ([tv isEqualToString:ty]) continue;
++                NSCharacterSet *dg = [NSCharacterSet decimalDigitCharacterSet];
++                int a = MAX(1, [[tv stringByTrimmingCharactersInSet:dg.invertedSet] intValue]), b = MAX(1, [[ty stringByTrimmingCharactersInSet:dg.invertedSet] intValue]);
++                NSString *bt = [ty stringByTrimmingCharactersInSet:dg], *vb = [tv stringByTrimmingCharactersInSet:dg], *x = [NSString stringWithFormat:@"in.%@_v", nm];
++                if (![bt isEqualToString:vb]) x = [NSString stringWithFormat:@"as_type<%@%@>(%@)", bt, a > 1 ? @(a) : @"", x];
++                static const char *const sw[] = {"", ".x", ".xy", ".xyz"}, *const pad[] = {"", ", 0", ", 0, 0", ", 0, 0, 0"};
++                if (b < a) x = [x stringByAppendingString:@(sw[b])]; else if (b > a) x = [NSString stringWithFormat:@"%@(%@%s)", ty, x, pad[b - a]];
++                fs2 = [fs2 stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%@ %@ [[%@%@]];", ty, nm, loc, rest] withString:[NSString stringWithFormat:@"%@ %@_v [[%@%@]];", tv, nm, loc, rest]];
++                fs2 = [fs2 stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"\\bin\\.%@\\b", nm] withString:x options:NSRegularExpressionSearch range:NSMakeRange(0, fs2.length)];
++                conv = [conv stringByAppendingFormat:@" %@ %@ -> %@", loc, tv, ty];
++            }
++        }
++        IDM_ONCE(6, "pipeline %s: vertex outputs added:%s%s; read as another kind:%s\n", name, add.length ? "\n" : " none", add.UTF8String, conv.UTF8String);
++        if (conv.length) {
++            id<MTLFunction> fn = again(fs2, d.fragmentFunction.name, kf, nf, &e);
++            if (fn) { d.fragmentFunction = fn; if (!add.length) ps = [dev() newRenderPipelineStateWithDescriptor:d error:&e]; }
++        }
++        if (add.length && st.location != NSNotFound) {
++            id<MTLFunction> fn = again([vs stringByReplacingCharactersInRange:NSMakeRange(NSMaxRange(st), 0) withString:add], d.vertexFunction.name, kv, nv, &e);
++            if (fn) { d.vertexFunction = fn; ps = [dev() newRenderPipelineStateWithDescriptor:d error:&e]; }
++        }
++    } else if (f && kind) {
++        NSString *fs = @(f); NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"float4 (\\w+) \\[\\[color\\((\\d+)\\)" options:0 error:nil];
++        for (NSTextCheckingResult *m in [re matchesInString:@(f) options:0 range:NSMakeRange(0, strlen(f))]) {
++            NSString *n = [@(f) substringWithRange:[m rangeAtIndex:1]]; int k = [[@(f) substringWithRange:[m rangeAtIndex:2]] intValue];
++            MTLPixelFormat pf = d.colorAttachments[k].pixelFormat;
++            if (pf != MTLPixelFormatR32Uint && pf != MTLPixelFormatRG32Uint && pf != MTLPixelFormatRGBA32Uint && pf != MTLPixelFormatR16Uint && pf != MTLPixelFormatR8Uint && pf != MTLPixelFormatRGBA8Uint) continue;
++            fs = [fs stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"float4 %@ [[color(%d)", n, k] withString:[NSString stringWithFormat:@"uint4 %@ [[color(%d)", n, k]];
++            fs = [fs stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"out\\.%@ = (.*);", n] withString:[NSString stringWithFormat:@"out.%@ = uint4($1);", n] options:NSRegularExpressionSearch range:NSMakeRange(0, fs.length)];
++        }
++        id<MTLFunction> fn = again(fs, d.fragmentFunction.name, kf, nf, &e);
++        if (fn) { d.fragmentFunction = fn; ps = [dev() newRenderPipelineStateWithDescriptor:d error:&e]; }
++    }
++    if (!ps && getenv("MGT_LOGS")) {   // both sources, to read offline
++        char b[1200]; static _Atomic int n; int k = n++;
++        if (k < 20) for (int i = 0; i < 2; i++) { snprintf(b, sizeof b, "%s/kiln/failed/detroit-%d-%s.%s.metal", getenv("MGT_LOGS"), k, name, i ? "frag" : "vert"); FILE *o = fopen(b, "w"); if (o) { fputs((i ? f : v) ?: "none", o); fclose(o); } }
++    }
++    if (!ps) IDM_ONCE(12, "pipeline %s: matched again, still refused: %s\n", name, e.localizedDescription.UTF8String ?: "no source kept");
++    free(v); free(f); free(kv); free(kf);
++    return ps;
++}
+ static IdmPipeline *graphics(const VkGraphicsPipelineCreateInfo *ci) {
+     IdmPipeline *ip = pipeline_new(ci->layout);
+     RnPipeline *p = &ip->rn;
+@@ -357,24 +483,37 @@
+     id<MTLFunction> obj_fn = nil, mesh_fn = nil;
+     bool has_task = false;
+     STEP(1);
+-    for (uint32_t i = 0; i < ci->stageCount; i++) has_task |= ci->pStages[i].stage == VK_SHADER_STAGE_TASK_BIT_EXT;
++    bool tess = false;
++    for (uint32_t i = 0; i < ci->stageCount; i++) { has_task |= ci->pStages[i].stage == VK_SHADER_STAGE_TASK_BIT_EXT; tess |= ci->pStages[i].stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT; }
++    if (tess) {   // vertex and control stage as kernels; without them it is drawn as before, its stages left out
++        for (uint32_t i = 0; i < ci->stageCount; i++) if (ci->pStages[i].stage == VK_SHADER_STAGE_VERTEX_BIT && ci->pStages[i].module) snprintf(p->name, sizeof p->name, "%016llx", (unsigned long long)((IdmShader *)ci->pStages[i].module)->hash);
++        static int off = -1; if (off < 0) { const char *v = getenv("IDM_TESS"); off = v && *v == '0'; }
++        ip->tess = off ? NULL : idm_tess_new(ci, ip->layout, p->name);
++        if (ip->tess) idm_split_ready();
++    }
+     for (uint32_t i = 0; i < ci->stageCount; i++) {
+         const VkPipelineShaderStageCreateInfo *st = &ci->pStages[i];
+         IdmShader *s = (IdmShader *)st->module;
+         int k = st->stage == VK_SHADER_STAGE_VERTEX_BIT ? RN_VERT : st->stage == VK_SHADER_STAGE_FRAGMENT_BIT ? RN_FRAG
+               : st->stage == VK_SHADER_STAGE_TASK_BIT_EXT && idm_mesh_on() ? IDM_TASK
+               : st->stage == VK_SHADER_STAGE_MESH_BIT_EXT && idm_mesh_on() ? IDM_MESH : -1;   // (NV's stage bits are EXT's)
++        if (ip->tess) {
++            if (st->stage == VK_SHADER_STAGE_VERTEX_BIT || st->stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) continue;
++            if (st->stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) k = IDM_TESE;
++        }
+         if (k < 0) { IDM_ONCE(8, "pipeline: stage 0x%x not supported\n", st->stage); continue; }
+         STEP(100 + (int)i * 10 + k);
+         void *fnp = NULL;
+         IdmMeshStage ms = {0, -1, 0};
+-        RnShaderInfo *si = k >= IDM_TASK ? idm_mesh_stage(s, st->pName, k, k == IDM_TASK || !has_task, st->pSpecializationInfo, ip->layout, &fnp, &ms)
++        RnShaderInfo *si = k == IDM_TESE ? idm_mesh_stage(s, st->pName, k, (int)ip->tess->op, st->pSpecializationInfo, ip->layout, &fnp, &ms)
++                         : k >= IDM_TASK ? idm_mesh_stage(s, st->pName, k, k == IDM_TASK || !has_task, st->pSpecializationInfo, ip->layout, &fnp, &ms)
+                          : k == RN_VERT ? idm_mesh_stage(s, st->pName, k, 0, st->pSpecializationInfo, ip->layout, &fnp, &ms)   // (ms: gl_DrawID read)
+                                          : idm_shader_stage(s, st->pName, k, st->pSpecializationInfo, ip->layout, &fnp);
+         if (!si) { pipeline_free(ip); return NULL; }
+         STEP(105 + (int)i * 10);
+         id<MTLFunction> fn = (__bridge_transfer id<MTLFunction>)fnp;
+         if (k == RN_VERT) { d.vertexFunction = fn; p->stage[k] = si; ip->vs_draw_id = ms.draw_id != 0; }
++        else if (k == IDM_TESE) { d.vertexFunction = fn; p->stage[RN_VERT] = si; }
+         else if (k == RN_FRAG) { d.fragmentFunction = fn; p->stage[k] = si; }
+         else if (k == IDM_TASK) { obj_fn = fn; ip->task = si; memcpy(ip->obj_wg, si->wg, sizeof ip->obj_wg); }
+         else { mesh_fn = fn; ip->mesh_si = si; memcpy(ip->mesh_wg, si->wg, sizeof ip->mesh_wg); }
+@@ -385,7 +524,7 @@
+     if (!d.vertexFunction && !ip->mesh) { pipeline_free(ip); return NULL; }
+     STEP(200);
+     // vertex input: binding b -> buffer index RN_VB_INDEX(b) (none for mesh shaders)
+-    const VkPipelineVertexInputStateCreateInfo *vi = ip->mesh ? NULL : ci->pVertexInputState;
++    const VkPipelineVertexInputStateCreateInfo *vi = ip->mesh || ip->tess ? NULL : ci->pVertexInputState;
+     MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+     uint64_t given = 0;     // locations with an attribute
+     int top = -1;           // the highest binding
+@@ -433,6 +572,12 @@
+         zeros++;
+         IDM_ONCE(16, "pipeline %s: shader input %s(%lu) has no vertex attribute: it reads zeros\n", p->name, va.name.UTF8String ?: "?", (unsigned long)loc);
+     }
++    for (uint32_t i = 0; vi && i < vi->vertexBindingDescriptionCount; i++) {   // (Metal aborts on a buffer no attribute reads)
++        uint32_t b = vi->pVertexBindingDescriptions[i].binding; bool read = false;
++        for (uint32_t k = 0; k < vi->vertexAttributeDescriptionCount; k++)
++            read |= vi->pVertexAttributeDescriptions[k].binding == b && vertex_format(vi->pVertexAttributeDescriptions[k].format) != MTLVertexFormatInvalid;
++        if (!read) { vd.layouts[RN_VB_INDEX(b)] = nil; IDM_ONCE(4, "pipeline %s: vertex buffer %u (stride %u) is read by no attribute: left out\n", p->name, b, vi->pVertexBindingDescriptions[i].stride); }
++    }
+     if (given || zeros) d.vertexDescriptor = vd;
+     STEP(300);
+     // targets: the render pass's first subpass
+@@ -486,8 +631,10 @@
+             c.pixelFormat = (MTLPixelFormat)pass->color[i];
+             if (cb && i < cb->attachmentCount) {
+                 const VkPipelineColorBlendAttachmentState *b = &cb->pAttachments[i];
+-                c.blendingEnabled = b->blendEnable;
+-                ip->blends |= b->blendEnable != VK_FALSE;
++                bool blend = b->blendEnable && !int_format((MTLPixelFormat)pass->color[i]);
++                if (b->blendEnable && !blend) IDM_ONCE(4, "pipeline %s: blending on an integer image left off\n", p->name);
++                c.blendingEnabled = blend;
++                ip->blends |= blend;
+                 c.sourceRGBBlendFactor = blend_factor(b->srcColorBlendFactor);
+                 c.destinationRGBBlendFactor = blend_factor(b->dstColorBlendFactor);
+                 c.rgbBlendOperation = blend_op(b->colorBlendOp);
+@@ -511,7 +658,7 @@
+     STEP(400);
+     const VkPipelineInputAssemblyStateCreateInfo *ia = ip->mesh ? NULL : ci->pInputAssemblyState;
+     VkPrimitiveTopology topo = ia ? ia->topology : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+-    if (topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) IDM_ONCE(4, "pipeline: triangle fans are drawn as lists\n");
++    ip->fan = topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+     p->prim = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? MTLPrimitiveTypePoint : topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? MTLPrimitiveTypeLine
+             : topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ? MTLPrimitiveTypeLineStrip : topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ? MTLPrimitiveTypeTriangleStrip
+             : MTLPrimitiveTypeTriangle;
+@@ -560,6 +707,8 @@
+         ps = on_big_stack(^id { NSError *e = nil; id r = [dev() newRenderPipelineStateWithDescriptor:d error:&e]; e2 = e; return r; });
+         err = e2;
+     }
++    if (!ps && !ip->mesh && err) ps = positions_as_numbers(d, &err, p->name);
++    if (!ps && !ip->mesh && err) ps = matched(d, err, p->name);
+     ns_gfx += rn_now() - t0;
+     STEP(510);
+     if (!ps) {
+diff -ruN a/src/rtapi.m b/src/rtapi.m
+--- a/src/rtapi.m	2026-12-25 21:28:14
++++ b/src/rtapi.m	2026-12-25 21:28:15
+@@ -78,7 +78,10 @@
+                                     const VkStridedDeviceAddressRegionKHR *ht, const VkStridedDeviceAddressRegionKHR *cl, uint32_t w, uint32_t h, uint32_t d) {
+     IdmCmd *ic = (IdmCmd *)cb; IDM_STREAM(cb);
+     if (cl && cl->size) IDM_ONCE(4, "rt: a trace with callable shaders (not supported: none run)\n");
++    extern void idm_rt_dyn(const void *dyn);
++    idm_rt_dyn(ic->rt_dyn);
+     @autoreleasepool { IDM_CALL(vkCmdTraceRaysKHR, U(cb), U(rg), U(ms), U(ht), U(cl), w, h, d); }
++    idm_rt_dyn(NULL);
+     ic->last_comp_pipe = NULL;   // (the compute encoder now has the trace kernel: the next dispatch sets its own)
+ }
+ 
+diff -ruN a/src/rtconv.cpp b/src/rtconv.cpp
+--- a/src/rtconv.cpp	2026-12-25 21:28:14
++++ b/src/rtconv.cpp	2026-12-25 21:28:15
+@@ -28,6 +28,7 @@
+ #include "conv.h"
+ #include <cstdlib>
+ #include <cstring>
++#include <functional>
+ #include <map>
+ #include <regex>
+ #include <set>
+@@ -521,6 +522,36 @@
+     std::map<uint32_t, std::string> sets;     // argument buffer sets the module declares -> the address space its entry takes
+ };
+ 
++// Functions other than the entry point that trace (Kitten Space Agency's shadow rays): they and all that call them take
++// the trace state too, first in their parameters.
++static bool word_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
++static void pass_state(std::string &msl) {
++    static const std::string P = "thread RtIn& rtin, RtFnTab rtfns";
++    std::set<std::string> done;
++    for (bool more = true; more;) {
++        more = false;
++        for (size_t b = msl.find(")\n{\n"); b != std::string::npos; b = msl.find(")\n{\n", b + 1)) {
++            size_t line = msl.rfind('\n', b); line = line == std::string::npos ? 0 : line + 1;   // a definition is one line
++            size_t lp = msl.find('(', line), end = msl.find("\n}\n", b);
++            if (lp == std::string::npos || lp > b || end == std::string::npos || !word_char(msl[line])) continue;
++            size_t n = lp; while (n > line && word_char(msl[n - 1])) n--;
++            std::string name = msl.substr(n, lp - n);
++            if (name.empty() || done.count(name) || !msl.compare(line, 7, "kernel ") || !msl.compare(lp + 1, 11, "thread RtIn")) continue;
++            size_t c = msl.find("(rtin, rtfns", b);
++            if (c == std::string::npos || c > end) continue;
++            done.insert(name); more = true;
++            // every definition, declaration and call of that name (overloads too)
++            for (size_t at = msl.find(name + "("); at != std::string::npos; at = msl.find(name + "(", at + 1)) {
++                if (at && (word_char(msl[at - 1]) || msl[at - 1] == ':' || msl[at - 1] == '.')) continue;
++                size_t a = at + name.size() + 1, l0 = msl.rfind('\n', at); l0 = l0 == std::string::npos ? 0 : l0 + 1;
++                bool def = word_char(msl[l0]);   // (at the line's start: not inside a body)
++                msl.insert(a, (def ? P : std::string("rtin, rtfns")) + (msl[a] == ')' ? "" : ", "));
++            }
++            break;   // the text moved: from the start
++        }
++    }
++}
++
+ // a module's Metal source (convert.cpp's, entry point s_<hash>) -> namespace m<k> with entry(RtIn&, its parameters)
+ static bool module_msl(int k, uint64_t hash, std::string msl, const std::string &stage, Mod &m, std::string &err) {
+     // lines that belong once to the whole source
+@@ -563,6 +594,13 @@
+         if (e == at + 9 || e >= msl.size() || msl[e] != '(' || !msl.compare(e + 1, 11, "thread RtIn")) continue;
+         msl.insert(e + 1, "rtin, rtfns, ");
+     }
++    pass_state(msl);
++    // an array of top-level structures is a C array in its argument buffer, but SPIRV-Cross hands it to functions as its
++    // own array type: the C array by reference there too (Kitten Space Agency: tlasArray[])
++    if (msl.find("spvUnsafeArray<raytracing::acceleration_structure") != std::string::npos) {
++        static const std::regex as_array(R"((?:thread )?const spvUnsafeArray<(raytracing::acceleration_structure<[^>]*>), (\d+)> (constant|const device|device)& (\w+))");
++        msl = std::regex_replace(msl, as_array, "$3 $1 (&$4)[$2]");
++    }
+     if (!hit_functions(msl, err)) return false;
+     // the entry point -> entry(RtIn&, its parameters without attributes)
+     char fn[40]; snprintf(fn, sizeof fn, "kernel void s_%016llx(", (unsigned long long)hash);
+@@ -623,13 +661,13 @@
+ // closest hits, misses. cap: 0, or the capture's ray buffer, RT_RN_RT_CAPTURE=1: {count, room, pad, pad}, then per ray
+ // origin, tmin, direction, tmax, flags, mask)
+ struct RtSets;
+-// the hit / miss shaders' interface: the inputs and the payload (16 bytes at most) by value (RtVals); the instance
++// the hit / miss shaders' interface: the inputs and the payload (16 bytes, more when a module's is larger) by value (RtVals); the instance
+ // transforms are the hit's (Metal's query gives both), the object-space ray is the world ray through them
+ #define RT_FIELDS \
+     uint3 LaunchId, LaunchSize; float3 WorldRayOrigin, WorldRayDirection, ObjectRayOrigin, ObjectRayDirection; \
+     float RayTmin, RayTmax, HitT; uint PrimitiveId, InstanceCustomIndex, InstanceId, InstanceIndex, GeometryIndex, HitKind, IncomingRayFlags; \
+     float4x3 ObjectToWorld, WorldToObject; float2 bary; bool ignored; uint gl_SubgroupSize, gl_SubgroupInvocationID;
+-struct RtVals { RT_FIELDS uint4 payload; };
++struct RtVals { RT_FIELDS uint4 payload[@PAY@]; };
+ struct RtFnTab {};   // (the hit / miss shaders: rt_dispatch, one copy of each, not inlined per trace)
+ static void rt_dispatch(int m, thread RtVals& c, ulong rec, ulong sets);
+ struct RtHitIn { RT_FIELDS thread void* payload; device const RtSets* sets; };
+@@ -679,14 +717,18 @@
+ static ulong rt_hit_record(thread RtIn& in, uint user, uint inst, uint geometry, uint sbt_off, uint sbt_stride) {
+     return in.ctx->hit + in.ctx->hit_stride * ulong(rt_hit_offset(in, user, inst) + (sbt_off & 15u) + (sbt_stride & 15u) * geometry);
+ }
+-// One shader of a record: its inputs by value, the payload in and out (16 bytes at most)
++// One shader of a record: its inputs by value, the payload in and out (a bool payload is one byte)
+ static bool rt_run(int module, thread RtIn& in, ulong rec, thread void* payload, uint size) {
+-    RtVals c; rt_copy(c, in); c.ignored = false; c.payload = uint4(0);
+-    thread uint* p = (thread uint*)payload;
+-    uint n = min((size + 3u) / 4u, 4u);
+-    for (uint i = 0; i < n; i++) c.payload[i] = p[i];
++    RtVals c; rt_copy(c, in); c.ignored = false;
++    for (uint i = 0; i < @PAY@u; i++) c.payload[i] = uint4(0);
++    thread uint* p = (thread uint*)payload; thread uint* q = (thread uint*)&c.payload[0];
++    thread uchar* pb = (thread uchar*)payload; thread uchar* qb = (thread uchar*)&c.payload[0];
++    uint n = min(size / 4u, @PAY@u * 4u), nb = n * 4u + (size & 3u);
++    for (uint i = 0; i < n; i++) q[i] = p[i];
++    for (uint i = n * 4u; i < nb; i++) qb[i] = pb[i];
+     rt_dispatch(module, c, rec + 32, reinterpret_cast<ulong>(in.sets));
+-    for (uint i = 0; i < n; i++) p[i] = c.payload[i];
++    for (uint i = 0; i < n; i++) p[i] = q[i];
++    for (uint i = n * 4u; i < nb; i++) pb[i] = qb[i];
+     return c.ignored;
+ }
+ // gl_RayFlags: 1 opaque, 2 no opaque, 4 terminate on first hit, 8 skip closest hit, 16 / 32 cull back / front facing
+@@ -837,8 +879,42 @@
+     return true;
+ }
+ 
+-struct IdmRtGlue { std::vector<Mod> mods; uint32_t hits = 0; };   // hits: the most hit object records one module needs
++// the largest payload a module declares, in bytes, as Metal lays the type out
++static uint32_t payload_size(const uint32_t *code, size_t words) {
++    std::map<uint32_t, Ins> ty; std::map<uint32_t, uint32_t> k; uint32_t most = 0;
++    struct SA { uint32_t s, a; };
++    std::function<SA(uint32_t)> of = [&](uint32_t id) -> SA {
++        auto t = ty.find(id); if (t == ty.end()) return {4, 4};
++        const Ins &i = t->second;
++        switch (op(i)) {
++        case 20: return {1, 1};                                                            // bool
++        case 21: case 22: return {i[2] / 8, i[2] / 8};                                      // int, float
++        case 23: { SA e = of(i[2]); uint32_t n = i[3] == 3 ? 4 : i[3]; return {e.s * n, e.s * n}; }   // vector
++        case 24: { SA c = of(i[2]); return {c.s * i[3], c.a}; }                             // matrix
++        case 28: { SA e = of(i[2]); return {e.s * (k.count(i[3]) ? k[i[3]] : 1), e.a}; }    // array
++        case 30: { uint32_t s = 0, a = 1;                                                   // struct
++                   for (size_t m = 2; m < i.size(); m++) { SA e = of(i[m]); s = (s + e.a - 1) / e.a * e.a + e.s; if (e.a > a) a = e.a; }
++                   return {(s + a - 1) / a * a, a}; }
++        }
++        return {8, 8};
++    };
++    for (int pass = 0; pass < 2; pass++)
++        for (size_t at = 5; at < words;) {
++            uint32_t n = code[at] >> 16, o = code[at] & 0xffff;
++            if (!n || at + n > words) break;
++            if (!pass && o >= 19 && o <= 33) ty[code[at + 1]] = Ins(code + at, code + at + n);
++            if (!pass && o == OP_CONSTANT && n >= 4) k[code[at + 2]] = code[at + 3];
++            if (pass && o == OP_VARIABLE && n >= 4 && (code[at + 3] == 5338 || code[at + 3] == 5342)) {
++                auto p = ty.find(code[at + 1]);
++                if (p != ty.end() && p->second.size() >= 4) { uint32_t s = of(p->second[3]).s; if (s > most) most = s; }
++            }
++            at += n;
++        }
++    return most;
++}
+ 
++struct IdmRtGlue { std::vector<Mod> mods; uint32_t hits = 0, payload = 0; };   // hits: the most hit object records one module needs
++
+ extern "C" IdmRtGlue *idm_rt_glue_new(void) { return new IdmRtGlue(); }
+ extern "C" void idm_rt_glue_free(IdmRtGlue *g) { delete g; }
+ 
+@@ -859,6 +935,7 @@
+     if (!call_args(k, m, args, e)) { *err = dup("glue: " + e); return -1; }
+     g->mods.push_back(m);
+     if (hits > g->hits) g->hits = hits;
++    { uint32_t p = payload_size(in0->spirv, in0->words); if (p > g->payload) g->payload = p; }
+     return k;
+ }
+ 
+@@ -867,6 +944,8 @@
+     std::string s = PRELUDE, kernel = KERNEL_HEAD;
+     const bool ho = g->hits != 0;
+     replace_all(s, "@HITOBJ@", ho ? HITOBJ : ""); replace_all(s, "@HITS@", ho ? HITS : ""); replace_all(s, "@HITFN@", ho ? HITFN : "");
++    const std::string pay = std::to_string(g->payload > 16 ? (g->payload + 15) / 16 : 1);
++    replace_all(s, "@PAY@", pay);
+     replace_all(kernel, "@HITARR@", ho ? "    RtHitObj hits[" + std::to_string(g->hits) + "]; for (uint i = 0; i < " + std::to_string(g->hits) + "u; i++) hits[i].state = 0u;\n    in.hits = hits;\n" : "");
+     for (auto &m : g->mods) s += m.text;
+     // every module's argument buffers, 8 sets a module: member s<k>_<set> (rn_rt_set writes the addresses)
+@@ -888,14 +967,15 @@
+         std::string ks = std::to_string(k);
+         if (m.stage != "rgen") {
+             s += "static inline void rt_fn_" + ks + "(thread RtVals& c, ulong rec, ulong sets) {\n    if (!sets) return;\n    RtHitIn in; rt_copy(in, c);\n"
+-                 "    in.payload = (thread void*)&c.payload; in.sets = reinterpret_cast<device const RtSets*>(sets);\n    m" + ks + "::entry(in" + a +
++                 "    in.payload = (thread void*)&c.payload[0]; in.sets = reinterpret_cast<device const RtSets*>(sets);\n    m" + ks + "::entry(in" + a +
+                  ");\n    c.ignored = in.ignored;\n}\n";
+             cases += "    case " + ks + ": rt_fn_" + ks + "(c, rec, sets); break;\n";
+         } else rg += "    case " + ks + ": m" + ks + "::entry(in, RtFnTab()" + a + "); break;\n";
+     }
+     s += "__attribute__((noinline)) static void rt_dispatch(int m, thread RtVals& c, ulong rec, ulong sets) {\n    switch (m) {\n" + cases +
+          "    default: break;\n    }\n}\n";
+-    s += std::string(TRACE) + TRACE_HEAD + TRAVERSE + TRACE_END + COMMITTED + TRACE_TAIL;
++    std::string trace = TRACE; replace_all(trace, "@PAY@", pay);
++    s += trace + TRACE_HEAD + TRAVERSE + TRACE_END + COMMITTED + TRACE_TAIL;
+     if (ho) s += std::string(HIT_HEAD) + TRAVERSE + HIT_END + COMMITTED + HIT_TAIL;
+     s += kernel + rg + "    default: break;\n    }\n" + KERNEL_TAIL;
+     return dup(s);
+diff -ruN a/src/rtprog.m b/src/rtprog.m
+--- a/src/rtprog.m	2026-12-25 21:28:14
++++ b/src/rtprog.m	2026-12-25 22:35:58
+@@ -133,6 +133,13 @@
+         if (k < 0 && s.mod) { k = (int)p->nmod++; s.entry = strdup(s.entry); p->mods[k] = s; }
+         p->mod_of[i] = k;
+     }
++    // the game may destroy its shader modules once the pipeline is made (Kitten Space Agency does): the build in the
++    // background reads copies
++    for (uint32_t k = 0; k < p->nmod; k++) {
++        IdmShader *m = malloc(sizeof *m); *m = *p->mods[k].mod;
++        m->spirv = malloc(4 * m->words); memcpy(m->spirv, p->mods[k].mod->spirv, 4 * m->words);
++        p->mods[k].mod = m;
++    }
+     IDM_LOG("rt: pipeline %u: %u stages, %u modules, %u groups; converting and compiling in the background\n",
+             p->id, ci->stageCount, p->nmod, ci->groupCount);
+     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ build(p); });
+diff -ruN a/src/shader.m b/src/shader.m
+--- a/src/shader.m	2026-12-25 21:28:14
++++ b/src/shader.m	2026-12-25 22:35:58
+@@ -237,7 +237,7 @@
+     if (!v) {
+         // convert (two threads may both do it the first time; one entry is kept)
+         uint64_t t0 = rn_now();
+-        IdmConvIn in = {s->spirv, s->words, s->hash, entry, stage, bind, nbind, sp, nsp, 0, first};
++        IdmConvIn in = {s->spirv, s->words, s->hash, entry, stage, bind, nbind, sp, nsp, 0, stage > IDM_MESH ? 0 : first, 4, stage > IDM_MESH ? first : 0};   // (a tessellation stage: first = its patch's points)
+         IdmConvOut out;
+         if (idm_convert(&in, &out)) {
+             n_fail++;
+@@ -279,7 +279,7 @@
+         if (dump && *dump && (!dump_compute_only || stage == RN_COMP)) {
+             char p[1024]; snprintf(p, sizeof p, "%s/%016llx-%s-%d.metal", dump, (unsigned long long)s->hash, entry, stage);
+             struct stat sb;
+-            if (!dump_compute_only || stat(p, &sb)) { FILE *f = fopen(p, "w"); if (f) { fputs(out.msl, f); fclose(f); } }
++            if (!dump_compute_only || stat(p, &sb)) { FILE *f = fopen(p, "w"); if (f) { fputs(out.msl, f); fclose(f); } strlcat(p, ".spv", sizeof p); f = fopen(p, "wb"); if (f) { fwrite(s->spirv, 4, s->words, f); fclose(f); } }
+         }
+         if (out.guarded) { n_guard_shaders++; n_guarded += out.guarded; }
+         // IDM_LOG=1: a shader with guarded stores saved whole (SPIR-V and Metal source; the first 200) to
+@@ -385,7 +385,7 @@
+         memcpy(v->info.wg, out.wg, sizeof v->info.wg);
+         v->ms = (IdmMeshStage){out.nv, out.draw_index, (int)out.draw_id};
+         v->fn = (__bridge_retained void *)fn;
+-        if (stage == RN_VERT && idm_vtx_check()) {   // kept for the checked form (vchk.m)
++        if ((stage == RN_VERT || stage == RN_FRAG) && idm_vtx_check()) {   // kept for the checked form (vchk.m)
+             size_t len = strlen(out.msl);
+             uint8_t *z = malloc(len + 64);
+             size_t zl = z ? compression_encode_buffer(z, len + 64, (const uint8_t *)out.msl, len, NULL, COMPRESSION_LZFSE) : 0;
+diff -ruN a/src/swap.m b/src/swap.m
+--- a/src/swap.m	2026-12-25 21:28:14
++++ b/src/swap.m	2026-12-26 01:07:09
+@@ -9,6 +9,8 @@
+ // what the game's queue was given before the present (an event); the game's queue never waits for it or for a
+ // drawable. An image handed out again waits on the CPU, at acquire, for its last copy (at most a second).
+ #import <Metal/Metal.h>
++#import <CoreGraphics/CoreGraphics.h>
++#include <stdatomic.h>
+ #import <QuartzCore/CAMetalLayer.h>
+ #include <pthread.h>
+ #include "idm.h"
+@@ -22,8 +24,9 @@
+ // timeline semaphore's wait for a value nothing has scheduled yet waits on the CPU before the lock (vk12.m); its
+ // signal goes on the last command buffer gathered when its batch ends, or, with none, into the queue after what is
+ // committed.
++void idm_ksa_commit(void *cb); bool idm_ksa_measuring(void);   // ksa.m: what the add-on's benchmark measures
+ static void commit_gathered(void **cbs, uint32_t *ncb) {
+-    for (uint32_t j = 0; j < *ncb; j++) { idm_cbw_committed(cbs[j]); idm_try_commit(cbs[j]); rn_cb_commit(cbs[j]); }
++    for (uint32_t j = 0; j < *ncb; j++) { idm_cbw_committed(cbs[j]); idm_try_commit(cbs[j]); idm_ksa_commit(cbs[j]); rn_cb_commit(cbs[j]); }
+     *ncb = 0;
+ }
+ // IDM_SUBMIT_TRACE=1 (debugging): each submit, present and wait with its thread, queue and semaphores, into the log
+@@ -51,7 +54,8 @@
+ } Pend;
+ static Pend *pend, **pend_end = &pend; static uint64_t pend_ids, pend_n, pend_most;
+ static bool defer_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("IDM_DEFER"); on = !(e && *e == '0'); } return on; }
+-static void present_one(IdmSwapchain *s, uint32_t idx, id<CAMetalDrawable> dr);
++static void present_one(IdmSwapchain *s, uint32_t idx, id<CAMetalDrawable> dr, double after);
++static void held_add(uint64_t ns);
+ static void present_gate(const IdmBatch *waits);
+ // ---- the second queue family beside the first (idm.h): which order a semaphore's last signal came from ----
+ // 0 the main order (also a second-family command buffer in line), 1 the second family's own, 3 not known (both).
+@@ -165,7 +169,7 @@
+             if (pend_queue_busy(p, p->q) || !pend_ready(p, &p->b)) { at = &p->next; continue; }
+             *at = p->next; if (!*at) pend_end = at;
+             pend_n--; again = true;
+-            if (p->sc) { present_gate(&p->b); present_one(p->sc, p->idx, nil); }
++            if (p->sc) { present_gate(&p->b); present_one(p->sc, p->idx, nil, 0); }
+             else { dispatch_semaphore_t none = nil; submit_locked(1, &p->b, p->f, p->fv, &none); }
+             free(p);
+         }
+@@ -364,7 +368,7 @@
+     {   // The image's last copy into its drawable (the present's queue) has run before the game draws into it again
+         static _Atomic uint64_t late; uint64_t cv = s->copy_val[*index];
+         if (cv && !rn_present_wait(cv, 0)) {
+-            uint64_t t0 = rn_now(); bool ok = rn_present_wait(cv, 1000);
++            uint64_t t0 = rn_now(); bool ok = rn_present_wait(cv, 1000); held_add(rn_now() - t0);
+             if (!ok) { late++; char w[16]; rn_wall(w);
+                        IDM_ONCE(40, "acquire (at %s): image %u's copy to its drawable has not run after 1 s (%llu times so far): the present's queue waits; going on\n", w, *index, (unsigned long long)late); }
+             else if (rn_now() - t0 > 100000000ull) IDM_ONCE(40, "acquire: waited %.0f ms for image %u's copy to its drawable\n", (rn_now() - t0) / 1e6, *index);
+@@ -434,7 +438,76 @@
+             "(mapped %.1f MB), overflow buffers %llu, releases waiting %llu\n", m4_peak[0] / 1048576.0, (unsigned long long)m4_peak[1], (unsigned long long)m4_peak[2],
+             m4_peak[3] / 1073741824.0, m4_peak[4] / 1048576.0, m4_peak[5] / 1048576.0, (unsigned long long)m4_peak[6], (unsigned long long)m4_peak[7]);
+ }
+-static void present_one(IdmSwapchain *s, uint32_t idx, id<CAMetalDrawable> dr) {   // under the lock
++// KSA's frame generation (ksafg.m): the frame made between the last one and this one, shown first; this one follows about
++// half a frame's time later. Whether one was made. Under the lock
++id<MTLTexture> idm_ksafg_between(id<MTLTexture> shown, int *slot);
++void idm_ksafg_shown(int slot, uint64_t value);
++static _Atomic uint64_t held_ns;   // what the game waited for the display since its last frame: not its own pace
++static void held_add(uint64_t ns) { held_ns += ns; }
++static id<CAMetalDrawable> next_drawable(CAMetalLayer *layer) {
++    uint64_t t = rn_now(); id<CAMetalDrawable> d = [layer nextDrawable];
++    held_ns += rn_now() - t; return d;
++}
++static double refresh_rate(void) {
++    static double hz;
++    if (!hz) { CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID()); hz = m ? CGDisplayModeGetRefreshRate(m) : 0; if (m) CGDisplayModeRelease(m); if (hz < 30) hz = 60; }
++    return hz;
++}
++static double own_time(void) {   // once a frame: the time the game itself took for it, in seconds, without its waits for the display; 0: not known
++    static uint64_t last;
++    uint64_t now = rn_now(), held = atomic_exchange(&held_ns, 0); double d = last ? ((double)(now - last) - (double)held) / 1e9 : 0; last = now;
++    return d > 0.002 && d < 0.2 ? d : 0;
++}
++static double made_stays(double own) {   // how long the made frame stays: half of the game's own time for a frame, in whole refreshes; 0: one refresh
++    static double t = 1 / 60.0;
++    if (own > 0) t += (own - t) * 0.1;
++    double n = floor(t * 0.5 * refresh_rate() + 0.25);
++    return n < 2 ? 0 : (n - 0.1) / refresh_rate();
++}
++// Steady frame rate (IDM_KSA_STEADY=1, the display's sync on): every frame stays the same number of refreshes, the fewest the
++// game keeps up with (60 Hz: 60, 30 or 20 frames a second), so motion is even. Without it a game at 45 shows its frames for
++// one and two refreshes in turn. Judged by the slower frames of the last 60: more refreshes as soon as one frame in ten is
++// late, fewer again after 2 s with a tenth to spare. A step to fewer that does not last 10 s doubles that wait (up to 64 s), so
++// that a game between two rates does not hop. 0: one refresh, as without it
++static double steady_stays(double own) {
++    static double t[60]; static unsigned at, since, good, n = 1, wait = 2; static uint64_t faster; static bool was; double hz = refresh_rate();
++    const char *e = getenv("IDM_KSA_STEADY"); bool on = e && *e == '1';   // (the settings tab switches it while the game runs)
++    if (on != was) { was = on; n = 1; wait = 2; since = good = 0; faster = 0; IDM_LOG("ksa: steady frame rate: %s, %.0f Hz\n", on ? "on" : "off", hz); }
++    if (!on || idm_ksa_measuring()) return 0;   // (a benchmark shows how fast the game can go)
++    if (own > 0) { t[at++ % 60] = own; since++; }
++    if (since >= 20) {
++        unsigned late = 0, tight = 0, seen = MIN(since, 60u);
++        for (unsigned i = 0; i < seen; i++) { double d = t[(at - 1 - i) % 60] * hz; late += d > n; tight += n > 1 && d > (n - 1) * 0.9; }
++        good = tight * 10 > seen ? 0 : good + 1;
++        unsigned to = late * 10 > seen && n < 6 ? n + 1 : n > 1 && good > wait * hz / n ? n - 1 : n;
++        uint64_t now = rn_now(); bool held = faster && now - faster > 10000000000ull;
++        if (to < n) faster = now;
++        else if (to > n && faster) { wait = held ? 2 : MIN(wait * 2, 64u); faster = 0; }
++        if (to != n) { n = to; since = good = 0; IDM_LOG("ksa: steady frame rate: %.0f a second\n", hz / n); }
++    }
++    return n < 2 ? 0 : (n - 0.1) / hz;
++}
++static bool present_made(IdmSwapchain *s, uint32_t idx, id<CAMetalDrawable> dr) {
++    if (rn_lost || !dr || idx >= s->n) return false;
++    int slot = 0; id<MTLTexture> made = idm_ksafg_between(RN_OBJ(id<MTLTexture>, s->img[idx]->tex), &slot);
++    id<MTL4CommandQueue> pq = (__bridge id<MTL4CommandQueue>)rn_mtl_present_queue();
++    if (!made || !pq || dr.texture.width != made.width || dr.texture.height != made.height || dr.texture.pixelFormat != made.pixelFormat) return false;
++    CAMetalLayer *layer = (__bridge CAMetalLayer *)s->surface->layer;
++    if (!layer.displaySyncEnabled) { layer.displaySyncEnabled = YES; IDM_LOG("ksa: frame generation: the display's sync turned on (without it the made frames would not be seen)\n"); }
++    rn_mtl_residency((__bridge void *)layer.residencySet);
++    void *cb = rn_cb_new();
++    id<MTL4ComputeCommandEncoder> b = (__bridge_transfer id<MTL4ComputeCommandEncoder>)rn_cb_encoder(cb, RN_ENC_BLIT, nil, NULL);
++    [b copyFromTexture:made toTexture:dr.texture];
++    [b endEncoding];
++    rn_present_after_game();
++    [pq waitForDrawable:dr];
++    rn_cb_commit_present(cb);
++    [pq signalDrawable:dr];
++    [dr present];
++    idm_ksafg_shown(slot, rn_present_copy_done());
++    return true;
++}
++static void present_one(IdmSwapchain *s, uint32_t idx, id<CAMetalDrawable> dr, double after) {   // under the lock; after: seconds the frame before stays at least
+         if (rn_lost) return;   // (the queue was given up; nothing more is shown)
+         if (idx < s->n && s->surface && s->surface->layer) @autoreleasepool {
+             CAMetalLayer *layer = (__bridge CAMetalLayer *)s->surface->layer;
+@@ -474,13 +547,15 @@
+                 [q waitForDrawable:dr]; rn_qstep(RN_QS_WAIT_DRAWABLE, pq != nil, sf, 0);
+                 if (pq) rn_cb_commit_present(cb); else rn_cb_commit(cb);
+                 [q signalDrawable:dr]; rn_qstep(RN_QS_SIGNAL_DRAWABLE, pq != nil, sf, 0);
+-                [dr present]; rn_qstep(RN_QS_PRESENT, pq != nil, sf, 0);
++                if (after > 0) [dr presentAfterMinimumDuration:after]; else [dr present];
++                rn_qstep(RN_QS_PRESENT, pq != nil, sf, 0);
+                 if (pq) s->copy_val[idx] = rn_present_copy_done();
+                 idm_submit_mark(NULL);
+                 rn_defer_drain();   // (large objects whose command buffers have run: released now)
+                 idm_fw_note(IDM_FW_PRESENT, NULL, idx, 1);
+             } else { IDM_ONCE(8, "present: no drawable\n"); rn_qstep(RN_QS_NO_DRAWABLE, 0, 0, 0); }
+             idm_dump_presented();
++            { extern void idm_ksa_present(uint32_t, uint32_t, uint64_t); if (src) idm_ksa_present((uint32_t)src.width, (uint32_t)src.height, rn_now()); }   // ksa.m
+             idm_prof_frame();
+             idm_try_present();
+             static _Atomic uint64_t frames; static uint64_t t0, fr0;
+@@ -595,8 +670,15 @@
+             if (later) pend_add(q, &waits, NULL, s, pi->pImageIndices[i]);
+             pthread_mutex_unlock(&submit_mu);
+             if (!later) {   // the layer may hold its next drawable back until the screen has taken one: other queues go on meanwhile
+-                id<CAMetalDrawable> dr = s->surface && s->surface->layer ? [(__bridge CAMetalLayer *)s->surface->layer nextDrawable] : nil;
+-                pthread_mutex_lock(&submit_mu); present_gate(&waits); present_one(s, pi->pImageIndices[i], dr); pthread_mutex_unlock(&submit_mu);
++                id<CAMetalDrawable> dr = s->surface && s->surface->layer ? next_drawable((__bridge CAMetalLayer *)s->surface->layer) : nil;
++                pthread_mutex_lock(&submit_mu); present_gate(&waits);
++                double own = own_time(), stays = made_stays(own);
++                if (present_made(s, pi->pImageIndices[i], dr)) {
++                    pthread_mutex_unlock(&submit_mu);
++                    dr = next_drawable((__bridge CAMetalLayer *)s->surface->layer);
++                    pthread_mutex_lock(&submit_mu);
++                } else stays = steady_stays(own);
++                present_one(s, pi->pImageIndices[i], dr, stays); pthread_mutex_unlock(&submit_mu);
+             }
+         }
+         if (pi->pResults) pi->pResults[i] = r;
+diff -ruN a/src/vk12.m b/src/vk12.m
+--- a/src/vk12.m	2026-12-25 21:28:14
++++ b/src/vk12.m	2026-12-25 21:28:15
+@@ -221,12 +221,12 @@
+         att[k] = (VkAttachmentDescription){s->flags, s->format, s->samples, s->loadOp, s->storeOp, s->stencilLoadOp,
+                                            s->stencilStoreOp, s->initialLayout, s->finalLayout};
+     }
+-    uint32_t nref = 0;
++    uint32_t nref = 0; const VkSubpassDescriptionDepthStencilResolve *zr = NULL;
+     for (uint32_t k = 0; k < ci->subpassCount; k++) {
+         const VkSubpassDescription2 *s = &ci->pSubpasses[k];
+         nref += s->inputAttachmentCount + 2 * s->colorAttachmentCount + 1;
+         for (const VkBaseInStructure *n = s->pNext; n; n = n->pNext)
+-            if (n->sType == VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE) IDM_ONCE(2, "vkCreateRenderPass2: depth/stencil resolve left out\n");
++            if (n->sType == VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE && k == 0) zr = (const VkSubpassDescriptionDepthStencilResolve *)n;   // (subpass 0 is the one drawn)
+         if (s->viewMask) IDM_ONCE(2, "vkCreateRenderPass2: a subpass view mask (multiview) left out\n");
+     }
+     VkAttachmentReference *refs = calloc(nref ? nref : 1, sizeof *refs), *rp = refs;
+@@ -257,6 +257,10 @@
+         .dependencyCount = ci->dependencyCount, .pDependencies = dep};
+     IDM_ONCE(2, "vkCreateRenderPass2 used\n");
+     VkResult r = idm_CreateRenderPass(d, &one, a, out);
++    if (r == VK_SUCCESS && zr && zr->pDepthStencilResolveAttachment && zr->pDepthStencilResolveAttachment->attachment < ((IdmRenderPass *)*out)->natt) {
++        IdmRenderPass *p = (IdmRenderPass *)*out;
++        p->zres = zr->pDepthStencilResolveAttachment->attachment + 1; p->zmode = zr->depthResolveMode; p->smode = zr->stencilResolveMode;
++    }
+     free(att); free(refs); free(sub); free(dep);
+     return r;
+ }

@@ -1,0 +1,27 @@
+{
+  "id": "far-cry-primal",
+  "name": "Far Cry Primal",
+  "order": 65,
+  "stores": [],
+  "launcherGames": [
+    "ubisoft-connect/2010"
+  ],
+  "exeNames": [
+    "FCPrimal.exe"
+  ],
+  "folderNames": [
+    "Far Cry Primal"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-amd",
+  "nvidiaDLSS": false,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 11, from Ubisoft Connect: install it there and start it from Ubisoft Connect's tab. On FEX, with the High-end AMD PC.",
+  "shortNote": "Direct3D 11, through Ubisoft Connect.",
+  "checkedByDefault": false
+}

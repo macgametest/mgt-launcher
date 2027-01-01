@@ -1,0 +1,49 @@
+winemac: a keyboard layout that is no input method is answered before the Mac's list is searched
+
+Wine 12.0 compares the asked layout with each enabled one correctly (d5fc2b8f). Before, the first one always matched, so
+every layout that is no input method got a yes. With the right comparison a program that asks for a layout the Mac does
+not have enabled gets a no, and one that asks in a loop (GTA V Enhanced) never stops. Such a layout never changes the
+Mac's input source here (1025), so it is answered first; only input methods are searched for.
+
+
+diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+index 602c3cf571..0ecc543efd 100644
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -1159,6 +1159,18 @@ BOOL macdrv_ActivateKeyboardLayout(HKL hkl, UINT flags)
+     if (hkl == thread_data->active_keyboard_layout)
+         return TRUE;
+ 
++    if (!is_ime_hkl(hkl))
++    {
++        /* Keep the macOS input source user-controlled: games that request a US
++         * keyboard layout would otherwise switch the global macOS keyboard (for
++         * example from Czech to U.S.). Only IME layouts are selected here.
++         * MGT: answered before the list is searched, so a layout the Mac does not have enabled gets a yes too, and
++         * remembered as the thread's layout, as an IME one is, so asking for it again stops early. */
++        TRACE("not selecting macOS input source for hkl %p\n", hkl);
++        thread_data->active_keyboard_layout = hkl;
++        return TRUE;
++    }
++
+     pthread_mutex_lock(&layout_list_mutex);
+     update_layout_list();
+ 
+@@ -1166,17 +1178,6 @@ BOOL macdrv_ActivateKeyboardLayout(HKL hkl, UINT flags)
+     {
+         if (HIWORD(hkl) == (layout->layout_id ? layout->layout_id : layout->lang))
+         {
+-            if (!is_ime_hkl(hkl))
+-            {
+-                /* Keep the macOS input source user-controlled: games that request a US
+-                 * keyboard layout would otherwise switch the global macOS keyboard (for
+-                 * example from Czech to U.S.). Only IME layouts are selected here. */
+-                TRACE("not selecting macOS input source for hkl %p\n", hkl);
+-                /* MGT: remembered as the thread's layout, as an IME one is, so asking for it again stops early */
+-                thread_data->active_keyboard_layout = hkl;
+-                ret = TRUE;
+-                break;
+-            }
+             if (macdrv_select_input_source(layout->input_source))
+             {
+                 ret = TRUE;

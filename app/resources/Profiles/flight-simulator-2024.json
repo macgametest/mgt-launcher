@@ -1,0 +1,61 @@
+{
+  "id": "flight-simulator-2024",
+  "name": "Microsoft Flight Simulator 2024",
+  "order": 42,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9P38D19T7LRV"
+    }
+  ],
+  "exeNames": [
+    "FlightSimulator2024.exe"
+  ],
+  "folderNames": [
+    "Microsoft Flight Simulator 2024"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "-FastLaunch",
+  "extras": [],
+  "saveHints": [],
+  "status": "tested",
+  "note": "64-bit Direct3D 12, from the Xbox store, with DLSS, on D3DMetal; MGT DXMT is the alternative. The first start takes long. \"Quit to desktop\" can end in a crash of the game after it saved and signed out; if its window stays, press Stop.",
+  "shortNote": "Direct3D 12, with DLSS. MGT DXMT is the alternative.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "FEX_DISABLEL2CACHE",
+      "value": "0"
+    },
+    {
+      "name": "MGT_FEX_L2_MB",
+      "value": "512"
+    },
+    {
+      "name": "MGT_FEX_WRITABLE_MAXINST",
+      "value": "120"
+    },
+    {
+      "name": "MGT_DLL_LAYERS",
+      "value": "d3d12.dll=blocks"
+    },
+    {
+      "name": "WINEDLLOVERRIDES",
+      "value": "winedbg.exe=d"
+    }
+  ],
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
+    },
+    {
+      "backend": "mgt-dxmt",
+      "result": "Tested"
+    }
+  ]
+}

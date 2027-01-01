@@ -1,0 +1,27 @@
+Subject: mgt: the size of a thread's own code buffer by variable
+
+A thread with a code buffer of its own (one whose breakpoints change, or whose code is written again and again) gets one
+as big as the shared buffer is at that moment, 16 MB at the least, and it never grows. A program that runs more code
+than that on such a thread fills it, drops everything and translates the same code again, several times a second
+(Microsoft Flight Simulator 2024's main thread: 9 to 10 drops in 10 s, 200 to 400 ms a frame; with 1024 MB 5 drops in the
+whole flight).
+
+MGT_FEX_PRIVATE_MB=<MB, up to 2048> gives such a buffer at least that size. Without the variable nothing changes. Jumps
+over more than 128 MB go through the dispatcher.
+---
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -118,7 +118,12 @@
+ // long sweeps keeps a whole sweep. Branches out of the 128 MB range link through the dispatcher (ExitFunctionLink).
+ static size_t HbPrivateCodeBufferSize() {
+   static const size_t Size = [] {
+-    const char* Setting = FEXCore::MGTEnv("HB_FEX_PRIVATE_MB");
++    // MGT_FEX_PRIVATE_MB is read by itself first: the table of a program's group knows this switch without a value,
++    // and 0 leaves a private buffer at the shared buffer's size at that moment (16 MB if nothing grew it).
++    const char* Setting = std::getenv("MGT_FEX_PRIVATE_MB");
++    if (!Setting || !Setting[0]) {
++      Setting = FEXCore::MGTEnv("HB_FEX_PRIVATE_MB");
++    }
+     const size_t MB = Setting ? std::strtoull(Setting, nullptr, 10) : 0;
+     return std::min<size_t>(MB, 2048) << 20;
+   }();

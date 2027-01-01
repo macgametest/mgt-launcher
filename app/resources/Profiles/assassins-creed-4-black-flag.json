@@ -1,0 +1,31 @@
+{
+  "id": "assassins-creed-4-black-flag",
+  "name": "Assassin's Creed IV Black Flag",
+  "order": 49,
+  "stores": [],
+  "launcherGames": [
+    "ubisoft-connect/273"
+  ],
+  "exeNames": [
+    "AC4BFSP.exe"
+  ],
+  "folderNames": [
+    "Assassin's Creed IV Black Flag"
+  ],
+  "defaultDriver": "mgt-dxmt",
+  "windowsPC": "standard",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "checkedByDefault": false,
+  "note": "32-bit Direct3D 11, from Ubisoft Connect: install it there and start it from Ubisoft Connect's tab. FEX_X87REDUCEDPRECISION=0 gives the game's direction math full precision; without it the character turns in circles instead of walking straight. Leave it on.",
+  "shortNote": "Direct3D 11, through Ubisoft Connect.",
+  "environment": [
+    {
+      "name": "FEX_X87REDUCEDPRECISION",
+      "value": "0"
+    }
+  ]
+}

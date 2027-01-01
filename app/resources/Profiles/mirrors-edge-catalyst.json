@@ -1,0 +1,27 @@
+{
+  "id": "mirrors-edge-catalyst",
+  "name": "Mirror's Edge Catalyst",
+  "order": 63,
+  "stores": [],
+  "launcherGames": [
+    "ea-app/{12228a0d-f6ad-4691-82af-d2c643424468}"
+  ],
+  "exeNames": [
+    "MirrorsEdgeCatalyst.exe"
+  ],
+  "folderNames": [
+    "Mirrors Edge Catalyst"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": false,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 11, from the EA app: install it there and start it from the EA app's tab. On FEX, with the High-end NVIDIA PC; on CrossArchitecture, or with the High-end AMD PC, it does not start. After a change of the Windows PC the game asks for your EA sign-in again.",
+  "shortNote": "Direct3D 11, through the EA app. On FEX only.",
+  "checkedByDefault": false
+}

@@ -1,0 +1,35 @@
+{
+  "id": "metro-2033-redux",
+  "name": "METRO 2033 Redux",
+  "order": 53,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1436434037",
+      "catalogId": "1436434037"
+    }
+  ],
+  "exeNames": [
+    "metro.exe"
+  ],
+  "folderNames": [
+    "Metro 2033 Redux"
+  ],
+  "defaultDriver": "mgt-dxmt",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 11, on MGT DXMT, with DLSS. The game's DLSS and FSR go through Direct3D 12; MGT DXMT shares textures between the two, D3DMetal doesn't. D3DMetal works too, without DLSS and FSR: a small layer of ours (MGT_DLL_LAYERS) leaves the bridge out there, or the game's current version would end at its start. No file of the game is changed.",
+  "shortNote": "MGT DXMT, with DLSS. D3DMetal works too, without DLSS and FSR.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "MGT_DLL_LAYERS",
+      "value": "d3d11.dll=no-bridge"
+    }
+  ]
+}

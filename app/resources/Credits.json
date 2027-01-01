@@ -1,0 +1,87 @@
+[
+  {"heading": "No games included", "lines": [
+    {"text": "MGT Launcher contains no games and no artwork, shaders or program code from any game. It runs copies you own, from your own store accounts or your own disk."},
+    {"text": "Game names, covers and logos belong to their owners. Covers are loaded from online stores and game databases while you use the app."},
+    {"text": "Not affiliated with Apple, Microsoft, GOG, Epic Games, Amazon, Ubisoft, Rockstar Games, Electronic Arts, Blizzard Entertainment or any game publisher."}
+  ]},
+  {"heading": "Wine", "lines": [
+    {"text": "LGPL-2.1-or-later · Wine 12.0-rc3 for Apple silicon, with patches from Highball, MetalSharp, athei and MetalHorizon (GPL-3.0)"},
+    {"text": "winehq.org", "url": "https://www.winehq.org"}
+  ]},
+  {"heading": "FEX", "lines": [
+    {"text": "MIT · runs the games' x86 code on Apple silicon, with patches from Highball and MetalSharp"},
+    {"text": "github.com/FEX-Emu/FEX", "url": "https://github.com/FEX-Emu/FEX"}
+  ]},
+  {"heading": "Wine Mono", "lines": [
+    {"text": "MIT, LGPL, MS-PL and others · .NET for Windows programs, unmodified"},
+    {"text": "github.com/wine-mono/wine-mono", "url": "https://github.com/wine-mono/wine-mono"}
+  ]},
+  {"heading": "Wine Gecko", "lines": [
+    {"text": "MPL-2.0 and others · web pages inside Windows programs, unmodified"},
+    {"text": "gitlab.winehq.org/wine/wine-gecko", "url": "https://gitlab.winehq.org/wine/wine-gecko"}
+  ]},
+  {"heading": "GStreamer and FFmpeg", "lines": [
+    {"text": "LGPL-2.1-or-later and others · video and audio in games, unmodified"},
+    {"text": "gstreamer.freedesktop.org", "url": "https://gstreamer.freedesktop.org"}
+  ]},
+  {"heading": "MGT DXMT", "lines": [
+    {"text": "LGPL-2.1-or-later · DirectX 10–12 on Metal: DXMT by 3Shain, in Flake's version for the Alloy Game Engine, with our patches. Ray tracing and other parts are ported from Mullion by dttdrv"},
+    {"text": "github.com/3Shain/dxmt", "url": "https://github.com/3Shain/dxmt"},
+    {"text": "github.com/FlakeIdea/alloy", "url": "https://github.com/FlakeIdea/alloy"},
+    {"text": "github.com/dttdrv/mullion", "url": "https://github.com/dttdrv/mullion"}
+  ]},
+  {"heading": "WineMetalGL", "lines": [
+    {"text": "LGPL-3.0-or-later · OpenGL 4.6 on Metal"},
+    {"text": "github.com/metalsharp/WineMetalGL", "url": "https://github.com/metalsharp/WineMetalGL"}
+  ]},
+  {"heading": "MTLd3D", "lines": [
+    {"text": "zlib · DirectX 8 and 9 on Metal, with a small patch for the graphics card games see"},
+    {"text": "github.com/athei/mtld3d", "url": "https://github.com/athei/mtld3d"}
+  ]},
+  {"heading": "KosmicKrisp and MGT Detroit", "lines": [
+    {"text": "MIT · Mesa's Vulkan driver for Metal, with small patches: KosmicKrisp for id Tech games, MGT Detroit for Detroit: Become Human"},
+    {"text": "docs.mesa3d.org", "url": "https://docs.mesa3d.org/drivers/kosmickrisp.html"}
+  ]},
+  {"heading": "MGT Kiln", "lines": [
+    {"text": "GPL-3.0 · our Vulkan driver on Metal for id Tech games, built on the Metal renderer of DOOM Eternal Recomp by NightSightProductions (MIT)"},
+    {"text": "github.com/NightSightProductions/DOOM-Eternal-Recomp", "url": "https://github.com/NightSightProductions/DOOM-Eternal-Recomp"}
+  ]},
+  {"heading": "SPIRV-Cross", "lines": [
+    {"text": "Apache-2.0 · part of MGT Kiln"},
+    {"text": "github.com/KhronosGroup/SPIRV-Cross", "url": "https://github.com/KhronosGroup/SPIRV-Cross"}
+  ]},
+  {"heading": "Kitten Space Agency Mac port", "lines": [
+    {"text": "MIT · parts of MGT Orbit, our driver for Kitten Space Agency, come from it; with Harmony (MIT)"},
+    {"text": "github.com/renancamm/ksa-macos-port", "url": "https://github.com/renancamm/ksa-macos-port"},
+    {"text": "github.com/pardeike/Harmony", "url": "https://github.com/pardeike/Harmony"}
+  ]},
+  {"heading": "Legendary", "lines": [
+    {"text": "GPL-3.0 · separate helper for Epic Games"},
+    {"text": "github.com/derrod/legendary", "url": "https://github.com/derrod/legendary"}
+  ]},
+  {"heading": "nile", "lines": [
+    {"text": "GPL-3.0 · separate helper for Amazon Games, run on the bundled Python"},
+    {"text": "github.com/imLinguin/nile", "url": "https://github.com/imLinguin/nile"}
+  ]},
+  {"heading": "Xodus", "lines": [
+    {"text": "GPL-3.0 · separate helpers for Xbox games"},
+    {"text": "github.com/icex/xodus", "url": "https://github.com/icex/xodus"}
+  ]},
+  {"heading": "gogdl", "lines": [
+    {"text": "GPL-3.0 · from Heroic Games Launcher, downloaded when first needed"},
+    {"text": "github.com/Heroic-Games-Launcher/heroic-gogdl", "url": "https://github.com/Heroic-Games-Launcher/heroic-gogdl"}
+  ]},
+  {"heading": "Python and cabextract", "lines": [
+    {"text": "PSF licence · Python 3.11 runs the launcher's engine"},
+    {"text": "GPL-3.0 · cabextract unpacks Windows cabinet files for Winetricks"}
+  ]},
+  {"heading": "Windows runtimes", "lines": [
+    {"text": "Microsoft Visual C++ and DirectX, OpenAL and NVIDIA PhysX: the makers' own installers, unchanged, under their own terms"}
+  ]},
+  {"heading": "Store icons", "lines": [
+    {"text": "Simple Icons, CC0 · the marks belong to their owners"}
+  ]},
+  {"heading": "Source", "lines": [
+    {"text": "Exact versions, licences and changes are listed in SOURCES.txt, part of the source. The complete source of the GPL and LGPL parts is in the source archive of each release."}
+  ]}
+]

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 1 Dec 2026 00:20:00 +0300
+Subject: [PATCH] mgt: ntdll: a builtin's imports are found in the system directory too
+
+A program can load a DLL from its own folder only (LoadLibraryEx with LOAD_LIBRARY_SEARCH_APPLICATION_DIR). When Wine
+puts its builtin in place of the DLL found there, the builtin's own imports were looked for with the same limited
+search, so the load failed with ERROR_MOD_NOT_FOUND: d3dcompiler_47 needs wined3d, xinput1_3 needs hid, xaudio2_7
+needs mfplat. Microsoft's DLLs do not have these imports. Star Wars Outlaws then says that there is no DirectX.
+Now an import of a builtin that is not found is looked for in the system directory. Only a load that failed before
+can change; a DLL that the program itself asks for is searched as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 7481c23..6a819d5 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -1169,7 +1169,14 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
+     }
+ 
+     status = build_import_name( wm, buffer, name, len );
+-    if (!status) status = load_dll( load_path, buffer, 0, &wmImp, system );
++    if (!status)
++    {
++        status = load_dll( load_path, buffer, 0, &wmImp, system );
++        /* MGT: the search may be limited to the program's folder (LOAD_LIBRARY_SEARCH_APPLICATION_DIR), and a builtin
++         * that stands in for a DLL found there imports other builtins, which are only in the system directory. */
++        if (status == STATUS_DLL_NOT_FOUND && (wm->ldr.Flags & LDR_WINE_INTERNAL))
++            status = load_dll( system_dir, buffer, 0, &wmImp, system );
++    }
+ 
+     if (status)
+     {

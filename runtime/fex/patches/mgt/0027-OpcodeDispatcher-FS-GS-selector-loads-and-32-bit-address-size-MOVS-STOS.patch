@@ -1,0 +1,239 @@
+Subject: OpcodeDispatcher: FS/GS selector loads and 32-bit address size MOVS/STOS in 64-bit mode
+
+Two kinds of valid x86-64 instructions were refused as decode failures, so the program got an illegal-instruction
+exception each time it ran one:
+
+MOV FS/GS, r and POP FS/GS in 64-bit mode: the selector is stored and the base in use is left alone. The FS and GS
+bases are set through MSRs in 64-bit mode and the system keeps GS at the TEB; POP FS/GS reloaded the base from the
+emulated descriptor table, which replaced it.
+
+MOVS and STOS with the address size prefix (0x67) in 64-bit mode: they use ESI, EDI and ECX and write them back
+zero-extended, as CMPS, SCAS and LODS already do. The prefix in 32-bit mode stays unsupported. Without the prefix
+the generated code is the same as before.
+
+Copy protections run these as probes from a watchdog thread. The same faults and their cause are described in
+FEX-D2 (github.com/Dmage22/FEX-D2, commit e7d5550607, MIT); this patch is written for this tree, which has the
+per-element repeat of the debug-register patch in the same functions.
+---
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -476,6 +476,11 @@
+   default: break; // Do nothing
+   }
+ 
++  if (Is64BitMode && (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX || SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX)) {
++    // See MOVSegOp: in 64-bit mode the selector changes and the base stays.
++    return;
++  }
++
+   UpdatePrefixFromSegment(NewSegment, SegmentReg);
+ }
+ 
+@@ -1302,8 +1307,11 @@
+         _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, gs_idx));
+         UpdatePrefixFromSegment(Src, FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX);
+       } else {
+-        LogMan::Msg::EFmt("We don't support modifying GS selector in 64bit mode!");
+-        DecodeFailure = true;
++        // A valid instruction in 64-bit mode. Only the selector is kept: the FS and GS bases are set through MSRs
++        // there and the system keeps GS at the TEB, so the base in use is not taken from the descriptor table
++        // (UpdatePrefixFromSegment would replace it). Refusing the instruction gave the program an
++        // illegal-instruction exception each time; copy protections run it as a probe.
++        _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, gs_idx));
+       }
+       break;
+     case FEXCore::X86State::REG_RSP: // FS
+@@ -1312,8 +1320,8 @@
+         _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, fs_idx));
+         UpdatePrefixFromSegment(Src, FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX);
+       } else {
+-        LogMan::Msg::EFmt("We don't support modifying FS selector in 64bit mode!");
+-        DecodeFailure = true;
++        // As GS above.
++        _StoreContextGPR(OpSize::i16Bit, Src, offsetof(FEXCore::Core::CPUState, fs_idx));
+       }
+       break;
+     default: UnimplementedOp(Op); return;
+@@ -3337,24 +3345,36 @@
+   }
+ }
+ 
++void OpDispatchBuilder::StoreStringRegister(uint32_t Reg, Ref Value, bool Addr32) {
++  if (Addr32) {
++    // 32-bit address size in 64-bit mode: the register is written back zero-extended, as on hardware
++    StoreGPRRegister(Reg, _Bfe(OpSize::i64Bit, 32, 0, Value));
++  } else {
++    StoreGPRRegister(Reg, Value);
++  }
++}
++
+ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
+-  if (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) {
+-    LogMan::Msg::EFmt("STOSOp: Can't handle address size override (OP: 0x{:04X}, Flags: 0x{:08X})", Op->OP, Op->Flags);
++  if (!Is64BitMode && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) {
++    LogMan::Msg::EFmt("STOSOp: Address size override (0x67) not supported in 32-bit mode (OP: 0x{:04X}).", Op->OP);
+     DecodeFailure = true;
+     return;
+   }
++  // The address size prefix in 64-bit mode: EDI and ECX instead of RDI and RCX, as CMPS, SCAS and LODS do
++  const bool Addr32 = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0;
++  const auto RegSize = Addr32 ? OpSize::i32Bit : OpSize::iInvalid;
+ 
+   const auto Size = OpSizeFromSrc(Op);
+   const bool Repeat = (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) != 0;
+   const bool PerElement = Repeat && RepeatPerElement();
+-  Ref RepeatDone = PerElement ? RepeatElementBegin() : nullptr;
++  Ref RepeatDone = PerElement ? RepeatElementBegin(Addr32) : nullptr;
+ 
+   if (!Repeat || PerElement) {
+     // Src is used only for a store of the same size so allow garbage
+     Ref Src = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
+ 
+     // Only ES prefix
+-    Ref Dest = MakeSegmentAddress(X86State::REG_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
++    Ref Dest = AppendSegmentOffset(LoadGPRRegister(X86State::REG_RDI, RegSize), 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+ 
+     // Store to memory where RDI points
+     if (CTX->IsMemcpyAtomicTSOEnabled()) {
+@@ -3364,46 +3384,49 @@
+     }
+ 
+     // Offset the pointer
+-    Ref TailDest = LoadGPRRegister(X86State::REG_RDI);
+-    StoreGPRRegister(X86State::REG_RDI, OffsetByDir(TailDest, IR::OpSizeToSize(Size)));
++    Ref TailDest = LoadGPRRegister(X86State::REG_RDI, RegSize);
++    StoreStringRegister(X86State::REG_RDI, OffsetByDir(TailDest, IR::OpSizeToSize(Size)), Addr32);
+     if (PerElement) {
+-      RepeatElementEnd(Op, RepeatDone);
++      RepeatElementEnd(Op, RepeatDone, Addr32);
+     }
+   } else {
+     // FEX doesn't support partial faulting REP instructions.
+     // Converting this to a `MemSet` IR op optimizes this quite significantly in our codegen.
+     // If FEX is to gain support for faulting REP instructions, then this implementation needs to change significantly.
+     Ref Src = LoadGPRRegister(X86State::REG_RAX, Size);
+-    Ref Dest = LoadGPRRegister(X86State::REG_RDI);
++    Ref Dest = LoadGPRRegister(X86State::REG_RDI, RegSize);
+ 
+     // Only ES prefix
+     auto Segment = GetSegment(0, FEXCore::X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+ 
+-    Ref Counter = LoadGPRRegister(X86State::REG_RCX);
++    Ref Counter = LoadGPRRegister(X86State::REG_RCX, RegSize);
+ 
+     auto Result = _MemSet(CTX->IsAtomicTSOEnabled(), Size, Segment ?: InvalidNode, Dest, Src, Counter, LoadDir(1));
+     StoreGPRRegister(X86State::REG_RCX, Constant(0));
+-    StoreGPRRegister(X86State::REG_RDI, Result);
++    StoreStringRegister(X86State::REG_RDI, Result, Addr32);
+   }
+ }
+ 
+ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
+-  if (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) {
+-    LogMan::Msg::EFmt("MOVSOp: Can't handle address size override (OP: 0x{:04X}, Flags: 0x{:08X})", Op->OP, Op->Flags);
++  if (!Is64BitMode && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) {
++    LogMan::Msg::EFmt("MOVSOp: Address size override (0x67) not supported in 32-bit mode (OP: 0x{:04X}).", Op->OP);
+     DecodeFailure = true;
+     return;
+   }
++  // The address size prefix in 64-bit mode: ESI, EDI and ECX, as in STOSOp
++  const bool Addr32 = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0;
++  const auto RegSize = Addr32 ? OpSize::i32Bit : OpSize::iInvalid;
+ 
+   // RA now can handle these to be here, to avoid DF accesses
+   const auto Size = OpSizeFromSrc(Op);
+   const bool Repeat = (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) != 0;
+   const bool PerElement = Repeat && RepeatPerElement();
+-  Ref RepeatDone = PerElement ? RepeatElementBegin() : nullptr;
++  Ref RepeatDone = PerElement ? RepeatElementBegin(Addr32) : nullptr;
+ 
+   if (Repeat && !PerElement) {
+-    auto SrcAddr = LoadGPRRegister(X86State::REG_RSI);
+-    auto DstAddr = LoadGPRRegister(X86State::REG_RDI);
+-    auto Counter = LoadGPRRegister(X86State::REG_RCX);
++    auto SrcAddr = LoadGPRRegister(X86State::REG_RSI, RegSize);
++    auto DstAddr = LoadGPRRegister(X86State::REG_RDI, RegSize);
++    auto Counter = LoadGPRRegister(X86State::REG_RCX, RegSize);
+ 
+     auto DstSegment = GetSegment(0, FEXCore::X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+     auto SrcSegment = GetSegment(Op->Flags, FEXCore::X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+@@ -3429,11 +3452,13 @@
+     }
+ 
+     StoreGPRRegister(X86State::REG_RCX, Constant(0));
+-    StoreGPRRegister(X86State::REG_RDI, Result_Dst);
+-    StoreGPRRegister(X86State::REG_RSI, Result_Src);
++    StoreStringRegister(X86State::REG_RDI, Result_Dst, Addr32);
++    StoreStringRegister(X86State::REG_RSI, Result_Src, Addr32);
+   } else {
+-    Ref RSI = MakeSegmentAddress(X86State::REG_RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+-    Ref RDI = MakeSegmentAddress(X86State::REG_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
++    Ref Src_RSI = LoadGPRRegister(X86State::REG_RSI, RegSize);
++    Ref Src_RDI = LoadGPRRegister(X86State::REG_RDI, RegSize);
++    Ref RSI = AppendSegmentOffset(Src_RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
++    Ref RDI = AppendSegmentOffset(Src_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+ 
+     if (CTX->IsMemcpyAtomicTSOEnabled()) {
+       auto Src = _LoadMemGPRAutoTSO(Size, RSI, Size);
+@@ -3445,13 +3470,19 @@
+       _StoreMem(RegClass::GPR, Size, Src, RDI, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+     }
+ 
+-    RSI = OffsetByDir(RSI, IR::OpSizeToSize(Size));
+-    RDI = OffsetByDir(RDI, IR::OpSizeToSize(Size));
++    if (Addr32) {
++      // the registers themselves move on, not the addresses with a segment base added
++      StoreStringRegister(X86State::REG_RSI, OffsetByDir(Src_RSI, IR::OpSizeToSize(Size)), true);
++      StoreStringRegister(X86State::REG_RDI, OffsetByDir(Src_RDI, IR::OpSizeToSize(Size)), true);
++    } else {
++      RSI = OffsetByDir(RSI, IR::OpSizeToSize(Size));
++      RDI = OffsetByDir(RDI, IR::OpSizeToSize(Size));
+ 
+-    StoreGPRRegister(X86State::REG_RSI, RSI);
+-    StoreGPRRegister(X86State::REG_RDI, RDI);
++      StoreGPRRegister(X86State::REG_RSI, RSI);
++      StoreGPRRegister(X86State::REG_RDI, RDI);
++    }
+     if (PerElement) {
+-      RepeatElementEnd(Op, RepeatDone);
++      RepeatElementEnd(Op, RepeatDone, Addr32);
+     }
+   }
+ }
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -213,8 +213,9 @@
+   // element with RIP still at the instruction and RCX the count left, as on x86. Begin skips the body when RCX is 0
+   // and returns the block after the instruction; End decrements RCX and leaves to the same instruction while it is
+   // not 0, then continues in that block. RepeatElementExit is the leave for loops that decrement RCX themselves.
+-  Ref RepeatElementBegin() {
+-    Ref Counter = LoadGPRRegister(X86State::REG_RCX);
++  // Count32: the count is ECX (the address size prefix in 64-bit mode) and is written back zero-extended.
++  Ref RepeatElementBegin(bool Count32 = false) {
++    Ref Counter = LoadGPRRegister(X86State::REG_RCX, Count32 ? OpSize::i32Bit : OpSize::iInvalid);
+     auto Jump = CondJump(Counter, CondClass::EQ);
+     auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
+     auto Done = CreateNewCodeBlockAfter(Body);
+@@ -224,8 +225,11 @@
+     StartNewBlock();
+     return Done;
+   }
+-  void RepeatElementEnd(const FEXCore::X86Tables::DecodedOp& Op, Ref Done) {
+-    Ref Counter = Sub(OpSize::i64Bit, LoadGPRRegister(X86State::REG_RCX), 1);
++  void RepeatElementEnd(const FEXCore::X86Tables::DecodedOp& Op, Ref Done, bool Count32 = false) {
++    Ref Counter = Sub(OpSize::i64Bit, LoadGPRRegister(X86State::REG_RCX, Count32 ? OpSize::i32Bit : OpSize::iInvalid), 1);
++    if (Count32) {
++      Counter = _Bfe(OpSize::i64Bit, 32, 0, Counter);
++    }
+     StoreGPRRegister(X86State::REG_RCX, Counter);
+     auto Jump = CondJump(Counter);
+     auto Again = CreateNewCodeBlockAfter(GetCurrentBlock());
+@@ -1823,6 +1827,8 @@
+ 
+   [[nodiscard]]
+   IR::OpSize GetStringOpSize(X86Tables::DecodedOp Op) const;
++  // A string instruction's RSI, RDI or RCX: zero-extended from 32 bits with the address size prefix in 64-bit mode
++  void StoreStringRegister(uint32_t Reg, Ref Value, bool Addr32);
+ 
+   // Set flag tracking to prepare for an operation that directly writes NZCV.
+   void HandleNZCVWrite() {

@@ -1,0 +1,1802 @@
+Ray tracing, stage 1: acceleration structures and ray queries. MGT_DXMT_RAYTRACING=0 hides ray tracing from a game.
+
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -70,6 +70,7 @@
+     return ResourceType::TextureBuffer;
+   case ResourceKind::RawBuffer:
+   case ResourceKind::StructuredBuffer:
++  case ResourceKind::RTAccelerationStructure: // MGT: bound by address (dxil_converter_ray.cpp)
+     return ResourceType::NonApplicable;
+   default:
+     return std::nullopt;
+@@ -1151,7 +1152,8 @@
+       auto type = to_shader_resource_type(resource.kind);
+       if (!type)
+         return unsupported("dxil: unsupported shader resource kind");
+-      auto scaler = resource.kind == ResourceKind::StructuredBuffer || resource.kind == ResourceKind::RawBuffer
++      auto scaler = resource.kind == ResourceKind::StructuredBuffer || resource.kind == ResourceKind::RawBuffer ||
++                            resource.kind == ResourceKind::RTAccelerationStructure
+                         ? std::optional(dxmt::shader::common::ScalerDataType::Uint)
+                         : to_shader_scaler((ComponentType)resource.element_type);
+       if (!scaler)
+@@ -1202,8 +1204,8 @@
+       if (!opcode)
+         continue;
+ 
+-      auto record_usage = [&](bool read, bool written, bool sampled, bool compared) -> llvm::Error {
+-        auto key = resolve_handle(ci->getArgOperand(1), entry.resources);
++      auto record_usage = [&](bool read, bool written, bool sampled, bool compared, unsigned operand = 1) -> llvm::Error {
++        auto key = resolve_handle(ci->getArgOperand(operand), entry.resources);
+         if (!key)
+           return key.takeError();
+         switch ((ResourceClass)key->first) {
+@@ -1242,6 +1244,10 @@
+       case kOpTextureLoad:
+       case kOpBufferLoad:
+         if (auto err = record_usage(true, false, false, false))
++          return err;
++        break;
++      case kOpRayQuery_TraceRayInline: // MGT
++        if (auto err = record_usage(true, false, false, false, 2))
+           return err;
+         break;
+       case kOpTextureStore:
+--- a/src/airconv/dxil_converter_ray.cpp
++++ b/src/airconv/dxil_converter_ray.cpp
+@@ -0,0 +1,253 @@
++/*
++ * MGT: inline ray tracing (Shader Model 6.5 RayQuery) as Metal intersection queries. The calls and the argument lists
++ * follow Mullion's (dttdrv/mullion, LGPL-2.1+).
++ *
++ * A DXIL query is a handle, here the number of its allocation, which still selects the query when a handle reaches an
++ * operation through a phi or a select. A Metal query is an object, allocated where the function starts and
++ * deallocated where it ends, with what Metal doesn't keep for one beside it: its ray flags and the address of its
++ * structure's instances.
++ *
++ * An acceleration structure is bound as a raw buffer is, by address. Its memory starts with the Metal structure's
++ * resource ID and its instances' address (d3d12_raytracing.hpp). Address 0 is the null structure, which every ray
++ * misses.
++ */
++#include "airconv_error.hpp"
++#include "dxbc_converter.hpp"
++#include "nt/air_builder.hpp"
++#include "nt/dxil_constants.hpp"
++#include "nt/dxil_converter_base.hpp"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/Support/Error.h"
++#include <algorithm>
++#include <iterator>
++#include <string>
++
++namespace dxmt::dxil {
++
++using namespace llvm;
++
++std::optional<uint32_t> asU32(llvm::Value *value);
++
++namespace {
++
++CallInst *
++QueryCall(IRBuilder<> &b, const std::string &name, Type *ret, ArrayRef<Value *> args) {
++  std::vector<Type *> types;
++  for (auto arg : args)
++    types.push_back(arg->getType());
++  auto module = b.GetInsertBlock()->getModule();
++  return b.CreateCall(
++      module->getOrInsertFunction(
++          "air." + name + "_intersection_query.instancing.triangle_data", FunctionType::get(ret, types, false)
++      ),
++      args
++  );
++}
++
++PointerType *
++OpaquePointer(LLVMContext &context, const char *name, unsigned address_space) {
++  auto type = StructType::getTypeByName(context, name);
++  return (type ? type : StructType::create(context, name))->getPointerTo(address_space);
++}
++
++// DXIL's operations that are one call of Metal's: scalars, components of a vector of `width`, and elements of a 3x4
++// matrix, which Metal has as four columns.
++struct Getter {
++  uint32_t op;
++  const char *name;
++  uint32_t width = 0;
++  bool matrix = false;
++};
++constexpr Getter kGetters[] = {
++    {kOpRayQuery_CommittedStatus, "get_committed_intersection_type"},
++    {kOpRayQuery_CandidateObjectToWorld3x4, "get_candidate_object_to_world_transform", 3, true},
++    {kOpRayQuery_CandidateWorldToObject3x4, "get_candidate_world_to_object_transform", 3, true},
++    {kOpRayQuery_CommittedObjectToWorld3x4, "get_committed_object_to_world_transform", 3, true},
++    {kOpRayQuery_CommittedWorldToObject3x4, "get_committed_world_to_object_transform", 3, true},
++    {kOpRayQuery_CandidateProceduralPrimitiveNonOpaque, "is_candidate_non_opaque_bounding_box"},
++    {kOpRayQuery_CandidateTriangleFrontFace, "is_candidate_triangle_front_facing"},
++    {kOpRayQuery_CommittedTriangleFrontFace, "is_committed_triangle_front_facing"},
++    {kOpRayQuery_CandidateTriangleBarycentrics, "get_candidate_triangle_barycentric_coord", 2},
++    {kOpRayQuery_CommittedTriangleBarycentrics, "get_committed_triangle_barycentric_coord", 2},
++    {kOpRayQuery_WorldRayOrigin, "get_world_space_ray_origin", 3},
++    {kOpRayQuery_WorldRayDirection, "get_world_space_ray_direction", 3},
++    {kOpRayQuery_RayTMin, "get_ray_min_distance"},
++    {kOpRayQuery_CandidateTriangleRayT, "get_candidate_triangle_distance"},
++    {kOpRayQuery_CommittedRayT, "get_committed_distance"},
++    {kOpRayQuery_CandidateInstanceIndex, "get_candidate_instance_id"},
++    {kOpRayQuery_CandidateInstanceID, "get_candidate_user_instance_id"},
++    {kOpRayQuery_CandidateGeometryIndex, "get_candidate_geometry_id"},
++    {kOpRayQuery_CandidatePrimitiveIndex, "get_candidate_primitive_id"},
++    {kOpRayQuery_CandidateObjectRayOrigin, "get_candidate_ray_origin", 3},
++    {kOpRayQuery_CandidateObjectRayDirection, "get_candidate_ray_direction", 3},
++    {kOpRayQuery_CommittedInstanceIndex, "get_committed_instance_id"},
++    {kOpRayQuery_CommittedInstanceID, "get_committed_user_instance_id"},
++    {kOpRayQuery_CommittedGeometryIndex, "get_committed_geometry_id"},
++    {kOpRayQuery_CommittedPrimitiveIndex, "get_committed_primitive_id"},
++    {kOpRayQuery_CommittedObjectRayOrigin, "get_committed_ray_origin", 3},
++    {kOpRayQuery_CommittedObjectRayDirection, "get_committed_ray_direction", 3},
++};
++
++} // namespace
++
++llvm::Expected<llvm::Value *>
++Converter::EmitAllocateRayQuery(CallInst &Call) {
++  auto Flags = asU32(Call.getArgOperand(1));
++  if (!Flags)
++    return unsupported("dxil: non-constant ray flags of a query");
++  auto &Entry = ctx.function->getEntryBlock();
++  IRBuilder<> Begin(&Entry, Entry.getFirstInsertionPt());
++  RayQueryObject Query;
++  Query.query = QueryCall(Begin, "allocate", OpaquePointer(ir.getContext(), "struct._intersection_query_t", 0), {});
++  Query.flags = Begin.CreateAlloca(Begin.getInt32Ty());
++  Query.instances = Begin.CreateAlloca(Begin.getInt64Ty());
++  Query.constant_flags = ir.getInt32(*Flags);
++  IRBuilder<> End(return_bb_, return_bb_->getFirstInsertionPt());
++  QueryCall(End, "deallocate", End.getVoidTy(), {Query.query});
++  ray_queries_.push_back(Query);
++  return (llvm::Value *)ir.getInt32(ray_queries_.size() - 1);
++}
++
++llvm::Expected<llvm::Value *>
++Converter::EmitRayQueryOp(CallInst &Call, uint32_t OpId) {
++  if (ray_queries_.empty())
++    return unsupported("dxil: a ray query operation before any query");
++  auto Handle = Get(Call.getArgOperand(1));
++  if (!Handle)
++    return Handle.takeError();
++  auto Pick = [&](Value *RayQueryObject::*Member) {
++    Value *V = ray_queries_[0].*Member;
++    if (auto *Known = dyn_cast<ConstantInt>(*Handle); Known && Known->getZExtValue() < ray_queries_.size())
++      return ray_queries_[Known->getZExtValue()].*Member;
++    for (uint32_t i = 1; i < ray_queries_.size(); i++)
++      V = ir.CreateSelect(ir.CreateICmpEQ(*Handle, ir.getInt32(i)), ray_queries_[i].*Member, V);
++    return V;
++  };
++  auto *Query = Pick(&RayQueryObject::query);
++  auto *I32 = ir.getInt32Ty();
++  auto *I64 = ir.getInt64Ty();
++
++  switch (OpId) {
++  case kOpRayQuery_TraceRayInline: {
++    auto Scene = ResolveHandleOperand(Call.getArgOperand(2));
++    if (!Scene)
++      return Scene.takeError();
++    auto Buffer = GetBufferDescriptor(*Scene);
++    if (!Buffer)
++      return unsupported("dxil: no descriptor for an acceleration structure");
++    Value *Args[13] = {};
++    for (unsigned i = 3; i <= 12; i++) {
++      auto Arg = Get(Call.getArgOperand(i));
++      if (!Arg)
++        return Arg.takeError();
++      Args[i] = *Arg;
++    }
++    // the header, unless this is the null structure
++    auto *StructureTy = OpaquePointer(ir.getContext(), "struct._instance_acceleration_structure_t", 1);
++    auto *Address = ir.CreatePtrToInt(Buffer->Pointer, I64);
++    auto *Before = ir.GetInsertBlock();
++    auto *Function = Before->getParent();
++    auto *There = BasicBlock::Create(ir.getContext(), "ray_scene", Function);
++    auto *Trace = BasicBlock::Create(ir.getContext(), "ray_trace", Function);
++    ir.CreateCondBr(ir.CreateICmpNE(Address, ir.getInt64(0)), There, Trace);
++    ir.SetInsertPoint(There);
++    auto *LoadedStructure = ir.CreateLoad(StructureTy, ir.CreateIntToPtr(Address, StructureTy->getPointerTo(1)));
++    auto *LoadedInstances = ir.CreateLoad(
++        I64, ir.CreateIntToPtr(ir.CreateAdd(Address, ir.getInt64(8)), I64->getPointerTo(1))
++    );
++    ir.CreateBr(Trace);
++    ir.SetInsertPoint(Trace);
++    auto *Structure = ir.CreatePHI(StructureTy, 2);
++    Structure->addIncoming(LoadedStructure, There);
++    Structure->addIncoming(ConstantPointerNull::get(StructureTy), Before);
++    auto *Instances = ir.CreatePHI(I64, 2);
++    Instances->addIncoming(LoadedInstances, There);
++    Instances->addIncoming(ir.getInt64(0), Before);
++
++    ir.CreateStore(Instances, Pick(&RayQueryObject::instances));
++    auto *Flags = ir.CreateOr(Args[3], Pick(&RayQueryObject::constant_flags));
++    ir.CreateStore(Flags, Pick(&RayQueryObject::flags));
++    // RAY_FLAG's pairs are Metal's modes: 1 for the first flag, 2 for the second. Front faces wind clockwise for
++    // both; the flag that culls back faces comes before the front one, Metal's front mode before its back one.
++    auto Pair = [&](unsigned Shift) { return ir.CreateAnd(ir.CreateLShr(Flags, Shift), 3); };
++    auto *Cull = Pair(4);
++    auto *MetalCull = ir.CreateOr(ir.CreateLShr(Cull, 1), ir.CreateAnd(ir.CreateShl(Cull, 1), 2));
++    QueryCall(
++        ir, "reset", ir.getVoidTy(),
++        {Query, MakeVec({Args[5], Args[6], Args[7]}), MakeVec({Args[9], Args[10], Args[11]}), Args[8], Args[12],
++         Structure, ir.CreateAnd(Args[4], 0xff), ir.getInt32(0), MetalCull,
++         Pair(8), // geometry types
++         Pair(6), // opaque and non-opaque geometry
++         Pair(0), // forced opacity
++         // both geometry types may be met, in any structure and by any function
++         ir.getInt32(3), ir.getInt32(-1), ir.getInt32(-1), ir.getInt32(0), ir.getFalse(),
++         ir.CreateICmpNE(ir.CreateAnd(Flags, 0x4), ir.getInt32(0))}
++    );
++    return (llvm::Value *)nullptr;
++  }
++  case kOpRayQuery_Proceed:
++    return (llvm::Value *)QueryCall(ir, "next", ir.getInt1Ty(), {Query});
++  case kOpRayQuery_Abort:
++    QueryCall(ir, "abort", ir.getVoidTy(), {Query});
++    return (llvm::Value *)nullptr;
++  case kOpRayQuery_CommitNonOpaqueTriangleHit:
++    QueryCall(ir, "commit_triangle_intersection", ir.getVoidTy(), {Query});
++    return (llvm::Value *)nullptr;
++  case kOpRayQuery_CommitProceduralPrimitiveHit: {
++    auto Distance = Get(Call.getArgOperand(2));
++    if (!Distance)
++      return Distance.takeError();
++    QueryCall(ir, "commit_bounding_box_intersection", ir.getVoidTy(), {Query, *Distance});
++    return (llvm::Value *)nullptr;
++  }
++  case kOpRayQuery_CandidateType:
++    // CANDIDATE_TYPE numbers a triangle 0 and a procedural primitive 1, Metal 1 and 2
++    return ir.CreateSub(QueryCall(ir, "get_candidate_intersection_type", I32, {Query}), ir.getInt32(1));
++  case kOpRayQuery_RayFlags:
++    return (llvm::Value *)ir.CreateLoad(I32, Pick(&RayQueryObject::flags));
++  case kOpRayQuery_CandidateInstanceContributionToHitGroupIndex:
++  case kOpRayQuery_CommittedInstanceContributionToHitGroupIndex: {
++    // the instance's intersection function table offset, in MTLIndirectAccelerationStructureInstanceDescriptor
++    constexpr uint64_t InstanceSize = 72, TableOffset = 56;
++    auto *Index = QueryCall(
++        ir,
++        OpId == kOpRayQuery_CandidateInstanceContributionToHitGroupIndex ? "get_candidate_instance_id"
++                                                                         : "get_committed_instance_id",
++        I32, {Query}
++    );
++    auto *Address = ir.CreateAdd(
++        ir.CreateLoad(I64, Pick(&RayQueryObject::instances)),
++        ir.CreateAdd(ir.CreateMul(ir.CreateZExt(Index, I64), ir.getInt64(InstanceSize)), ir.getInt64(TableOffset))
++    );
++    return (llvm::Value *)ir.CreateLoad(I32, ir.CreateIntToPtr(Address, I32->getPointerTo(1)));
++  }
++  default:
++    break;
++  }
++
++  auto Getter = std::find_if(std::begin(kGetters), std::end(kGetters), [&](auto &G) { return G.op == OpId; });
++  if (Getter == std::end(kGetters))
++    return unsupported("dxil: unsupported ray query operation " + std::to_string(OpId));
++  auto *Result = MapType(Call.getType());
++  if (!Getter->width)
++    return (llvm::Value *)QueryCall(ir, Getter->name, Result, {Query});
++  auto *Vector = FixedVectorType::get(ir.getFloatTy(), Getter->width);
++  auto Component = Get(Call.getArgOperand(2));
++  if (!Component)
++    return Component.takeError();
++  if (!Getter->matrix)
++    return ir.CreateExtractElement(QueryCall(ir, Getter->name, Vector, {Query}), *Component);
++  auto Column = Get(Call.getArgOperand(3));
++  if (!Column)
++    return Column.takeError();
++  auto *Columns = QueryCall(ir, Getter->name, StructType::get(Vector, Vector, Vector, Vector), {Query});
++  Value *Chosen = ir.CreateExtractValue(Columns, 0);
++  for (unsigned i = 1; i < 4; i++)
++    Chosen = ir.CreateSelect(
++        ir.CreateICmpEQ(*Column, ConstantInt::get((*Column)->getType(), i)), ir.CreateExtractValue(Columns, i), Chosen
++    );
++  return ir.CreateExtractElement(Chosen, *Component);
++}
++
++} // namespace dxmt::dxil
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -13,6 +13,7 @@
+  'dxbc_signature.cpp',
+  'dxil_converter.cpp',
+  'dxil_converter_mesh.cpp',
++ 'dxil_converter_ray.cpp',
+  'dxil_metadata.cpp',
+  'dxil_metadata_reader.cpp',
+  'metallib_writer.cpp',
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -176,6 +176,7 @@
+ 
+ llvm::Expected<llvm::BasicBlock *>
+ Converter::Run(llvm::BasicBlock *ReturnBB) {
++  return_bb_ = ReturnBB;
+   private_init_ = llvm::BasicBlock::Create(air.getContext(), "private_init", ctx.function);
+   auto *Module = entry.function ? entry.function->getParent() : (pcf_ ? pcf_->getParent() : nullptr);
+   if (Module) {
+@@ -1037,7 +1038,7 @@
+       return {};
+     if (Handle.heap_kind == ResourceKind::StructuredBuffer)
+       return ctx.binding.GetHeapBuffer(air, Handle.index, Handle.heap_props1, Handle.heap_coherent);
+-    if (Handle.heap_kind == ResourceKind::RawBuffer)
++    if (Handle.heap_kind == ResourceKind::RawBuffer || Handle.heap_kind == ResourceKind::RTAccelerationStructure)
+       return ctx.binding.GetHeapBuffer(air, Handle.index, 0, Handle.heap_coherent);
+     return {};
+   }
+@@ -1574,7 +1575,13 @@
+     return EmitBitfieldInsert(Call);
+   case kOpCBufferLoad:
+     return EmitCbufferLoad(Call);
++  case kOpAllocateRayQuery:
++  case kOpAllocateRayQuery2:
++    return EmitAllocateRayQuery(Call);
+   default:
++    if (*Op >= kOpRayQuery_TraceRayInline && *Op <= kOpRayQuery_CommittedInstanceContributionToHitGroupIndex &&
++        Call.arg_size() > 1)
++      return EmitRayQueryOp(Call, *Op);
+     break;
+   }
+   auto *callee = Call.getCalledFunction();
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -170,6 +170,14 @@
+   llvm::Expected<llvm::Value *> EmitMSAD(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitBitfieldInsert(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitCbufferLoad(const llvm::CallInst &Call);
++  // MGT: inline ray tracing (dxil_converter_ray.cpp)
++  struct RayQueryObject {
++    llvm::Value *query, *flags, *instances, *constant_flags;
++  };
++  std::vector<RayQueryObject> ray_queries_;
++  llvm::BasicBlock *return_bb_ = nullptr;
++  llvm::Expected<llvm::Value *> EmitAllocateRayQuery(llvm::CallInst &Call);
++  llvm::Expected<llvm::Value *> EmitRayQueryOp(llvm::CallInst &Call, uint32_t OpId);
+   // DirectX 12 mesh and amplification shaders (dxil_converter_mesh.cpp)
+   llvm::Expected<llvm::Value *> EmitMeshOp(llvm::CallInst &Call, uint32_t OpId);
+   llvm::Expected<llvm::Value *> EmitMeshThreadId(llvm::CallInst &Call, ThreadBuiltin Kind);
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1,3 +1,4 @@
++#include "d3d12_raytracing.hpp"
+ /*
+  * Copyright 2026 Feifan He for CodeWeavers
+  *
+@@ -525,6 +526,8 @@
+       allocator_ = allocator;
+ 
+     ResetState(pInitialPipelineState);
++    ray_batch_ = nullptr; // MGT: a new recording's passes are others
++    ray_pass_ = nullptr;
+ 
+     encoder_count = std::numeric_limits<size_t>::max();
+     visibility_result_count = 0;
+@@ -2219,6 +2222,8 @@
+     // memory barrier between the dispatches before and after (ComputePassBarrier).
+     if (!barriers || !Count)
+       return;
++    if (ray_batch_)
++      ray_batch_->commands.back().barrier_after = true;
+     ComputePassBarrier();
+     // A buffer leaving the stream output state is about to be read, maybe by a draw that would be recorded into the
+     // render pass whose vertices are stored in it: that draw gets a pass of its own, after this one.
+@@ -3052,7 +3057,43 @@
+     }
+   }
+ 
++  // MGT: ray tracing (d3d12_raytracing.hpp). Builds and copies recorded one after another share a pass.
++  std::shared_ptr<RayBatch> ray_batch_;
++  const EncoderData *ray_pass_ = nullptr;
++
+   void
++  AddRayCommand(RayCommand &&command) {
++    if (!ray_batch_ || list_current_encoder_type_ != EncoderType::Null || allocator_->encoder_last != ray_pass_) {
++      ray_batch_ = std::make_shared<RayBatch>();
++      EncodeCustom([scenes = &device_->GetRayScenes(), batch = ray_batch_](WMT::CommandBuffer cmdbuf, WMT::Fence fence) {
++        scenes->Encode(*batch, cmdbuf, fence);
++      });
++      ray_pass_ = allocator_->encoder_last;
++    }
++    ray_batch_->commands.push_back(std::move(command));
++  }
++
++  void
++  AddPostbuildInfo(
++      const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC &desc, D3D12_GPU_VIRTUAL_ADDRESS source,
++      UINT index
++  ) {
++    RayCommand command{RayCommand::CompactedSize};
++    if (desc.InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE)
++      command.kind = RayCommand::CurrentSize;
++    else if (desc.InfoType != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE) {
++      ERR("acceleration structure post-build information ", (int)desc.InfoType, " is not supported");
++      return;
++    }
++    command.dst = desc.DestBuffer + index * sizeof(uint64_t);
++    command.src = source;
++    uint64_t offset = 0;
++    if (auto versions = g_buffer_versions.Find(command.dst, offset))
++      versions->Invalidate();
++    AddRayCommand(std::move(command));
++  }
++
++  void
+   EncodeCustom(CustomEncodeFunction &&encode) final {
+     auto pass = StartCommandListPass<CustomEncoderData>();
+     pass->encode = std::move(encode);
+@@ -3677,7 +3718,27 @@
+       const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *pDesc, UINT NumPostbuildInfoDescs,
+       const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs
+   ) {
+-    ERR("BuildRaytracingAccelerationStructure: ray tracing is not supported");
++    if (!RaytracingReported() || !pDesc) {
++      ERR("BuildRaytracingAccelerationStructure: ray tracing is not supported");
++      return;
++    }
++    // MGT: see d3d12_raytracing.hpp
++    RayCommand command{RayCommand::Build};
++    command.dst = pDesc->DestAccelerationStructureData;
++    command.src = pDesc->SourceAccelerationStructureData;
++    command.scratch = pDesc->ScratchAccelerationStructureData;
++    command.inputs = pDesc->Inputs;
++    if (command.inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL) {
++      auto &inputs = pDesc->Inputs;
++      for (UINT i = 0; i < inputs.NumDescs; i++)
++        command.geometries.push_back(
++            inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? inputs.pGeometryDescs[i] : *inputs.ppGeometryDescs[i]
++        );
++      command.inputs.pGeometryDescs = nullptr;
++    }
++    AddRayCommand(std::move(command));
++    for (UINT i = 0; i < NumPostbuildInfoDescs; i++)
++      AddPostbuildInfo(pPostbuildInfoDescs[i], pDesc->DestAccelerationStructureData, 0);
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -3685,7 +3746,12 @@
+       const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pDesc, UINT NumSourceAccelerationStructures,
+       const D3D12_GPU_VIRTUAL_ADDRESS *pSourceAccelerationStructureData
+   ) {
+-    ERR("EmitRaytracingAccelerationStructurePostbuildInfo: ray tracing is not supported");
++    if (!RaytracingReported() || !pDesc) {
++      ERR("EmitRaytracingAccelerationStructurePostbuildInfo: ray tracing is not supported");
++      return;
++    }
++    for (UINT i = 0; i < NumSourceAccelerationStructures; i++)
++      AddPostbuildInfo(*pDesc, pSourceAccelerationStructureData[i], i);
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -3693,7 +3759,20 @@
+       D3D12_GPU_VIRTUAL_ADDRESS DestAccelerationStructureData, D3D12_GPU_VIRTUAL_ADDRESS SourceAccelerationStructureData,
+       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode
+   ) {
+-    ERR("CopyRaytracingAccelerationStructure: ray tracing is not supported");
++    if (!RaytracingReported()) {
++      ERR("CopyRaytracingAccelerationStructure: ray tracing is not supported");
++      return;
++    }
++    if (Mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE &&
++        Mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT) {
++      ERR("CopyRaytracingAccelerationStructure: mode ", (int)Mode, " is not supported");
++      return;
++    }
++    RayCommand command{Mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT ? RayCommand::Compact
++                                                                                        : RayCommand::Copy};
++    command.dst = DestAccelerationStructureData;
++    command.src = SourceAccelerationStructureData;
++    AddRayCommand(std::move(command));
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -3831,6 +3910,8 @@
+   Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+     // Noted as concerning any memory, so no copy is moved past one; a memory barrier in a concurrent compute pass.
+     if (NumBarrierGroups) {
++      if (ray_batch_)
++        ray_batch_->commands.back().barrier_after = true;
+       allocator_->NoteBarrier(0);
+       ComputePassBarrier();
+     }
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -30,6 +30,7 @@
+ #include "dxgi_interfaces.h"
+ #include "dxmt_format.hpp"
+ #include "util_adapter_luid.hpp"
++#include "d3d12_raytracing.hpp"
+ #include "d3d12_shared.hpp"
+ #include "log/log.hpp"
+ #include <map>
+@@ -64,7 +65,7 @@
+       return D3D_SHADER_MODEL_6_7;
+     if (text == "6.6")
+       return D3D_SHADER_MODEL_6_6;
+-    if (text == "6.5")
++    if (text == "6.5" || RaytracingReported()) // MGT: inline ray tracing is Shader Model 6.5
+       return D3D_SHADER_MODEL_6_5;
+     return D3D_SHADER_MODEL_6_0;
+   }();
+@@ -173,6 +174,7 @@
+   }
+ 
+   InternalCommandLibrary command_library;
++  RayScenes ray_scenes_{this};
+   FormatCapabilityInspector format_inspector_;
+ 
+   D3D_FEATURE_LEVEL min_feature_level_;
+@@ -229,7 +231,9 @@
+   bool
+   MeshShadersReported() {
+     static const bool enabled = Config::getInstance().getOption<bool>("d3d12.meshShaders", true);
+-    return enabled && mesh_shaders_supported && ReportedShaderModel() >= D3D_SHADER_MODEL_6_5;
++    // MGT: ray tracing alone brings 6.5, to games that asked for no mesh shaders
++    static const bool asked = Config::getInstance().getOption<std::string>("d3d12.shaderModel", "6.0") != "6.0";
++    return enabled && (asked || !RaytracingReported()) && mesh_shaders_supported && ReportedShaderModel() >= D3D_SHADER_MODEL_6_5;
+   }
+ 
+   D3D_FEATURE_LEVEL
+@@ -557,7 +561,8 @@
+       out->SRVOnlyTiledResourceTier3 = FALSE;
+       // Command lists emulate render passes (see BeginRenderPass), which is what tier 0 means.
+       out->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
+-      out->RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
++      // MGT: d3d12_raytracing.hpp
++      out->RaytracingTier = RaytracingReported() ? D3D12_RAYTRACING_TIER_1_1 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+       return S_OK;
+     }
+     case D3D12_FEATURE_D3D12_OPTIONS7: {
+@@ -766,6 +771,13 @@
+       debug_dump::ShadowSet(Descriptor.ptr, shadow);
+     }
+ #endif
++    // MGT: an acceleration structure's view is its address, whatever the resource; shaders take it from where a
++    // raw buffer's address is
++    if (pDesc && pDesc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
++      auto [Heap, Index] = GetShaderVisibleDescriptorHeap(this, Descriptor);
++      Heap->AddConstantBufferView(Index, pDesc->RaytracingAccelerationStructure.Location, 256);
++      return;
++    }
+     if (!pResource) {
+       auto [Heap, Index] = GetShaderVisibleDescriptorHeap(this, Descriptor);
+       Heap->AddShaderResourceView(Index, pDesc);
+@@ -2044,8 +2056,11 @@
+       const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *pDesc,
+       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *pInfo
+   ) {
+-    if (pInfo)
+-      *pInfo = {};  // no ray tracing: sizes of zero, not whatever was in the caller's memory
++    if (!pInfo)
++      return;
++    *pInfo = {};  // no ray tracing: sizes of zero, not whatever was in the caller's memory
++    if (pDesc && RaytracingReported())
++      ray_scenes_.Prebuild(*pDesc, *pInfo);
+   }
+ 
+   D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE
+@@ -2095,8 +2110,27 @@
+     return S_OK;
+   }
+ 
++  void
++  ChangeResidency(
++      const WMT::Allocation *added, uint64_t added_count, const WMT::Allocation *removed, uint64_t removed_count
++  ) {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    if (added_count)
++      residency_set_.addAllocations(added, added_count);
++    if (removed_count)
++      residency_set_.removeAllocations(removed, removed_count);
++    residency_set_.commit();
++  }
++
++  RayScenes &
++  GetRayScenes() {
++    return ray_scenes_;
++  }
++
+   HRESULT
+   UnregisterResidencyAndVA(BufferAllocation *allocation) {
++    if (RaytracingReported())
++      ray_scenes_.Forget(allocation->gpuAddress(), allocation->length());
+     std::unique_lock<dxmt::mutex> lock(residency_lock_);
+     if (auto found = interval_map_.find(allocation->gpuAddress()); found != interval_map_.end() && found->second == allocation)
+       interval_map_.erase(found);
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -334,6 +334,12 @@
+ 
+   virtual HRESULT RegisterResidencyAndVA(BufferAllocation *allocation) = 0;
+ 
++  // MGT: ray tracing (d3d12_raytracing.hpp)
++  virtual void ChangeResidency(
++      const WMT::Allocation *added, uint64_t added_count, const WMT::Allocation *removed, uint64_t removed_count
++  ) = 0;
++  virtual class RayScenes &GetRayScenes() = 0;
++
+   virtual HRESULT UnregisterResidencyAndVA(BufferAllocation *allocation) = 0;
+ 
+   virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
+--- a/src/d3d12/d3d12_raytracing.cpp
++++ b/src/d3d12/d3d12_raytracing.cpp
+@@ -0,0 +1,642 @@
++/*
++ * MGT: ray tracing scenes (d3d12_raytracing.hpp). The vertex formats, the descriptors and the conversion of instances
++ * follow Mullion's (dttdrv/mullion, LGPL-2.1+).
++ *
++ * How a batch is encoded. A segment is one compute pass and then acceleration structure passes. The compute pass
++ * writes the headers of the structures the segment fills, turns row-major transforms into Metal's column-major ones
++ * and converts top-level instances, whose structures it finds through the headers written just before. A pass of
++ * builds ends where the game recorded a barrier, since Metal may run the builds of one pass together (games build
++ * many structures over one scratch buffer, a barrier between each two). Commands behind a conversion get a segment of
++ * their own, so the conversion sees the structures as they were at its place in the list.
++ */
++#include "d3d12_raytracing.hpp"
++#include "d3d12_buffer_versions.hpp"
++#include "d3d12_device.hpp"
++#include "dxmt_format.hpp"
++#include "log/log.hpp"
++#include "util_env.hpp"
++#include <algorithm>
++#include <cstring>
++#include <deque>
++#include <set>
++
++namespace dxmt {
++
++namespace {
++
++constexpr uint64_t kInstanceSize = 72; // MTLIndirectAccelerationStructureInstanceDescriptor
++constexpr uint64_t kAlignment = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
++constexpr int kSlotsPerPage = 4096;
++
++uint64_t
++AlignedSize(uint64_t size) {
++  return (std::max<uint64_t>(size, 16) + kAlignment - 1) & ~(kAlignment - 1);
++}
++
++// (dxmt_command.metal: MGTRayWrite, MGTRayTransform, MGTRayInstances)
++struct RayWrite {
++  uint64_t address, low, high, words;
++};
++struct RayTransform {
++  uint64_t from, to;
++};
++struct RayInstances {
++  uint64_t instances, converted;
++  uint32_t pointers, count;
++};
++
++// D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC: a position is the first three components, or two with z = 0
++WMTAttributeFormat
++VertexFormat(DXGI_FORMAT format) {
++  switch (format) {
++  case DXGI_FORMAT_R32G32_FLOAT:
++    return WMTAttributeFormatFloat2;
++  case DXGI_FORMAT_R32G32B32_FLOAT:
++  case DXGI_FORMAT_R32G32B32A32_FLOAT:
++    return WMTAttributeFormatFloat3;
++  case DXGI_FORMAT_R16G16_FLOAT:
++    return WMTAttributeFormatHalf2;
++  case DXGI_FORMAT_R16G16B16A16_FLOAT:
++    return WMTAttributeFormatHalf3;
++  case DXGI_FORMAT_R16G16_SNORM:
++    return WMTAttributeFormatShort2Normalized;
++  case DXGI_FORMAT_R16G16B16A16_SNORM:
++    return WMTAttributeFormatShort3Normalized;
++  case DXGI_FORMAT_R16G16_UNORM:
++    return WMTAttributeFormatUShort2Normalized;
++  case DXGI_FORMAT_R16G16B16A16_UNORM:
++    return WMTAttributeFormatUShort3Normalized;
++  case DXGI_FORMAT_R8G8_SNORM:
++    return WMTAttributeFormatChar2Normalized;
++  case DXGI_FORMAT_R8G8B8A8_SNORM:
++    return WMTAttributeFormatChar3Normalized;
++  case DXGI_FORMAT_R8G8_UNORM:
++    return WMTAttributeFormatUChar2Normalized;
++  case DXGI_FORMAT_R8G8B8A8_UNORM:
++    return WMTAttributeFormatUChar3Normalized;
++  case DXGI_FORMAT_R10G10B10A2_UNORM:
++    return WMTAttributeFormatUInt1010102Normalized;
++  default:
++    return WMTAttributeFormatInvalid;
++  }
++}
++
++void
++ErrorOnce(const char *what) {
++  static dxmt::mutex mutex;
++  static std::set<std::string> said;
++  std::lock_guard lock(mutex);
++  if (said.insert(what).second)
++    ERR("ray tracing: ", what);
++}
++
++void
++Dispatch(
++    WMT::ComputeCommandEncoder encoder, WMT::ComputePipelineState pipeline, const void *data, uint64_t length,
++    uint64_t threads
++) {
++  wmtcmd_compute_setpso pso{};
++  wmtcmd_compute_setbytes bytes{};
++  wmtcmd_compute_dispatch dispatch{};
++  pso.type = WMTComputeCommandSetPSO;
++  pso.pso = pipeline;
++  pso.threadgroup_size = {32, 1, 1};
++  pso.next.set(&bytes);
++  bytes.type = WMTComputeCommandSetBytes;
++  bytes.bytes.set(const_cast<void *>(data));
++  bytes.length = length;
++  bytes.index = 0;
++  bytes.next.set(&dispatch);
++  dispatch.type = WMTComputeCommandDispatchThreads;
++  dispatch.size = {threads, 1, 1};
++  dispatch.next.set(nullptr);
++  encoder.encodeCommands((const wmtcmd_compute_nop *)&pso);
++}
++
++// (setBytes takes 4 KB at most)
++template <typename T>
++void
++DispatchAll(WMT::ComputeCommandEncoder encoder, WMT::ComputePipelineState pipeline, const std::vector<T> &items) {
++  constexpr size_t most = 4096 / sizeof(T);
++  for (size_t i = 0; i < items.size(); i += most) {
++    size_t count = std::min(most, items.size() - i);
++    Dispatch(encoder, pipeline, items.data() + i, count * sizeof(T), count);
++  }
++}
++
++} // namespace
++
++bool
++RaytracingReported() {
++  static const bool on = env::getEnvVar("MGT_DXMT_RAYTRACING") == "1";
++  return on;
++}
++
++struct RayScenes::Segment {
++  std::vector<RayWrite> writes;
++  std::vector<RayTransform> transforms;
++  std::vector<RayInstances> conversions;
++  std::vector<std::vector<WMTAccelerationStructureCommand>> passes;
++  std::deque<std::vector<WMTAccelerationStructureGeometry>> geometries; // what the commands point to
++  std::set<uint64_t> filled;
++  bool new_pass = true, bottom_in_pass = false, build_in_pass = false;
++
++  void
++  Command(const WMTAccelerationStructureCommand &command) {
++    if (new_pass || passes.empty()) {
++      passes.emplace_back();
++      new_pass = bottom_in_pass = build_in_pass = false;
++    }
++    passes.back().push_back(command);
++  }
++};
++
++bool
++RayScenes::CreatePipelines() {
++  if (!pipelines_tried_) {
++    pipelines_tried_ = true;
++    auto library = device_->GetLib().getLibrary();
++    auto create = [&](const char *name) {
++      WMT::Reference<WMT::Error> error;
++      auto function = library.newFunction(name);
++      auto pipeline = device_->GetMTLDevice().newComputePipelineState(function, error);
++      if (!pipeline)
++        ERR("ray tracing: no kernel ", name);
++      return pipeline;
++    };
++    write_ = create("mgt_ray_write");
++    transforms_ = create("mgt_ray_transforms");
++    instances_ = create("mgt_ray_instances");
++    nothing_ = NewBuffer(256, false);
++  }
++  return write_ && transforms_ && instances_ && nothing_;
++}
++
++std::shared_ptr<RayScenes::GpuBuffer>
++RayScenes::NewBuffer(uint64_t length, bool shared) {
++  WMTBufferInfo info{};
++  info.length = length;
++  info.options = WMTResourceOptions(
++      (shared ? WMTResourceStorageModeShared : WMTResourceStorageModePrivate) | WMTResourceHazardTrackingModeUntracked
++  );
++  info.memory.set(nullptr);
++  auto out = std::make_shared<GpuBuffer>();
++  out->buffer = device_->GetMTLDevice().newBuffer(info);
++  if (!out->buffer) {
++    ERR("ray tracing: no memory for ", length, " bytes");
++    return nullptr;
++  }
++  out->address = info.gpu_address;
++  out->length = length;
++  out->mapped = info.memory.get();
++  added_.push_back(out->buffer);
++  return out;
++}
++
++RayScenes::StructureRef
++RayScenes::NewStructure(uint64_t size) {
++  auto out = std::make_shared<Structure>();
++  out->metal = WMT::Reference<WMT::AccelerationStructure>(
++      MTLDevice_newAccelerationStructure(device_->GetMTLDevice().handle, size, &out->id)
++  );
++  if (!out->metal) {
++    ERR("ray tracing: no memory for a structure of ", size, " bytes");
++    return nullptr;
++  }
++  out->size = out->room = size;
++  added_.push_back(out->metal);
++  return out;
++}
++
++RayScenes::StructureRef
++RayScenes::Find(uint64_t address) {
++  auto found = structures_.find(address);
++  return found == structures_.end() ? nullptr : found->second;
++}
++
++// The structure is what this memory holds from now on; others it overlaps are gone.
++void
++RayScenes::Place(uint64_t address, const StructureRef &structure, uint64_t length) {
++  auto it = structures_.lower_bound(address);
++  if (it != structures_.begin()) {
++    auto before = std::prev(it);
++    if (before->first + before->second->size > address) {
++      Retire(std::move(before->second));
++      structures_.erase(before);
++    }
++  }
++  while (it != structures_.end() && it->first < address + length) {
++    if (it->second != structure)
++      Retire(std::move(it->second));
++    it = structures_.erase(it);
++  }
++  structures_[address] = structure;
++}
++
++void
++RayScenes::ReleaseSlot(Structure &structure) {
++  // The GPU may still write it: it is used again once the command buffer has finished.
++  if (structure.slot < 0)
++    return;
++  auto held = std::make_shared<Structure>();
++  held->slot = structure.slot;
++  structure.slot = -1;
++  Retire(std::move(held));
++}
++
++void
++RayScenes::Retire(StructureRef structure) {
++  retired_.push_back({WMT::Reference<WMT::CommandBuffer>(cmdbuf_), std::move(structure), nullptr});
++}
++
++void
++RayScenes::Remove(Structure &structure) {
++  if (structure.metal) {
++    removed_.push_back(structure.metal);
++    removed_refs_.emplace_back(structure.metal);
++  }
++  if (structure.extra && structure.extra.use_count() == 1) {
++    removed_.push_back(structure.extra->buffer);
++    removed_refs_.emplace_back(structure.extra->buffer);
++  }
++  structure.extra = nullptr;
++  if (structure.slot >= 0)
++    free_slots_.push_back(structure.slot);
++}
++
++void
++RayScenes::Prune() {
++  size_t kept = 0;
++  for (auto &retired : retired_) {
++    if (retired.after.status() >= WMTCommandBufferStatusCompleted) {
++      if (retired.structure && retired.structure.use_count() == 1)
++        Remove(*retired.structure);
++      if (retired.buffer && retired.buffer.use_count() == 1) {
++        removed_.push_back(retired.buffer->buffer);
++        removed_refs_.emplace_back(retired.buffer->buffer);
++      }
++      continue;
++    }
++    if (&retired_[kept] != &retired)
++      retired_[kept] = std::move(retired);
++    kept++;
++  }
++  retired_.resize(kept);
++}
++
++void
++RayScenes::Forget(uint64_t address, uint64_t length) {
++  std::lock_guard lock(mutex_);
++  if (structures_.empty())
++    return;
++  std::vector<StructureRef> gone;
++  for (auto it = structures_.lower_bound(address); it != structures_.end() && it->first < address + length;) {
++    gone.push_back(std::move(it->second));
++    it = structures_.erase(it);
++  }
++  for (auto &structure : gone)
++    if (structure.use_count() == 1)
++      Remove(*structure);
++  if (!removed_.empty())
++    device_->ChangeResidency(nullptr, 0, removed_.data(), removed_.size());
++  removed_.clear();
++  removed_refs_.clear();
++}
++
++void
++RayScenes::Describe(
++    const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs, const D3D12_RAYTRACING_GEOMETRY_DESC *geometries,
++    bool buffers, std::vector<WMTAccelerationStructureGeometry> &out, WMTAccelerationStructureInfo &info
++) {
++  info = {};
++  if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)
++    info.usage |= WMTAccelerationStructureUsageRefit;
++  if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD)
++    info.usage |= WMTAccelerationStructureUsagePreferFastBuild;
++  if (inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
++    info.instances = true;
++    info.max_instance_count = inputs.NumDescs;
++    return;
++  }
++  // a buffer a build names, or the stand-in where there is none
++  auto at = [&](D3D12_GPU_VIRTUAL_ADDRESS address, obj_handle_t &buffer, uint64_t &offset) {
++    if (!buffers)
++      return true;
++    auto allocation = address ? device_->LookupBufferByVA(address, &offset) : nullptr;
++    buffer = allocation ? allocation->buffer().handle : nothing_->buffer.handle;
++    if (!allocation)
++      offset = 0;
++    return allocation != nullptr;
++  };
++  // (Metal builds no structure of no geometries: an empty one has a geometry of no triangles)
++  out.assign(std::max(inputs.NumDescs, 1u), {});
++  info.geometry_count = out.size();
++  info.geometries.set(out.data());
++  if (!inputs.NumDescs) {
++    out[0].vertex_format = WMTAttributeFormatFloat3;
++    out[0].stride = 12;
++    at(0, out[0].buffer, out[0].offset);
++  }
++  for (UINT i = 0; i < inputs.NumDescs; i++) {
++    auto &desc = geometries[i];
++    auto &geometry = out[i];
++    geometry.opaque = desc.Flags & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
++    geometry.no_duplicate_any_hit = desc.Flags & D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION;
++    if (desc.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
++      geometry.stride = (uint32_t)desc.AABBs.AABBs.StrideInBytes;
++      geometry.count = desc.AABBs.AABBCount;
++      if (!geometry.stride) {
++        geometry.stride = sizeof(D3D12_RAYTRACING_AABB);
++        if (geometry.count > 1) {
++          ErrorOnce("boxes with a stride of 0 aren't supported: only the first one is built");
++          geometry.count = 1;
++        }
++      }
++      if (!at(desc.AABBs.AABBs.StartAddress, geometry.buffer, geometry.offset))
++        geometry.count = 0;
++      continue;
++    }
++    auto &triangles = desc.Triangles;
++    geometry.vertex_format = VertexFormat(triangles.VertexFormat);
++    if (geometry.vertex_format == WMTAttributeFormatInvalid) {
++      ErrorOnce("a vertex format ray tracing doesn't have");
++      geometry.vertex_format = WMTAttributeFormatFloat3;
++    }
++    geometry.stride = (uint32_t)triangles.VertexBuffer.StrideInBytes;
++    geometry.count = (triangles.IndexFormat == DXGI_FORMAT_UNKNOWN ? triangles.VertexCount : triangles.IndexCount) / 3;
++    bool there = at(triangles.VertexBuffer.StartAddress, geometry.buffer, geometry.offset);
++    if (!geometry.stride) { // every vertex at one point: triangles nothing can hit
++      geometry.stride = 12;
++      there = false;
++    }
++    if (geometry.offset & 3) {
++      ErrorOnce("vertices that don't start at a multiple of 4 bytes aren't supported: that geometry is left out");
++      there = false;
++    }
++    if (triangles.IndexFormat != DXGI_FORMAT_UNKNOWN) {
++      geometry.index_type = triangles.IndexFormat == DXGI_FORMAT_R16_UINT ? WMTIndexTypeUInt16 : WMTIndexTypeUInt32;
++      there &= at(triangles.IndexBuffer, geometry.index_buffer, geometry.index_offset);
++    }
++    if (!there && buffers) {
++      geometry.count = 0;
++      geometry.offset = geometry.index_offset = 0;
++      geometry.buffer = nothing_->buffer.handle;
++    }
++  }
++}
++
++void
++RayScenes::Prebuild(
++    const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs,
++    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO &info
++) {
++  std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries;
++  if (inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL)
++    for (UINT i = 0; i < inputs.NumDescs; i++)
++      geometries.push_back(
++          inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? inputs.pGeometryDescs[i] : *inputs.ppGeometryDescs[i]
++      );
++  std::vector<WMTAccelerationStructureGeometry> metal;
++  WMTAccelerationStructureInfo sizes;
++  Describe(inputs, geometries.data(), false, metal, sizes);
++  MTLDevice_accelerationStructureSizes(device_->GetMTLDevice().handle, &sizes);
++  info.ResultDataMaxSizeInBytes = AlignedSize(sizes.size);
++  info.ScratchDataSizeInBytes = AlignedSize(sizes.build_scratch_size);
++  info.UpdateScratchDataSizeInBytes = inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
++                                          ? AlignedSize(sizes.refit_scratch_size)
++                                          : 0;
++}
++
++void
++RayScenes::AddBuild(Segment &segment, const RayCommand &command) {
++  auto &inputs = command.inputs;
++  bool top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
++  bool update = inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
++  auto source = update ? Find(command.src) : nullptr;
++  if (update && !source)
++    ErrorOnce("an update of a structure that isn't there: built anew");
++
++  uint64_t scratch_offset = 0;
++  auto scratch = command.scratch ? device_->LookupBufferByVA(command.scratch, &scratch_offset) : nullptr;
++  if (!scratch) {
++    ErrorOnce("a build without scratch memory: left out");
++    return;
++  }
++
++  auto &geometries = segment.geometries.emplace_back();
++  WMTAccelerationStructureInfo info;
++  Describe(inputs, command.geometries.data(), true, geometries, info);
++  uint64_t size = source ? source->size : 0;
++  if (!source) {
++    MTLDevice_accelerationStructureSizes(device_->GetMTLDevice().handle, &info);
++    size = AlignedSize(info.size);
++  }
++
++  auto structure = Find(command.dst);
++  // an update needs as much as its source's Metal structure has; one far bigger than needed isn't kept
++  uint64_t room = source ? source->room : size;
++  if (!structure || structure->room < room || structure->room > 2 * room) {
++    structure = NewStructure(room);
++    if (!structure)
++      return;
++  }
++  structure->size = size;
++  Place(command.dst, structure, size);
++  ReleaseSlot(*structure);
++
++  uint32_t transforms = 0;
++  for (auto &geometry : command.geometries)
++    transforms += geometry.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES && geometry.Triangles.Transform3x4;
++  uint32_t capacity = top ? std::max(inputs.NumDescs, 1u) : transforms;
++  if (capacity && (!structure->extra || structure->capacity < capacity || structure->extra.use_count() > 1)) {
++    auto extra = NewBuffer(top ? capacity * kInstanceSize + 16 : capacity * 48, false);
++    if (!extra)
++      return;
++    if (structure->extra)
++      retired_.push_back({WMT::Reference<WMT::CommandBuffer>(cmdbuf_), nullptr, std::move(structure->extra)});
++    structure->extra = std::move(extra);
++    structure->capacity = capacity;
++  }
++
++  if (top) {
++    uint64_t count_offset = structure->capacity * kInstanceSize;
++    info.instance_buffer = structure->extra->buffer.handle;
++    info.instance_count_offset = count_offset;
++    info.max_instance_count = capacity;
++    segment.writes.push_back({structure->extra->address + count_offset, inputs.NumDescs, 0, 1});
++    if (inputs.NumDescs)
++      segment.conversions.push_back(
++          {inputs.InstanceDescs, structure->extra->address,
++           inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, inputs.NumDescs}
++      );
++  } else {
++    for (size_t i = 0, k = 0; i < command.geometries.size(); i++) {
++      auto &geometry = command.geometries[i];
++      if (geometry.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || !geometry.Triangles.Transform3x4)
++        continue;
++      segment.transforms.push_back({geometry.Triangles.Transform3x4, structure->extra->address + k * 48});
++      geometries[i].transform_buffer = structure->extra->buffer.handle;
++      geometries[i].transform_offset = k++ * 48;
++    }
++  }
++  segment.writes.push_back({command.dst, structure->id, top ? structure->extra->address : 0, 4});
++  segment.filled.insert(command.dst);
++
++  if (top && segment.bottom_in_pass)
++    segment.new_pass = true;
++  WMTAccelerationStructureCommand build{};
++  build.type = source ? WMTAccelerationStructureCommandRefit : WMTAccelerationStructureCommandBuild;
++  build.dst = structure->metal.handle;
++  build.src = source ? source->metal.handle : 0;
++  build.buffer = scratch->buffer().handle;
++  build.offset = scratch_offset;
++  build.info = info;
++  segment.Command(build);
++  segment.bottom_in_pass |= !top;
++  segment.build_in_pass = true;
++}
++
++void
++RayScenes::AddCopy(Segment &segment, const RayCommand &command) {
++  auto source = Find(command.src);
++  if (!source) {
++    ErrorOnce("a copy of a structure that isn't there: left out");
++    return;
++  }
++  // The size compaction gives was written by the GPU when the game asked for it, and the game has read it since; a
++  // game that hasn't waited for it gets a copy as big as the source.
++  uint64_t size = 0;
++  if (command.kind == RayCommand::Compact && source->slot >= 0)
++    size = static_cast<volatile uint64_t *>(sizes_[source->slot / kSlotsPerPage]->mapped)[source->slot % kSlotsPerPage];
++  bool compact = size != 0 && size <= source->size;
++  size = compact ? AlignedSize(size) : source->size;
++  if (command.dst == command.src)
++    return;
++  auto structure = NewStructure(compact ? size : source->room);
++  if (!structure)
++    return;
++  structure->size = size;
++  Place(command.dst, structure, size);
++  structure->extra = source->extra;
++  structure->capacity = source->capacity;
++  segment.writes.push_back(
++      {command.dst, structure->id, source->extra ? source->extra->address : 0, 4}
++  );
++  segment.filled.insert(command.dst);
++  if (segment.build_in_pass)
++    segment.new_pass = true;
++  WMTAccelerationStructureCommand copy{};
++  copy.type = compact ? WMTAccelerationStructureCommandCompact : WMTAccelerationStructureCommandCopy;
++  copy.dst = structure->metal.handle;
++  copy.src = source->metal.handle;
++  segment.Command(copy);
++}
++
++void
++RayScenes::AddSize(Segment &segment, const RayCommand &command) {
++  auto structure = Find(command.src);
++  if (!structure) {
++    ErrorOnce("the size of a structure that isn't there: left out");
++    return;
++  }
++  if (command.kind == RayCommand::CurrentSize) {
++    segment.writes.push_back({command.dst, structure->size, 0, 2});
++    return;
++  }
++  if (structure->slot < 0) {
++    if (free_slots_.empty()) {
++      auto page = NewBuffer(kSlotsPerPage * sizeof(uint64_t), true);
++      if (!page)
++        return;
++      memset(page->mapped, 0, page->length);
++      sizes_.push_back(std::move(page));
++      for (int i = kSlotsPerPage - 1; i >= 0; i--)
++        free_slots_.push_back(slot_count_ + i);
++      slot_count_ += kSlotsPerPage;
++    }
++    structure->slot = free_slots_.back();
++    free_slots_.pop_back();
++    static_cast<uint64_t *>(sizes_[structure->slot / kSlotsPerPage]->mapped)[structure->slot % kSlotsPerPage] = 0;
++  }
++  if (segment.build_in_pass)
++    segment.new_pass = true;
++  uint64_t offset = 0;
++  WMTAccelerationStructureCommand write{};
++  write.type = WMTAccelerationStructureCommandCompactedSize;
++  write.src = structure->metal.handle;
++  if (auto allocation = device_->LookupBufferByVA(command.dst, &offset)) {
++    write.buffer = allocation->buffer().handle;
++    write.offset = offset;
++    segment.Command(write);
++  }
++  write.buffer = sizes_[structure->slot / kSlotsPerPage]->buffer.handle;
++  write.offset = structure->slot % kSlotsPerPage * sizeof(uint64_t);
++  segment.Command(write);
++}
++
++void
++RayScenes::Flush(Segment &segment) {
++  if (!segment.writes.empty()) {
++    auto encoder = cmdbuf_.computeCommandEncoder(false);
++    encoder.waitForFence(fence_);
++    DispatchAll(encoder, write_, segment.writes);
++    if (!segment.transforms.empty())
++      DispatchAll(encoder, transforms_, segment.transforms);
++    if (!segment.conversions.empty()) {
++      wmtcmd_compute_memory_barrier barrier{};
++      barrier.type = WMTComputeCommandMemoryBarrier;
++      barrier.scope = WMTBarrierScopeBuffers;
++      barrier.next.set(nullptr);
++      encoder.encodeCommands((const wmtcmd_compute_nop *)&barrier);
++      for (auto &conversion : segment.conversions)
++        Dispatch(encoder, instances_, &conversion, sizeof(conversion), conversion.count);
++    }
++    encoder.updateFence(fence_);
++    encoder.endEncoding();
++  }
++  for (auto &pass : segment.passes)
++    MTLCommandBuffer_encodeAccelerationStructures(cmdbuf_.handle, fence_.handle, pass.data(), pass.size());
++  segment = {};
++}
++
++void
++RayScenes::Encode(const RayBatch &batch, WMT::CommandBuffer cmdbuf, WMT::Fence fence) {
++  std::lock_guard lock(mutex_);
++  if (!CreatePipelines())
++    return;
++  cmdbuf_ = cmdbuf;
++  fence_ = fence;
++  Prune();
++  Segment segment;
++  for (auto &command : batch.commands) {
++    bool top =
++        command.kind == RayCommand::Build && command.inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
++    if ((!segment.conversions.empty() && !top) || segment.filled.count(command.dst))
++      Flush(segment);
++    switch (command.kind) {
++    case RayCommand::Build:
++      AddBuild(segment, command);
++      break;
++    case RayCommand::Copy:
++    case RayCommand::Compact:
++      AddCopy(segment, command);
++      break;
++    case RayCommand::CompactedSize:
++    case RayCommand::CurrentSize:
++      AddSize(segment, command);
++      break;
++    }
++    if (command.barrier_after)
++      segment.new_pass = true;
++  }
++  Flush(segment);
++  if (!added_.empty() || !removed_.empty())
++    device_->ChangeResidency(added_.data(), added_.size(), removed_.data(), removed_.size());
++  added_.clear();
++  removed_.clear();
++  removed_refs_.clear();
++  cmdbuf_ = {};
++  fence_ = {};
++}
++
++} // namespace dxmt
+--- a/src/d3d12/d3d12_raytracing.hpp
++++ b/src/d3d12/d3d12_raytracing.hpp
+@@ -0,0 +1,115 @@
++/*
++ * MGT: ray tracing scenes (acceleration structures) for Direct3D 12, on Metal's.
++ *
++ * What a Direct3D 12 acceleration structure is here: a Metal one, kept by the address the game gave its build. The
++ * memory at that address starts with 16 bytes the GPU writes in the queue's order: the Metal structure's resource ID
++ * and, for a top-level structure, the address of its converted instances. A shader finds the structure through them
++ * (dxil_converter_ray.cpp), and so does a top-level build for the structures its instances name.
++ *
++ * Everything is decided when the queue encodes a list, not when the game records it: which structure is at an address
++ * depends on what ran before, and lists may be recorded in any order.
++ *
++ * Off unless MGT_DXMT_RAYTRACING=1: ray tracing pipelines (CreateStateObject, DispatchRays) aren't there yet.
++ */
++#pragma once
++
++#include "Metal.hpp"
++#include "d3d12.h"
++#include "d3d12_command_encoder.hpp"
++#include "thread.hpp"
++#include <map>
++#include <memory>
++#include <vector>
++
++namespace dxmt {
++
++class MTLD3D12Device;
++
++bool RaytracingReported();
++
++struct RayCommand {
++  enum Kind { Build, Copy, Compact, CompactedSize, CurrentSize } kind;
++  bool barrier_after = false; // the game recorded a barrier after it: what follows may need its results
++  D3D12_GPU_VIRTUAL_ADDRESS dst = 0, src = 0, scratch = 0;
++  D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
++  std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries; // a bottom-level build's, copied
++};
++
++// Builds and copies recorded one after another, encoded together.
++struct RayBatch {
++  std::vector<RayCommand> commands;
++};
++
++class RayScenes {
++public:
++  RayScenes(MTLD3D12Device *device) : device_(device) {}
++
++  void Prebuild(
++      const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs,
++      D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO &info
++  );
++  void Encode(const RayBatch &batch, WMT::CommandBuffer cmdbuf, WMT::Fence fence);
++  // The memory at these addresses is gone, and the structures in it with it.
++  void Forget(uint64_t address, uint64_t length);
++
++private:
++  struct GpuBuffer {
++    WMT::Reference<WMT::Buffer> buffer;
++    uint64_t address = 0, length = 0;
++    void *mapped = nullptr;
++  };
++  struct Structure {
++    WMT::Reference<WMT::AccelerationStructure> metal;
++    uint64_t id = 0;
++    uint64_t size = 0; // what the game was told it takes: its room in the game's memory
++    uint64_t room = 0; // the Metal structure's own size, which is more when a smaller one is built where this was
++    // a top-level structure's converted instances and, behind `capacity` of them, their count; a bottom-level one's
++    // converted transforms. A copy shares its source's instances.
++    std::shared_ptr<GpuBuffer> extra;
++    uint32_t capacity = 0;
++    int slot = -1; // in sizes_, where the GPU writes the size compaction would give
++  };
++  using StructureRef = std::shared_ptr<Structure>;
++  struct Segment;
++
++  bool CreatePipelines();
++  std::shared_ptr<GpuBuffer> NewBuffer(uint64_t length, bool shared);
++  StructureRef NewStructure(uint64_t size);
++  StructureRef Find(uint64_t address);
++  void Place(uint64_t address, const StructureRef &structure, uint64_t length);
++  void Retire(StructureRef structure);
++  void ReleaseSlot(Structure &structure);
++  void Remove(Structure &structure);
++  void Prune();
++  void Describe(
++      const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs, const D3D12_RAYTRACING_GEOMETRY_DESC *geometries,
++      bool buffers, std::vector<WMTAccelerationStructureGeometry> &out, WMTAccelerationStructureInfo &info
++  );
++  void AddBuild(Segment &segment, const RayCommand &command);
++  void AddCopy(Segment &segment, const RayCommand &command);
++  void AddSize(Segment &segment, const RayCommand &command);
++  void Flush(Segment &segment);
++
++  struct Retired {
++    WMT::Reference<WMT::CommandBuffer> after;
++    StructureRef structure;
++    std::shared_ptr<GpuBuffer> buffer;
++  };
++
++  MTLD3D12Device *device_;
++  dxmt::mutex mutex_;
++  std::map<uint64_t, StructureRef> structures_;
++  std::vector<Retired> retired_; // let go of once the command buffer that replaced them has finished
++  std::vector<int> free_slots_;
++  int slot_count_ = 0;
++  std::vector<std::shared_ptr<GpuBuffer>> sizes_;
++  std::shared_ptr<GpuBuffer> nothing_; // stands in for a buffer a geometry doesn't name
++  WMT::CommandBuffer cmdbuf_{};
++  WMT::Fence fence_{};
++  bool pipelines_tried_ = false;
++  WMT::Reference<WMT::ComputePipelineState> write_, transforms_, instances_;
++  std::vector<WMT::Allocation> added_, removed_; // for the residency set, in one go
++  std::vector<WMT::Reference<WMT::Object>> removed_refs_;
++};
++
++} // namespace dxmt
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -16,6 +16,7 @@
+   'd3d12_pipeline_compute.cpp',
+   'd3d12_pipeline_graphics.cpp',
+   'd3d12_query_heap.cpp',
++  'd3d12_raytracing.cpp',
+   'd3d12_resource_helper.cpp',
+   'd3d12_root_signature.cpp',
+   'd3d12_sampler.cpp',
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -113,6 +113,11 @@
+   }
+ 
+   uint64_t
++  length() const noexcept {
++    return info_.length;
++  }
++
++  uint64_t
+   gpuAddress() const noexcept {
+     return gpuAddress_;
+   }
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -670,4 +670,77 @@
+   }
+   *info.resolve_dst = ulong2(accum, !!accum);
+   return;
+-}
+\ No newline at end of file
++}
++
++// MGT: ray tracing (d3d12_raytracing.cpp). Writes 1, 2 or 4 words to an address: the header a Direct3D 12 acceleration
++// structure's memory starts with, an instance count, a size.
++struct MGTRayWrite {
++  ulong address;
++  ulong low;
++  ulong high;
++  ulong words;
++};
++
++[[kernel]] void mgt_ray_write(constant MGTRayWrite *writes [[buffer(0)]], uint id [[thread_position_in_grid]]) {
++  constant MGTRayWrite &write = writes[id];
++  device uint *out = (device uint *)write.address;
++  uint4 words = uint4(as_type<uint2>(write.low), as_type<uint2>(write.high));
++  for (uint i = 0; i < uint(write.words); i++)
++    out[i] = words[i];
++}
++
++// A geometry's transform, Direct3D's row-major 3x4 to Metal's column-major (only Apple9 GPUs take rows).
++struct MGTRayTransform {
++  ulong from;
++  ulong to;
++};
++
++[[kernel]] void mgt_ray_transforms(constant MGTRayTransform *items [[buffer(0)]], uint id [[thread_position_in_grid]]) {
++  device const float *from = (device const float *)items[id].from;
++  device float *to = (device float *)items[id].to;
++  for (uint r = 0; r < 3; r++)
++    for (uint c = 0; c < 4; c++)
++      to[3 * c + r] = from[4 * r + c];
++}
++
++// A top-level structure's instances, D3D12_RAYTRACING_INSTANCE_DESC to MTLIndirectAccelerationStructureInstanceDescriptor
++// (after Mullion's acceleration_structure_instances, dttdrv/mullion, LGPL-2.1+): the matrix from rows to columns; the
++// flags are Metal's options bit for bit; an instance of no structure is never hit, which a mask of 0 does.
++struct MGTRayInstances {
++  ulong instances; // the address of the instances, or of their addresses
++  ulong converted;
++  uint pointers;
++  uint count;
++};
++
++struct MGTRayInstanceD3D12 {
++  float transform[12];
++  uint id_and_mask;         // 24 and 8 bits
++  uint hit_group_and_flags; // 24 and 8 bits
++  ulong structure;
++};
++
++struct MGTRayInstanceMetal {
++  float transform[12];
++  uint options;
++  uint mask;
++  uint intersection_function_table_offset;
++  uint user_id;
++  ulong structure;
++};
++
++[[kernel]] void mgt_ray_instances(constant MGTRayInstances &args [[buffer(0)]], uint id [[thread_position_in_grid]]) {
++  device const MGTRayInstanceD3D12 *in = args.pointers
++      ? (device const MGTRayInstanceD3D12 *)(((device const ulong *)args.instances)[id])
++      : (device const MGTRayInstanceD3D12 *)args.instances + id;
++  device MGTRayInstanceMetal &out = ((device MGTRayInstanceMetal *)args.converted)[id];
++  for (uint r = 0; r < 3; r++)
++    for (uint c = 0; c < 4; c++)
++      out.transform[3 * c + r] = in->transform[4 * r + c];
++  ulong structure = in->structure ? *(device const ulong *)in->structure : 0;
++  out.options = in->hit_group_and_flags >> 24 & 0xf;
++  out.mask = structure ? in->id_and_mask >> 24 : 0;
++  out.intersection_function_table_offset = in->hit_group_and_flags & 0xffffff;
++  out.user_id = in->id_and_mask & 0xffffff;
++  out.structure = structure;
++}
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -638,6 +638,11 @@
+   }
+ };
+ 
++// MGT: ray tracing
++class AccelerationStructure : public Resource {
++public:
++};
++
+ class CommandBuffer : public Object {
+ public:
+   void
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3269,6 +3269,133 @@
+ }
+ 
+ /*
++ * MGT: acceleration structures (ray tracing). The descriptors follow Mullion's (dttdrv/mullion, LGPL-2.1+).
++ */
++static MTLAccelerationStructureDescriptor *
++mgt_acceleration_structure_descriptor(const struct WMTAccelerationStructureInfo *info) {
++  if (info->instances) {
++    MTLIndirectInstanceAccelerationStructureDescriptor *desc =
++        [MTLIndirectInstanceAccelerationStructureDescriptor descriptor];
++    desc.usage = (MTLAccelerationStructureUsage)info->usage;
++    desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
++    desc.instanceDescriptorBuffer = (id<MTLBuffer>)info->instance_buffer;
++    desc.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
++    desc.maxInstanceCount = info->max_instance_count;
++    desc.instanceCountBuffer = (id<MTLBuffer>)info->instance_buffer;
++    desc.instanceCountBufferOffset = info->instance_count_offset;
++    return desc;
++  }
++  const struct WMTAccelerationStructureGeometry *geometries = info->geometries.ptr;
++  NSMutableArray *array = [NSMutableArray arrayWithCapacity:info->geometry_count];
++  for (uint32_t i = 0; i < info->geometry_count; i++) {
++    const struct WMTAccelerationStructureGeometry *g = &geometries[i];
++    MTLAccelerationStructureGeometryDescriptor *geometry;
++    if (g->vertex_format == WMTAttributeFormatInvalid) {
++      MTLAccelerationStructureBoundingBoxGeometryDescriptor *boxes =
++          [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
++      boxes.boundingBoxBuffer = (id<MTLBuffer>)g->buffer;
++      boxes.boundingBoxBufferOffset = g->offset;
++      boxes.boundingBoxStride = g->stride;
++      boxes.boundingBoxCount = g->count;
++      geometry = boxes;
++    } else {
++      MTLAccelerationStructureTriangleGeometryDescriptor *triangles =
++          [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
++      triangles.vertexBuffer = (id<MTLBuffer>)g->buffer;
++      triangles.vertexBufferOffset = g->offset;
++      triangles.vertexStride = g->stride;
++      triangles.vertexFormat = (MTLAttributeFormat)g->vertex_format;
++      triangles.indexBuffer = (id<MTLBuffer>)g->index_buffer;
++      triangles.indexBufferOffset = g->index_offset;
++      triangles.indexType = (MTLIndexType)g->index_type;
++      triangles.triangleCount = g->count;
++      if (g->transform_buffer) {
++        triangles.transformationMatrixBuffer = (id<MTLBuffer>)g->transform_buffer;
++        triangles.transformationMatrixBufferOffset = g->transform_offset;
++      }
++      geometry = triangles;
++    }
++    geometry.opaque = g->opaque;
++    geometry.allowDuplicateIntersectionFunctionInvocation = !g->no_duplicate_any_hit;
++    [array addObject:geometry];
++  }
++  MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
++  desc.usage = (MTLAccelerationStructureUsage)info->usage;
++  desc.geometryDescriptors = array;
++  return desc;
++}
++
++static NTSTATUS
++_MTLDevice_accelerationStructureSizes(void *obj) {
++  struct unixcall_mtldevice_accelerationstructuresizes *params = obj;
++  struct WMTAccelerationStructureInfo *info = params->info.ptr;
++  @autoreleasepool {
++    MTLAccelerationStructureSizes sizes = [(id<MTLDevice>)params->device
++        accelerationStructureSizesWithDescriptor:mgt_acceleration_structure_descriptor(info)];
++    info->size = sizes.accelerationStructureSize;
++    info->build_scratch_size = sizes.buildScratchBufferSize;
++    info->refit_scratch_size = sizes.refitScratchBufferSize;
++  }
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLDevice_newAccelerationStructure(void *obj) {
++  struct unixcall_mtldevice_newaccelerationstructure *params = obj;
++  id<MTLAccelerationStructure> structure =
++      [(id<MTLDevice>)params->device newAccelerationStructureWithSize:params->size];
++  params->ret = (obj_handle_t)structure;
++  params->ret_gpu_resource_id = structure ? structure.gpuResourceID._impl : 0;
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLCommandBuffer_encodeAccelerationStructures(void *obj) {
++  struct unixcall_mtlcommandbuffer_accelerationstructures *params = obj;
++  const struct WMTAccelerationStructureCommand *commands = params->commands.ptr;
++  @autoreleasepool {
++    id<MTLAccelerationStructureCommandEncoder> encoder =
++        [(id<MTLCommandBuffer>)params->cmdbuf accelerationStructureCommandEncoder];
++    [encoder waitForFence:(id<MTLFence>)params->fence];
++    for (uint64_t i = 0; i < params->count; i++) {
++      const struct WMTAccelerationStructureCommand *cmd = &commands[i];
++      id<MTLAccelerationStructure> dst = (id<MTLAccelerationStructure>)cmd->dst;
++      id<MTLAccelerationStructure> src = (id<MTLAccelerationStructure>)cmd->src;
++      switch (cmd->type) {
++      case WMTAccelerationStructureCommandBuild:
++        [encoder buildAccelerationStructure:dst
++                                 descriptor:mgt_acceleration_structure_descriptor(&cmd->info)
++                              scratchBuffer:(id<MTLBuffer>)cmd->buffer
++                        scratchBufferOffset:cmd->offset];
++        break;
++      case WMTAccelerationStructureCommandRefit:
++        [encoder refitAccelerationStructure:src
++                                 descriptor:mgt_acceleration_structure_descriptor(&cmd->info)
++                                destination:dst
++                              scratchBuffer:(id<MTLBuffer>)cmd->buffer
++                        scratchBufferOffset:cmd->offset];
++        break;
++      case WMTAccelerationStructureCommandCopy:
++        [encoder copyAccelerationStructure:src toAccelerationStructure:dst];
++        break;
++      case WMTAccelerationStructureCommandCompact:
++        [encoder copyAndCompactAccelerationStructure:src toAccelerationStructure:dst];
++        break;
++      case WMTAccelerationStructureCommandCompactedSize:
++        [encoder writeCompactedAccelerationStructureSize:src
++                                                toBuffer:(id<MTLBuffer>)cmd->buffer
++                                                  offset:cmd->offset
++                                            sizeDataType:MTLDataTypeULong];
++        break;
++      }
++    }
++    [encoder updateFence:(id<MTLFence>)params->fence];
++    [encoder endEncoding];
++  }
++  return STATUS_SUCCESS;
++}
++
++/*
+  * Definition from cache.c
+  */
+ 
+@@ -3558,6 +3685,9 @@
+     &_MTLCommandBuffer_encodeFrameInterpolation,
+     &_WMTGetProcessMemory,
+     &_WMTMemoryKeeper,
++    &_MTLDevice_accelerationStructureSizes,
++    &_MTLDevice_newAccelerationStructure,
++    &_MTLCommandBuffer_encodeAccelerationStructures,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -3713,5 +3843,8 @@
+     &_MTLCommandBuffer_encodeFrameInterpolation,
+     &_WMTGetProcessMemory,
+     &_WMTMemoryKeeper,
++    &_MTLDevice_accelerationStructureSizes,
++    &_MTLDevice_newAccelerationStructure,
++    &_MTLCommandBuffer_encodeAccelerationStructures,
+ };
+ #endif
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2220,4 +2220,72 @@
+     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
+ );
+ 
++/* MGT: acceleration structures (ray tracing). The descriptors follow Mullion's (dttdrv/mullion, LGPL-2.1+). */
++enum WMTAccelerationStructureUsage : uint32_t {
++  WMTAccelerationStructureUsageRefit = 1 << 0,
++  WMTAccelerationStructureUsagePreferFastBuild = 1 << 1,
++};
++
++struct WMTAccelerationStructureGeometry {
++  obj_handle_t buffer; // vertices, or bounding boxes when vertex_format is WMTAttributeFormatInvalid
++  uint64_t offset;
++  uint64_t stride;
++  obj_handle_t index_buffer; // 0 for no indices
++  uint64_t index_offset;
++  obj_handle_t transform_buffer; // column-major 3x4, 0 for no transform
++  uint64_t transform_offset;
++  uint32_t count; // triangles or bounding boxes
++  enum WMTAttributeFormat vertex_format;
++  enum WMTIndexType index_type;
++  bool opaque;
++  bool no_duplicate_any_hit;
++  uint8_t padding[5];
++};
++
++STATIC_ASSERT(sizeof(WMTAccelerationStructureGeometry) == 72);
++
++struct WMTAccelerationStructureInfo {
++  struct WMTMemoryPointer geometries; // WMTAccelerationStructureGeometry, of a structure of geometry
++  uint32_t geometry_count;
++  uint32_t max_instance_count;
++  obj_handle_t instance_buffer; // MTLIndirectAccelerationStructureInstanceDescriptor, of a structure of instances
++  uint64_t instance_count_offset; // in instance_buffer, a uint32
++  uint32_t usage; // WMTAccelerationStructureUsage
++  bool instances;
++  uint8_t padding[3];
++  uint64_t size; // these three out, of MTLDevice_accelerationStructureSizes
++  uint64_t build_scratch_size;
++  uint64_t refit_scratch_size;
++};
++
++STATIC_ASSERT(sizeof(WMTAccelerationStructureInfo) == 64);
++
++WINEMETAL_API void MTLDevice_accelerationStructureSizes(obj_handle_t device, struct WMTAccelerationStructureInfo *info);
++
++WINEMETAL_API obj_handle_t
++MTLDevice_newAccelerationStructure(obj_handle_t device, uint64_t size, uint64_t *gpu_resource_id);
++
++enum WMTAccelerationStructureCommandType : uint32_t {
++  WMTAccelerationStructureCommandBuild,   // `dst` from `info`
++  WMTAccelerationStructureCommandRefit,   // `src` into `dst` with `info`
++  WMTAccelerationStructureCommandCopy,    // `src` to `dst`
++  WMTAccelerationStructureCommandCompact, // `src` to a smaller `dst`
++  WMTAccelerationStructureCommandCompactedSize, // of `src`, a uint64 at `offset` in `buffer`
++};
++
++struct WMTAccelerationStructureCommand {
++  enum WMTAccelerationStructureCommandType type;
++  uint32_t reserved;
++  obj_handle_t dst;
++  obj_handle_t src;
++  obj_handle_t buffer; // scratch memory, or where the size goes
++  uint64_t offset;
++  struct WMTAccelerationStructureInfo info;
++};
++
++/* One acceleration structure pass, which waits for `fence` first and updates it at its end. */
++WINEMETAL_API void MTLCommandBuffer_encodeAccelerationStructures(
++    obj_handle_t cmdbuf, obj_handle_t fence, const struct WMTAccelerationStructureCommand *commands, uint64_t count
++);
++
+ #endif
+\ No newline at end of file
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1389,3 +1389,35 @@
+   static volatile int64_t evicted_bytes;
+   return &evicted_bytes;
+ }
++
++WINEMETAL_API void
++MTLDevice_accelerationStructureSizes(obj_handle_t device, struct WMTAccelerationStructureInfo *info) {
++  struct unixcall_mtldevice_accelerationstructuresizes params;
++  params.device = device;
++  WMT_MEMPTR_SET(params.info, info);
++  UNIX_CALL(151, &params);
++}
++
++WINEMETAL_API obj_handle_t
++MTLDevice_newAccelerationStructure(obj_handle_t device, uint64_t size, uint64_t *gpu_resource_id) {
++  struct unixcall_mtldevice_newaccelerationstructure params;
++  params.device = device;
++  params.size = size;
++  params.ret = 0;
++  params.ret_gpu_resource_id = 0;
++  UNIX_CALL(152, &params);
++  *gpu_resource_id = params.ret_gpu_resource_id;
++  return params.ret;
++}
++
++WINEMETAL_API void
++MTLCommandBuffer_encodeAccelerationStructures(
++    obj_handle_t cmdbuf, obj_handle_t fence, const struct WMTAccelerationStructureCommand *commands, uint64_t count
++) {
++  struct unixcall_mtlcommandbuffer_accelerationstructures params;
++  params.cmdbuf = cmdbuf;
++  params.fence = fence;
++  WMT_MEMPTR_SET(params.commands, commands);
++  params.count = count;
++  UNIX_CALL(153, &params);
++}
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -455,6 +455,25 @@
+   uint64_t ret;
+ };
+ 
++struct unixcall_mtldevice_accelerationstructuresizes {
++  obj_handle_t device;
++  struct WMTMemoryPointer info;
++};
++
++struct unixcall_mtldevice_newaccelerationstructure {
++  obj_handle_t device;
++  uint64_t size;
++  obj_handle_t ret;
++  uint64_t ret_gpu_resource_id;
++};
++
++struct unixcall_mtlcommandbuffer_accelerationstructures {
++  obj_handle_t cmdbuf;
++  obj_handle_t fence;
++  struct WMTConstMemoryPointer commands;
++  uint64_t count;
++};
++
+ #pragma pack(pop)
+ 
+ #endif

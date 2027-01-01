@@ -1,0 +1,131 @@
+{
+  "id": "battle-net",
+  "name": "Battle.net",
+  "order": 41,
+  "stores": [],
+  "exeNames": [
+    "Battle.net Launcher.exe"
+  ],
+  "defaultDriver": "winemetalgl",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "Experimental: Blizzard's own launcher, installed in a Wine setup of its own. Its window is drawn by Wine's Direct3D through WineMetalGL.",
+  "shortNote": "Experimental. Blizzard's launcher.",
+  "checkedByDefault": false,
+  "folderNames": [
+    "Battle.net"
+  ],
+  "installer": {
+    "fileNames": [
+      "Battle.net-Setup*.exe"
+    ],
+    "arguments": [
+      "--lang=enUS",
+      "--installpath={folder}"
+    ],
+    "folder": "C:\\Program Files (x86)\\Battle.net",
+    "exe": "Battle.net Launcher.exe",
+    "registryName": "Battle.net",
+    "setupName": "Battle.net",
+    "setupVariables": {
+      "MGT_BATTLENET_WINE": "1"
+    },
+    "setupType": "64",
+    "windowsVersion": "win10",
+    "sizeGB": 1.0,
+    "sourceName": "battle.net",
+    "source": "https://download.battle.net/",
+    "download": "https://www.battle.net/download/getInstallerForGame?os=win&version=LIVE&gameProgram=BATTLENET_APP",
+    "downloadHosts": [
+      "downloader.battle.net"
+    ],
+    "selfUpdating": true,
+    "experimental": true,
+    "intro": "MGT Launcher runs Blizzard's installer inside a Wine setup of its own and gives Battle.net a tab of its own.",
+    "installedIntro": "Installed in a Wine setup of its own. Battle.net updates itself.",
+    "setupCaption": "Battle.net's own setup",
+    "hint": "Blizzard's installer needs no clicks. It opens Battle.net at its end; MGT Launcher closes that copy: start Battle.net from its tab. Choose drive {drive} in Battle.net as the place for new games. Games you have already: use “Locate the game” there.",
+    "guided": {
+      "startName": "Battle.net",
+      "firstStart": "Battle.net may update itself before it opens.",
+      "startedByInstaller": [
+        "Battle.net\\Battle.net.exe",
+        "Battle.net\\Battle.net Launcher.exe"
+      ],
+      "backgroundPrograms": [
+        "agent.exe"
+      ],
+      "startWhenDone": false
+    },
+    "launcherGames": {
+      "key": "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+      "uninstallKey": "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+      "folderValue": "InstallLocation",
+      "onlyWhen": {
+        "UninstallString": "\\Battle.net\\Agent\\Blizzard Uninstaller.exe"
+      },
+      "ownKeys": [
+        "Battle.net"
+      ],
+      "programValue": "DisplayIcon",
+      "nameValue": "DisplayName",
+      "noMetalHUD": true,
+      "mainProgram": "Battle.net.exe",
+      "readySeconds": 20,
+      "launchCodes": {
+        "idFrom": {
+          "UninstallString": "--uid=([^\\s\"]+)"
+        },
+        "catalog": "AppData\\Local\\Battle.net\\Cache",
+        "known": {
+          "osi": "OSI",
+          "fenris": "Fen",
+          "d1": "D1"
+        },
+        "arguments": "--exec=\"launch {code}\""
+      },
+      "removeUninstalled": true,
+      "watch": {},
+      "ownFolders": [
+        "C:\\Program Files (x86)\\Battle.net",
+        "C:\\ProgramData\\Battle.net"
+      ],
+      "gamesDrive": "G",
+      "tabTitle": "Battle.net",
+      "emptyText": "Games you install or locate in Battle.net appear here.",
+      "gamesFolderHint": "No games folder yet. A folder or disk you choose becomes drive {drive} in Battle.net; choose {drive} there when you install a game.",
+      "minimizeForGames": false,
+      "windowPrograms": [
+        "\\Battle.net\\"
+      ],
+      "located": {
+        "file": "ProgramData\\Battle.net\\Agent\\product.db",
+        "ownProducts": [
+          "agent",
+          "battle.net"
+        ],
+        "programs": {
+          "osi": {
+            "name": "Diablo II Resurrected",
+            "program": "D2R.exe"
+          },
+          "fenris": {
+            "name": "Diablo IV",
+            "program": "Diablo IV.exe"
+          },
+          "d1": {
+            "name": "Diablo",
+            "program": "Diablo.exe"
+          },
+          "prometheus": {
+            "name": "Overwatch",
+            "program": "_retail_\\Overwatch.exe"
+          }
+        }
+      }
+    }
+  }
+}

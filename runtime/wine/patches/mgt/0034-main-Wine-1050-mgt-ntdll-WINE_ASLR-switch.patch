@@ -1,0 +1,33 @@
+From 7b005b271fbde3d7f9c39515394648b5b5776841 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:35:08 +0300
+Subject: [PATCH 34/80] main Wine 1050-mgt-ntdll-WINE_ASLR-switch
+
+Carried unchanged from our earlier Wine series, patch 1050-mgt-ntdll-WINE_ASLR-switch.patch.
+---
+ dlls/ntdll/unix/virtual.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index c71f5875..e0fb921d 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4002,6 +4002,15 @@ static void randomize_address_space(void)
+ {
+     UINT random[2];
+     UINT_PTR offset;
++    const char *aslr = getenv( "WINE_ASLR" );
++
++    /* MGT: WINE_ASLR=0 for one launch keeps the allocation ranges where they were, as the
++     * MitigationOptions value BOTTOM_UP_ASLR_ALWAYS_OFF would, without a lasting registry entry */
++    if (aslr && !atoi( aslr ))
++    {
++        TRACE( "address space randomization off (WINE_ASLR=0)\n" );
++        return;
++    }
+ 
+     switch (mitigation_options[0] & PROCESS_CREATION_MITIGATION_POLICY_BOTTOM_UP_ASLR_MASK)
+     {
+-- 
+2.54.0 (Apple Git-157)
+

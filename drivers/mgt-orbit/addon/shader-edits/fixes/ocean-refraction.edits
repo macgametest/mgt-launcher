@@ -1,0 +1,13 @@
+# MGT Launcher's own version, for KSA 2026.12 (6121) and later, of the native Mac port's fix of the same name.
+#
+# OceanRefraction.glsl: shallow water shows the seabed from a copy of the image and depth drawn before it. The shifted
+# place can lie past the horizon, where nothing was drawn yet (depth 0): the copy is black there and shallow water shows
+# a dark band with stair-stepped edges. The game rejects only a place in front of the water; the fix rejects this one too.
+
+@@ edit ocean-refraction-sky Water/OceanRefraction.glsl
+@@ what rejected refracted places where nothing was drawn
+@@ find
+    if (refractedDepth > oceanDepth)
+@@ replace
+    // MGT Launcher: also where nothing was drawn (depth 0), where the copy holds the starfield
+    if (refractedDepth > oceanDepth || refractedDepth == 0.0)

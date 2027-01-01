@@ -1,0 +1,17 @@
+Kiln: 26 queues
+
+An RTX card's families, as Kiln lists them to a game that asks for DLSS frame generation (icd.m, family_queues): 16
+graphics, 8 compute, 1 for optical flow and 1 more. NVIDIA's Streamline makes its frame generation device with queues
+of each. Each is an MTLCommandQueue, as the eight before (patch 0019).
+
+--- a/src/render/rn.h
++++ b/src/render/rn.h
+@@ -44,7 +44,7 @@
+ 
+ // ---- the GPU (rn_device.m) ----
+ // one Metal device; the engine's VkInstance, VkPhysicalDevice and VkDevice are tokens for this
+-#define RN_QUEUES 8   // the engine's graphics, async compute and transfer queues: one MTLCommandQueue each (MGT: 8, two families of 4)
++#define RN_QUEUES 26   // the engine's graphics, async compute and transfer queues: one MTLCommandQueue each (MGT: 16, 8, 1 and 1, icd.m's families)
+ typedef struct RnQueue { void *magic; void *mtl; uint32_t index; } RnQueue;   // magic: dispatchable objects' first word
+ typedef struct RnGpu {
+     void *magic;

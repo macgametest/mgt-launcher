@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: ARM64EC: the way back from a system call on CrossArchitecture, and from a refused one
+
+CrossArchitecture carries out a syscall instruction in code of its own and names that code, not where the program goes on.
+The way back through it needs words below the stack pointer, which an instrumentation callback overwrites. The program's
+return address is in rcx, as after a system call on a PC: the call returns there itself, when a syscall instruction
+stands before it. A number no list has goes the same way with STATUS_INVALID_SYSTEM_SERVICE.
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1270,6 +1270,7 @@ asm( ".section .rdata, \"dr\"\n\t"
+       * table in signal_x86_64.c) */
+      ".quad \"#mgt_x64_NtCreateFile\"\n\t"
+      ".quad \"#mgt_x64_NtOpenFile\"\n\t"
++     ".quad \"#mgt_refused_syscall\"\n\t"
+      ".text" );
+ 
+ 
+@@ -2298,8 +2299,23 @@ NTSTATUS WINAPI __attribute__((used)) mgt_x64_NtOpenFile( HANDLE *handle, ACCESS
+ /*******************************************************************
+  *		dispatch_syscall
+  */
++static BOOL read_x64_memory( const void *addr, void *buffer, SIZE_T size );
++
++static void mgt_return_to_program( ARM64_NT_CONTEXT *context )
++{
++    BYTE code[2];
++    if (context->Pc < emulator_code_start || context->Pc >= emulator_code_end || context->X0 < 0x10000) return;
++    if (read_x64_memory( (void *)(context->X0 - 2), code, 2 ) && (code[0] != 0x0f || code[1] != 0x05)) return;
++    context->Pc = context->X0;
++    context->Cpsr = eflags_to_cpsr( context->X5 );  /* r11 holds the program's flags */
++}
++
++NTSTATUS WINAPI mgt_refused_syscall(void);
++NTSTATUS WINAPI __attribute__((used)) mgt_refused_syscall(void) { return STATUS_INVALID_SYSTEM_SERVICE; }
++
+ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+ {
++    mgt_return_to_program( context );
+     if (context->X8 >= 0x1000 && mgt_win32_syscalls[0] && context->X8 - 0x1000 < (ULONG_PTR)mgt_win32_syscalls[1])
+     {
+         context->X0 = context->X4;
+@@ -2320,7 +2336,14 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+         context->Sp -= 0xc00;  /* see invoke_arm64ec_syscall */
+         context->Pc = (ULONG_PTR)invoke_arm64ec_syscall;
+     }
+-    else context->X8 = STATUS_INVALID_SYSTEM_SERVICE;  /* set return value in rax */
++    else  /* refused, on the same way back */
++    {
++        context->X8 = __nb_syscalls + 2;
++        context->X0 = context->X4;
++        context->X4 = context->Pc;
++        context->Sp -= 0xc00;
++        context->Pc = (ULONG_PTR)invoke_arm64ec_syscall;
++    }
+ 
+     /* return to x64 code so that the syscall entry thunk is invoked properly */
+     get_arm64ec_cpu_area()->InSimulation = 1;
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -139,6 +139,7 @@ asm( ".section .rdata, \"dr\"\n\t"
+      /* MGT: the two entries after the table in signal_arm64ec.c (arm64ec_syscalls), same order */
+      ".short 88\n\t"   /* mgt_x64_NtCreateFile */
+      ".short 48\n\t"   /* mgt_x64_NtOpenFile */
++     ".short 0\n\t"    /* mgt_refused_syscall */
+      ".text" );
+ 
+ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,

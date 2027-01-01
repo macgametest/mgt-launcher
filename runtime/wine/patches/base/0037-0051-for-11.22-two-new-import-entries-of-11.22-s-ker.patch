@@ -1,0 +1,48 @@
+Subject: 0037-0051-for-11.22-two-new-import-entries-of-11.22-s-ker.patch
+
+0037-0051-for-11.22-two-new-import-entries-of-11.22-s-ker.patch
+
+Decision: reworked (11.22's two -import entries are still in 11.23's kernel32.spec; 11.23's new one, IsEnclaveTypeSupported, added too, as the old trial's arm64_1123/0004 did: every -import entry of the spec now has an x64 entry)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/kernel32/import_thunks_x64.c b/dlls/kernel32/import_thunks_x64.c
+index 27d411cfafdfce359ae1fe86fb96be9e73fdd6d0..d619c1dad32898ebbdc11c1f8e131c52b3ae8699 100644
+--- a/dlls/kernel32/import_thunks_x64.c
++++ b/dlls/kernel32/import_thunks_x64.c
+@@ -1,7 +1,10 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ /* x64 entry points for kernel32's ARM64EC imported exports.
+  * Selected from Wine 11.18 kernel32.spec by winebuild for ARM64EC.
+- * Regenerate this list if that spec's imported exports change. */
++ * Regenerate this list if that spec's imported exports change.
++ * MGT (Xbox Wine base, docs/XBOX-WINE-BASE.md 0051): checked against Wine 11.22's spec, which adds two -import
++ * entries (SystemTimeToTzSpecificLocalTimeEx, TzSpecificLocalTimeToSystemTimeEx), added here; Wine 11.23 adds one more
++ * (IsEnclaveTypeSupported). */
+ #if 0
+ #pragma makedep arm64ec_x64
+ #endif
+@@ -436,6 +439,7 @@ IMPORT_ENTRY(InitializeProcThreadAttributeList)
+ IMPORT_ENTRY(IsDBCSLeadByte)
+ IMPORT_ENTRY(IsDBCSLeadByteEx)
+ IMPORT_ENTRY(IsDebuggerPresent)
++IMPORT_ENTRY(IsEnclaveTypeSupported)
+ IMPORT_ENTRY(IsNLSDefinedString)
+ IMPORT_ENTRY(IsNormalizedString)
+ IMPORT_ENTRY(IsProcessInJob)
+@@ -726,6 +730,7 @@ IMPORT_ENTRY(SwitchToFiber)
+ IMPORT_ENTRY(SwitchToThread)
+ IMPORT_ENTRY(SystemTimeToFileTime)
+ IMPORT_ENTRY(SystemTimeToTzSpecificLocalTime)
++IMPORT_ENTRY(SystemTimeToTzSpecificLocalTimeEx)
+ IMPORT_ENTRY(TerminateProcess)
+ IMPORT_ENTRY(TerminateThread)
+ IMPORT_ENTRY(TlsAlloc)
+@@ -738,6 +743,7 @@ IMPORT_ENTRY(TransactNamedPipe)
+ IMPORT_ENTRY(TransmitCommChar)
+ IMPORT_ENTRY(TrySubmitThreadpoolCallback)
+ IMPORT_ENTRY(TzSpecificLocalTimeToSystemTime)
++IMPORT_ENTRY(TzSpecificLocalTimeToSystemTimeEx)
+ IMPORT_ENTRY(UnhandledExceptionFilter)
+ IMPORT_ENTRY(UnlockFile)
+ IMPORT_ENTRY(UnlockFileEx)

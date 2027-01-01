@@ -1,0 +1,43 @@
+From 93b1489df0edecefa0e85002c3bca63586c51214 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:36:05 +0300
+Subject: [PATCH 49/80] main Wine
+ 1069-mgt-ntdll-QueryWorkingSetEx-reports-unwritten-image-code-Shared
+
+Carried unchanged from our earlier Wine series, patch 1069-mgt-ntdll-QueryWorkingSetEx-reports-unwritten-image-code-Shared.patch.
+---
+ dlls/ntdll/unix/virtual.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 245fc7db..9dd4ee13 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6141,6 +6141,24 @@ static void fill_working_set_info( struct fill_working_set_info_data *d, struct
+ 
+         p->VirtualAttributes.Valid = !(vprot & VPROT_GUARD) && (vprot & 0x0f) && (pagemap >> 63);
+         p->VirtualAttributes.Shared = !is_view_valloc( view ) && ((pagemap >> 61) & 1);
++#ifdef __APPLE__
++        /* MGT: Wine copies an image's sections into memory when they are not page-aligned in the file (most games:
++         * file alignment 0x200), and mincore() then reports every page written. Windows maps them and reports a
++         * program's unwritten code Shared; anti-tamper scans read Shared=0 on code as a patch and stop the game
++         * (LEGO 2K Drive). Image pages that are not writable are reported Shared. Off: MGT_IMAGE_PAGES_SHARED=0. */
++        if (!p->VirtualAttributes.Shared && p->VirtualAttributes.Valid && (view->protect & SEC_IMAGE) &&
++            !(vprot & (VPROT_WRITE | VPROT_WRITECOPY)))
++        {
++            static int image_pages_shared = -1;
++
++            if (image_pages_shared < 0)
++            {
++                const char *value = getenv( "MGT_IMAGE_PAGES_SHARED" );
++                image_pages_shared = !(value && value[0] == '0');
++            }
++            p->VirtualAttributes.Shared = image_pages_shared;
++        }
++#endif
+         if (p->VirtualAttributes.Shared && p->VirtualAttributes.Valid)
+             p->VirtualAttributes.ShareCount = 1; /* FIXME */
+         if (p->VirtualAttributes.Valid)
+-- 
+2.54.0 (Apple Git-157)
+

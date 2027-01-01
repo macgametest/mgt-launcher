@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 14 Dec 2026 02:00:00 +0300
+Subject: [PATCH] mgt xgameruntime: the module stays loaded, and one provider block per operation
+
+Two faults that end Xbox games, both shown by Ninja Gaiden 4 (exit 84 at start; a crash or a freeze at the quit; High
+On Life 2 crashes at the quit at the same place):
+- A title may release xgameruntime.dll from a completion callback while a pool thread still runs in it. The module is
+  pinned at its first use.
+- XAsyncProviderData was made on the stack for each call of a provider. A provider may keep the pointer, as with the
+  GDK, where the block belongs to the operation (microsoft/libHttpClient, AsyncLib.cpp). It now lives in the operation.
+---
+ dlls/xgameruntime/main.c       | 16 ++++++++++++++++
+ dlls/xgameruntime/xthreading.c | 29 +++++++++++++++++------------
+ 2 files changed, 33 insertions(+), 12 deletions(-)
+
+diff --git a/dlls/xgameruntime/main.c b/dlls/xgameruntime/main.c
+index 61eef9d..3db100c 100644
+--- a/dlls/xgameruntime/main.c
++++ b/dlls/xgameruntime/main.c
+@@ -217,9 +217,24 @@ HRESULT WINAPI DllRegisterServer( void )
+     return status ? HRESULT_FROM_WIN32( status ) : S_OK;
+ }
+ 
++/* Keep this module loaded from its first use. Its answers are given on pool threads, and a title may release the
++ * module from within its completion callback, or as soon as that callback has woken another thread: the pool thread
++ * then returns into code that is gone. Ninja Gaiden 4 does this with its licence check at start. */
++static void pin_module_once(void)
++{
++    static LONG pinned;
++    HMODULE module;
++
++    if (InterlockedCompareExchange( &pinned, 1, 0 )) return;
++    if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                             (const WCHAR *)pin_module_once, &module ))
++        WARN( "cannot keep the module loaded, error %lu.\n", GetLastError() );
++}
++
+ HRESULT WINAPI InitializeApiImplEx2( UINT64 gdkVer, UINT64 gsVer, char mode, const struct initialize_options *options )
+ {
+     HRESULT registration;
++    pin_module_once();
+     enable_hc_trace_once();
+     enable_fault_trace();
+     TRACE( "gdkVer %s, gsVer %s, mode %d, options %p.\n",
+@@ -261,6 +276,7 @@ void WINAPI UninitializeApiImpl( void )
+ HRESULT WINAPI QueryApiImpl( REFCLSID clsid, REFIID iid, void **out )
+ {
+     TRACE( "clsid %s, iid %s, out %p.\n", debugstr_guid( clsid ), debugstr_guid( iid ), out );
++    pin_module_once();
+ 
+     if (IsEqualGUID( clsid, &CLSID_XAccessibilityImpl ))
+         return IXAccessibilityImpl_QueryInterface( x_accessibility_impl, iid, out );
+diff --git a/dlls/xgameruntime/xthreading.c b/dlls/xgameruntime/xthreading.c
+index 3c9dec9..4e6e68c 100644
+--- a/dlls/xgameruntime/xthreading.c
++++ b/dlls/xgameruntime/xthreading.c
+@@ -239,6 +239,7 @@ struct x_async_op
+     XAsyncBlock *async;
+     XAsyncProvider *provider;
+     void *context;
++    XAsyncProviderData data; /* what the provider is given; see XAsyncBegin */
+     const void *identity;
+     XAsyncWork *work;       /* XAsyncRun operations have no provider */
+     UINT32 delay_ms;        /* pending XAsyncSchedule backoff */
+@@ -309,8 +310,8 @@ static void release_async_op( struct x_async_op *op )
+     {
+         if (op->cleanup_on_release)
+         {
+-            XAsyncProviderData data = { &op->cleanup_async, 0, NULL, op->context };
+-            op->provider( XAsyncOp_Cleanup, &data );
++            op->data.async = &op->cleanup_async;
++            op->provider( XAsyncOp_Cleanup, &op->data );
+         }
+         free( op );
+     }
+@@ -449,8 +450,12 @@ static void x_threading_XAsyncComplete_helper( XAsyncBlock *async, HRESULT resul
+ 
+ static void async_op_invoke( struct x_async_op *op, XAsyncOp which, SIZE_T buffer_size, void *buffer )
+ {
+-    XAsyncProviderData data = { op->async, buffer_size, buffer, op->context };
+-    if (op->provider) op->provider( which, &data );
++    if (which == XAsyncOp_GetResult)
++    {
++        op->data.bufferSize = buffer_size;
++        op->data.buffer = buffer;
++    }
++    if (op->provider) op->provider( which, &op->data );
+ }
+ 
+ /* Run one DoWork pass (or the XAsyncRun work function). */
+@@ -478,10 +483,7 @@ static void async_op_do_work( struct x_async_op *op )
+         return;
+     }
+ 
+-    {
+-        XAsyncProviderData data = { async, 0, NULL, op->context };
+-        hr = op->provider ? op->provider( XAsyncOp_DoWork, &data ) : E_NOTIMPL;
+-    }
++    hr = op->provider ? op->provider( XAsyncOp_DoWork, &op->data ) : E_NOTIMPL;
+ 
+     /* E_PENDING means the provider will schedule itself again or complete
+      * later; anything else that has not already completed is the result. */
+@@ -659,6 +661,12 @@ static HRESULT WINAPI x_threading_XAsyncBegin( IXThreadingImpl *iface, XAsyncBlo
+     op->async = asyncBlock;
+     op->provider = provider;
+     op->context = context;
++    /* One block for the whole operation, as in the GDK: a provider may keep
++     * the pointer and use it after the call it got it in has returned. Ninja
++     * Gaiden 4 ends a queue from DoWork on its way out and takes its context
++     * from here in the queue's terminated callback. */
++    op->data.async = asyncBlock;
++    op->data.context = context;
+     op->identity = identity;
+     /* The list holds one reference; this frame holds the other until Begin
+      * returns, because a provider may finish the operation -- and another
+@@ -675,10 +683,7 @@ static HRESULT WINAPI x_threading_XAsyncBegin( IXThreadingImpl *iface, XAsyncBlo
+     LeaveCriticalSection( &async_ops_cs );
+     TRACE( "operation %p registered for block %p (begin).\n", op, asyncBlock );
+ 
+-    {
+-        XAsyncProviderData data = { asyncBlock, 0, NULL, context };
+-        hr = provider( XAsyncOp_Begin, &data );
+-    }
++    hr = provider( XAsyncOp_Begin, &op->data );
+ 
+     /* Setup succeeded. A provider's Begin result belongs to the async
+      * operation, never to the caller of XAsyncBegin. Returning E_PENDING (or
+-- 
+2.54.0

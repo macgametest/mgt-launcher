@@ -1,0 +1,247 @@
+From 03a30aa11d2188bd1fff89308ff06fd242eb9b4e Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 30 Nov 2026 20:08:05 +0300
+Subject: [PATCH 82/87] mgt: win32u: one identity, LUID and VideoID for the
+ device list of a session
+
+A program registers its identity before its first answer about the display, unless one with another identity runs.
+The list is written with the session's identity, whoever writes it. The LUID stays for the session, a card's VideoID
+for the setup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/win32u/sysparams.c | 183 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 181 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index c4c5205..0ab602d 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -1057,11 +1057,139 @@ static const char *mgt_own_gpu_identity(void)
+     return NULL;
+ }
+ 
++/* What the list shows is kept for the session in a volatile key, so a program that writes it again (after a display
++ * change) does not put its own identity there. The graphics layers read it too, when a program was not given its own.
++ * Not below Software, where 32-bit programs have another view. */
++static HKEY mgt_create_state_key( const char *name, DWORD options )
++{
++    HKEY parent, key;
++
++    if (!(parent = reg_create_ascii_key( NULL, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\MGT",
++                                         0, NULL )))
++        return 0;
++    key = reg_create_ascii_key( parent, name, options, NULL );
++    NtClose( parent );
++    return key;
++}
++
++static BOOL mgt_get_session_identity( char *str )
++{
++    char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[MGT_IDENTITY_SIZE * sizeof(WCHAR)])];
++    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
++    ULONG size = 0;
++    HKEY key;
++
++    if (!(key = mgt_create_state_key( "Display", REG_OPTION_VOLATILE ))) return FALSE;
++    size = query_reg_ascii_value( key, "Identity", value, sizeof(buffer) );
++    NtClose( key );
++    if (size <= sizeof(WCHAR) || value->Type != REG_SZ) return FALSE;
++    size /= sizeof(WCHAR);
++    unicode_to_ascii( str, (const WCHAR *)value->Data, size );
++    str[size - 1] = 0;
++    return TRUE;
++}
++
++static void mgt_set_session_identity( const char *str )
++{
++    WCHAR nameW[16], bufferW[MGT_IDENTITY_SIZE];
++    HKEY key;
++
++    if (!(key = mgt_create_state_key( "Display", REG_OPTION_VOLATILE ))) return;
++    asciiz_to_unicode( nameW, "Identity" );
++    set_reg_value( key, nameW, REG_SZ, bufferW, asciiz_to_unicode( bufferW, str ) );
++    NtClose( key );
++}
++
+ /* the identity the device list shows, FALSE for the GPU the driver finds */
+ static BOOL mgt_list_gpu_identity( struct mgt_gpu_identity *id )
+ {
+-    const char *str = mgt_own_gpu_identity();
+-    return str && mgt_parse_gpu_identity( str, id );
++    char str[MGT_IDENTITY_SIZE];
++    const char *own;
++
++    if (!mgt_get_session_identity( str ))
++    {
++        if (!(own = mgt_own_gpu_identity())) return FALSE;
++        mgt_set_session_identity( own );
++        return mgt_parse_gpu_identity( own, id );
++    }
++    return mgt_parse_gpu_identity( str, id );
++}
++
++/* An event that programs with this identity keep open while they run: it is there as long as one of them is, also
++ * after a crash of another. With hold it is kept open, without it only looked for. */
++static BOOL mgt_identity_event( const char *str, BOOL hold )
++{
++    unsigned int hash = 2166136261u;
++    OBJECT_ATTRIBUTES attr;
++    WCHAR bufferW[128];
++    UNICODE_STRING name = { .Buffer = bufferW };
++    char buffer[128];
++    HANDLE event;
++
++    while (*str) hash = (hash ^ (unsigned char)*str++) * 16777619u;
++    snprintf( buffer, sizeof(buffer), "\\Sessions\\%u\\BaseNamedObjects\\mgt_gpu_identity_%08x",
++              (int)RtlGetCurrentPeb()->SessionId, hash );
++    name.MaximumLength = asciiz_to_unicode( bufferW, buffer );
++    name.Length = name.MaximumLength - sizeof(WCHAR);
++
++    if (hold)
++    {
++        InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, NULL, NULL );
++        return NtCreateEvent( &event, EVENT_ALL_ACCESS, &attr, NotificationEvent, FALSE ) >= 0;
++    }
++    InitializeObjectAttributes( &attr, &name, 0, NULL, NULL );
++    if (NtOpenEvent( &event, SYNCHRONIZE, &attr )) return FALSE;
++    NtClose( event );
++    return TRUE;
++}
++
++/* Wine's own programs run for the whole session and take no part in choosing what the list shows */
++static BOOL mgt_is_windows_program(void)
++{
++    static const char windows[] = "c:\\windows\\";
++    const WCHAR *path = RtlGetCurrentPeb()->ProcessParameters->ImagePathName.Buffer;
++    unsigned int i;
++
++    if (!path) return TRUE;
++    if (path[0] == '\\' && path[1] == '?' && path[2] == '?' && path[3] == '\\') path += 4;
++    for (i = 0; windows[i]; i++)
++    {
++        WCHAR c = path[i];
++        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++        if (c != (unsigned char)windows[i]) return FALSE;
++    }
++    return TRUE;
++}
++
++/* Before its first answer about the display, a program with an identity of its own makes the list show it, unless
++ * a program with another one is running. TRUE when the list must be written again. */
++static BOOL mgt_claim_gpu_identity(void)
++{
++    static BOOL done;
++    char session[MGT_IDENTITY_SIZE];
++    BOOL found, changed = FALSE;
++    const char *own;
++    HANDLE mutex;
++
++    if (done) return FALSE;
++    done = TRUE;
++    if (!(own = mgt_own_gpu_identity()) || mgt_is_windows_program()) return FALSE;
++
++    mutex = get_display_device_init_mutex();
++    found = mgt_get_session_identity( session );
++    if (found && !strcmp( session, own ))
++        mgt_identity_event( own, TRUE );
++    else if (found && mgt_identity_event( session, FALSE ))
++        ERR( "the device list keeps %s, a program with it is running; this one has %s\n",
++             debugstr_a(session), debugstr_a(own) );
++    else
++    {
++        mgt_set_session_identity( own );
++        mgt_identity_event( own, TRUE );
++        changed = TRUE;
++    }
++    if (mutex) release_display_device_init_mutex( mutex );
++    return changed;
+ }
+ 
+ /* The DirectX key of both views: a 32-bit program can write the list, and what it writes must not be in its own
+@@ -1846,6 +1974,52 @@ static void free_gpu_info( struct gpu_info *info )
+     free( info );
+ }
+ 
++/* A GPU that is no longer in the list is deleted with its VideoID and LUID. A card that comes back gets its VideoID
++ * back (kept here for the setup), and the LUID stays the same for the whole session, whatever card is shown. */
++static BOOL mgt_get_video_id( const char *path, char *guid, unsigned int guid_size )
++{
++    char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[64 * sizeof(WCHAR)])];
++    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
++    WCHAR nameW[MAX_PATH];
++    ULONG size;
++    HKEY key;
++
++    if (!(key = mgt_create_state_key( "VideoID", 0 ))) return FALSE;
++    asciiz_to_unicode( nameW, path );
++    size = query_reg_value( key, nameW, value, sizeof(buffer) );
++    NtClose( key );
++    if (size != guid_size * sizeof(WCHAR) || value->Type != REG_SZ) return FALSE;
++    unicode_to_ascii( guid, (const WCHAR *)value->Data, guid_size );
++    guid[guid_size - 1] = 0;
++    return TRUE;
++}
++
++static void mgt_set_video_id( const char *path, const char *guid )
++{
++    WCHAR nameW[MAX_PATH], guidW[64];
++    HKEY key;
++
++    if (!(key = mgt_create_state_key( "VideoID", 0 ))) return;
++    asciiz_to_unicode( nameW, path );
++    set_reg_value( key, nameW, REG_SZ, guidW, asciiz_to_unicode( guidW, guid ) );
++    NtClose( key );
++}
++
++static void mgt_session_luid( unsigned int index, LUID *luid )
++{
++    char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(LUID)])], name[16];
++    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
++    WCHAR nameW[16];
++    HKEY key;
++
++    if (!(key = mgt_create_state_key( "Display", REG_OPTION_VOLATILE ))) return;
++    snprintf( name, sizeof(name), "Luid%u", index );
++    asciiz_to_unicode( nameW, name );
++    if (query_reg_value( key, nameW, value, sizeof(buffer) ) == sizeof(*luid)) memcpy( luid, value->Data, sizeof(*luid) );
++    else set_reg_value( key, nameW, REG_BINARY, luid, sizeof(*luid) );
++    NtClose( key );
++}
++
+ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *uuid, void *param )
+ {
+     struct device_manager_ctx *ctx = param;
+@@ -1918,11 +2092,13 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
+         if (query_reg_ascii_value( subkey, "VideoID", value, sizeof(buffer) ) != sizeof(gpu->guid) * sizeof(WCHAR))
+         {
+             GUID guid;
++            if (mgt_get_video_id( gpu->path, gpu->guid, sizeof(gpu->guid) )) goto have_video_id;
+             uuid_create( &guid );
+             snprintf( gpu->guid, sizeof(gpu->guid), "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+                       (unsigned int)guid.Data1, guid.Data2, guid.Data3, guid.Data4[0], guid.Data4[1], guid.Data4[2],
+                       guid.Data4[3], guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7] );
+             TRACE( "created guid %s\n", debugstr_a(gpu->guid) );
++        have_video_id:;
+         }
+         else
+         {
+@@ -1945,8 +2121,10 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
+             memcpy( &gpu->luid, value->Data, sizeof(gpu->luid) );
+             TRACE("got luid %08x%08x\n", gpu->luid.HighPart, gpu->luid.LowPart );
+         }
++        mgt_session_luid( gpu->index, &gpu->luid );
+         NtClose( subkey );
+     }
++    mgt_set_video_id( gpu->path, gpu->guid );
+ 
+     NtClose( hkey );
+ 
+@@ -3033,6 +3211,7 @@ static BOOL lock_display_devices( BOOL force )
+         return TRUE;
+     }
+ 
++    if (mgt_claim_gpu_identity()) force = TRUE;
+     if (!force && !update_display_cache_from_registry( serial )) force = TRUE;
+     if (force)
+     {

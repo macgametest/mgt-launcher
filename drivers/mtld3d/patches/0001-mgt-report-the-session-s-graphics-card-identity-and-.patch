@@ -1,0 +1,273 @@
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 14 Dec 2026 02:10:00 +0300
+Subject: [PATCH] mgt: report the session's graphics card identity, and a
+ device id that stays the same
+
+Without adapter.spoof the device id came from Metal's registry id, which macOS can change at each start. It now comes
+from Wine's device list. MGT_GPU_IDENTITY, or the session's identity, gives the whole card and its driver version.
+The patch of 0.15.3, fitted to v0.19.0 (moved context, the new panel field); mgt_identity.rs is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ windows/d3d9/src/direct3d9.rs    |  21 ++++-
+ windows/d3d9/src/lib.rs          |   1 +
+ windows/d3d9/src/mgt_identity.rs | 186 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 204 insertions(+), 4 deletions(-)
+
+diff --git a/windows/d3d9/src/direct3d9.rs b/windows/d3d9/src/direct3d9.rs
+index b949618..6c9df3b 100644
+--- a/windows/d3d9/src/direct3d9.rs
++++ b/windows/d3d9/src/direct3d9.rs
+@@ -687,8 +687,21 @@ extern "system" fn d3d9_get_adapter_identifier(
+ 
+     let info = device_info();
+     id.description[..info.name_len].copy_from_slice(&info.name[..info.name_len]);
+-    // D3DADAPTER_IDENTIFIER9.device_id is u32 by D3D9 spec; mask to 16 bits.
+-    id.device_id = u32::try_from(info.registry_id & 0xFFFF).expect("16-bit mask fits u32");
++    id.device_id = crate::mgt_identity::mac_device_id();
++
++    // MGT: the card the whole Windows setup shows. `adapter.spoof`, a choice
++    // for this game, wins over it below.
++    if let Some(card) = crate::mgt_identity::identity() {
++        id.vendor_id = card.vendor;
++        id.device_id = card.device;
++        id.sub_sys_id = card.subsystem;
++        id.revision = card.revision;
++        id.driver_version = card.version;
++        id.description = [0; 512];
++        id.description[..card.description.len()].copy_from_slice(card.description.as_bytes());
++        id.driver = [0; 512];
++        id.driver[..card.driver.len()].copy_from_slice(card.driver.as_bytes());
++    }
+ 
+     // `adapter.spoof`: report a consistent well-known GPU identity. Engines of
+     // this era key whole render paths (depth copies, shadow filtering) off the
+@@ -720,6 +733,8 @@ extern "system" fn d3d9_get_adapter_identifier(
+     if let Some(s) = spoof {
+         id.vendor_id = s.vendor;
+         id.device_id = s.device;
++        id.sub_sys_id = 0;
++        id.revision = 0;
+         id.description = [0; 512];
+         id.description[..s.description.len()].copy_from_slice(s.description);
+         id.driver = [0; 512];
+@@ -745,7 +760,6 @@ extern "system" fn d3d9_get_adapter_identifier(
+ struct CachedDeviceInfo {
+     name: [u8; 256],
+     name_len: usize,
+-    registry_id: u64,
+     caps: DeviceCapsFlags,
+     /// The primary display's native panel size in pixels, `(0, 0)` when unknown.
+     panel: (u32, u32),
+@@ -774,7 +788,6 @@ fn device_info() -> &'static CachedDeviceInfo {
+         CachedDeviceInfo {
+             name,
+             name_len,
+-            registry_id: params.registry_id,
+             caps: params.caps,
+             panel: (params.panel_width, params.panel_height),
+         }
+diff --git a/windows/d3d9/src/lib.rs b/windows/d3d9/src/lib.rs
+index c98c6b1..1a30305 100644
+--- a/windows/d3d9/src/lib.rs
++++ b/windows/d3d9/src/lib.rs
+@@ -9,6 +9,7 @@ mod draw;
+ mod encoder;
+ mod index_buffer;
+ mod log_location;
++mod mgt_identity;
+ mod page_box_pool;
+ mod pixel_shader;
+ mod platform;
+diff --git a/windows/d3d9/src/mgt_identity.rs b/windows/d3d9/src/mgt_identity.rs
+new file mode 100644
+index 0000000..fbe414b
+--- /dev/null
++++ b/windows/d3d9/src/mgt_identity.rs
+@@ -0,0 +1,186 @@
++//! MGT: the graphics card every place of the Windows setup shows.
++//!
++//! `MGT_GPU_IDENTITY` is this program's own identity; without it the one of
++//! the session counts, which Wine's device list shows too. The format is in
++//! Wine's `dlls/win32u/sysparams.c`:
++//! `1|vendor|device|subsystem|revision|version|date|d3d9 driver file|provider|name`,
++//! or `none` for the Mac's own GPU. Only what `GetAdapterIdentifier` reports
++//! follows it: caps, formats and shader caches stay those of the Metal device.
++
++use core::{ffi::c_void, ptr};
++use std::sync::LazyLock;
++
++use log::info;
++
++use crate::LOG_TARGET;
++
++/// `HKEY_LOCAL_MACHINE`, sign-extended as the Windows headers define it.
++const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32.cast_signed() as isize;
++const RRF_RT_REG_SZ: u32 = 2;
++/// Apple's PCI vendor id.
++const VENDOR_APPLE: &str = "PCI\\VEN_106B&DEV_";
++/// The device id when Wine's list does not show an Apple GPU.
++const FALLBACK_DEVICE_ID: u32 = 0x03F2;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetEnvironmentVariableA(name: *const u8, buffer: *mut u8, size: u32) -> u32;
++}
++
++#[link(name = "advapi32")]
++unsafe extern "system" {
++    fn RegGetValueA(
++        key: *mut c_void,
++        sub_key: *const u8,
++        value: *const u8,
++        flags: u32,
++        kind: *mut u32,
++        data: *mut u8,
++        size: *mut u32,
++    ) -> i32;
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++    fn EnumDisplayDevicesA(
++        device: *const u8,
++        index: u32,
++        display: *mut DisplayDeviceA,
++        flags: u32,
++    ) -> i32;
++}
++
++#[repr(C)]
++struct DisplayDeviceA {
++    size: u32,
++    device_name: [u8; 32],
++    device_string: [u8; 128],
++    state_flags: u32,
++    device_id: [u8; 128],
++    device_key: [u8; 128],
++}
++
++/// One complete identity.
++pub struct Identity {
++    pub vendor: u32,
++    pub device: u32,
++    pub subsystem: u32,
++    pub revision: u32,
++    /// Win32 `LARGE_INTEGER` driver version as `LowPart` / `HighPart`.
++    pub version: [u32; 2],
++    pub driver: String,
++    pub description: String,
++}
++
++fn text(bytes: &[u8]) -> String {
++    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
++    String::from_utf8_lossy(&bytes[..len]).into_owned()
++}
++
++fn identity_text() -> Option<String> {
++    let mut buffer = [0u8; 512];
++    // SAFETY: the name is NUL-terminated and the buffer holds 512 bytes.
++    let len = unsafe {
++        GetEnvironmentVariableA(
++            c"MGT_GPU_IDENTITY".as_ptr().cast::<u8>(),
++            buffer.as_mut_ptr(),
++            512,
++        )
++    };
++    if (1..512).contains(&len) {
++        return Some(text(&buffer));
++    }
++    let mut buffer = [0u8; 512];
++    let mut size = 512u32;
++    // SAFETY: both names are NUL-terminated, `size` is the buffer's size and
++    // the type is not asked for; HKEY_LOCAL_MACHINE needs no closing.
++    let status = unsafe {
++        RegGetValueA(
++            ptr::without_provenance_mut(HKEY_LOCAL_MACHINE.cast_unsigned()),
++            c"System\\CurrentControlSet\\Control\\MGT\\Display"
++                .as_ptr()
++                .cast::<u8>(),
++            c"Identity".as_ptr().cast::<u8>(),
++            RRF_RT_REG_SZ,
++            ptr::null_mut(),
++            buffer.as_mut_ptr(),
++            &raw mut size,
++        )
++    };
++    (status == 0).then(|| text(&buffer))
++}
++
++fn parse(identity: &str) -> Option<Identity> {
++    let fields: Vec<&str> = identity.split('|').collect();
++    let [
++        "1",
++        vendor,
++        device,
++        subsystem,
++        revision,
++        version,
++        _,
++        driver,
++        _,
++        name,
++    ] = fields.as_slice()
++    else {
++        return None;
++    };
++    let hex = |value: &str| u32::from_str_radix(value, 16).ok();
++    let parts: Vec<u32> = version
++        .split('.')
++        .map(|part| part.parse::<u16>().map(u32::from))
++        .collect::<Result<_, _>>()
++        .ok()?;
++    let [a, b, c, d] = parts.as_slice() else {
++        return None;
++    };
++    // The D3D9 strings are 512 bytes with their NUL; these are far shorter.
++    if driver.is_empty() || driver.len() > 63 || name.is_empty() || name.len() > 127 {
++        return None;
++    }
++    Some(Identity {
++        vendor: hex(vendor).filter(|&id| id != 0 && id <= 0xFFFF)?,
++        device: hex(device).filter(|&id| id != 0 && id <= 0xFFFF)?,
++        subsystem: hex(subsystem)?,
++        revision: hex(revision).filter(|&id| id <= 0xFF)?,
++        version: [c << 16 | d, a << 16 | b],
++        driver: (*driver).to_owned(),
++        description: (*name).to_owned(),
++    })
++}
++
++/// The identity to report, `None` for the Mac's own GPU.
++pub fn identity() -> Option<&'static Identity> {
++    static IDENTITY: LazyLock<Option<Identity>> = LazyLock::new(|| {
++        let identity = identity_text().as_deref().and_then(parse);
++        if let Some(id) = &identity {
++            info!(target: LOG_TARGET, "graphics card identity: {:04x}:{:04x} {}", id.vendor, id.device, id.description);
++        }
++        identity
++    });
++    IDENTITY.as_ref()
++}
++
++/// The device id of the Mac's own GPU: the one Wine's device list shows.
++///
++/// Not Metal's registry id, which macOS can change at each start.
++pub fn mac_device_id() -> u32 {
++    static DEVICE_ID: LazyLock<u32> = LazyLock::new(|| {
++        // SAFETY: an all-zero `DisplayDeviceA` is valid; `size` is set below.
++        let mut display: DisplayDeviceA = unsafe { core::mem::zeroed() };
++        display.size = u32::try_from(size_of::<DisplayDeviceA>()).expect("the size fits u32");
++        // SAFETY: a null name asks for the adapters; `display` is writable
++        // and its size is set.
++        if unsafe { EnumDisplayDevicesA(ptr::null(), 0, &raw mut display, 0) } == 0 {
++            return FALLBACK_DEVICE_ID;
++        }
++        text(&display.device_id)
++            .strip_prefix(VENDOR_APPLE)
++            .and_then(|rest| rest.get(..4))
++            .and_then(|id| u32::from_str_radix(id, 16).ok())
++            .unwrap_or(FALLBACK_DEVICE_ID)
++    });
++    *DEVICE_ID
++}

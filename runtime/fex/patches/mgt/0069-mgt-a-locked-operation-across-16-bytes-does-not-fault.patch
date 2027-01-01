@@ -1,0 +1,367 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: a locked operation across a 16-byte boundary calls FEX instead of faulting
+
+An ARM atomic instruction on an address that crosses a 16-byte boundary faults on Apple's processors. FEX repaired each
+one from the fault: about six system calls and a signal every time. A game whose 17 job threads share one such variable
+(Need for Speed Heat) made about 125,000 of them a second, and its videos stuttered.
+
+The translated code now looks at the address first (three instructions). Across the boundary it calls the same repair as
+a normal function, always under one lock, which the fault's way takes too. An address inside 16 bytes goes on as before.
+Both ends are touched first, so a page that can't be written faults at the program's own instruction.
+Covered: compare and exchange, exchange, add, sub, and, or, xor and what is made of them, 8 to 64 bits, x64 and 32-bit.
+Not covered: cmpxchg8b and cmpxchg16b, and FEX's own loops (neg, add under a condition); they are repaired as before.
+
+It also ends two faults of the old way: counts got lost between threads without strict split locks, and an operation that
+reached into a page that can't be written never came back.
+
+MGT_FEX_SPLIT_ATOMICS=0: as before.
+
+Test: tests/fex/split-atomics (values, flags, neighbours, closed pages, lost counts, speed).
+---
+
+diff -ru a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -574,6 +574,16 @@
+ 
+   uint32_t StrictSplitLockMutex {};
+ 
++  // MGT: a locked operation across a 16-byte boundary calls FEX instead of faulting; MGT_FEX_SPLIT_ATOMICS=0: as before
++  bool SplitAtomicCalls {[]() {
++    const char* Setting = std::getenv("MGT_FEX_SPLIT_ATOMICS");
++    return !Setting || Setting[0] != '0';
++  }()};
++  // Every such operation takes the same lock, whichever way it comes
++  uint32_t* GetSplitLockMutex() {
++    return (Config.StrictInProcessSplitLocks || SplitAtomicCalls) ? &StrictSplitLockMutex : nullptr;
++  }
++
+   FEXCore::HostFeatures HostFeatures;
+   // CPUID depends on HostFeatures so needs to be initialized after that.
+   FEXCore::CPUIDEmu CPUID;
+diff -ru a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -745,6 +745,9 @@
+     for (auto ABI : ABIS) {
+       ABIPointers[ABI] = GenerateABICall(ABI);
+     }
++    for (size_t i = 0; i < SplitAtomicHandlers.size(); ++i) {
++      SplitAtomicHandlers[i] = GenerateSplitAtomicCall(i);
++    }
+   }
+ 
+   (void)Bind(&l_CTX);
+@@ -2342,6 +2345,36 @@
+   ret();
+ }
+ 
++// MGT: TMP1: address, TMP2: value, TMP3: operation or expected value, x30: return. Returns the old value in TMP1.
++// The functions follow the normal calling convention, so everything is saved.
++uint64_t Dispatcher::GenerateSplitAtomicCall(size_t Index) {
++  auto Address = GetCursorAddress<uint64_t>();
++
++  SpillForABICall(false, TMP4, true);
++
++  if (!TMP_ABIARGS) {
++    mov(ARMEmitter::XReg::x0, TMP1);
++    mov(ARMEmitter::XReg::x1, TMP2);
++    mov(ARMEmitter::XReg::x2, TMP3);
++  }
++  mov(ARMEmitter::XReg::x3, STATE);
++  ldr(ARMEmitter::XReg::x4, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SplitAtomicFunctions) + Index * sizeof(uint64_t));
++
++  if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
++    GenerateIndirectRuntimeCall<uint64_t, uint64_t, uint64_t, uint64_t, void*>(ARMEmitter::Reg::r4);
++  } else {
++    blr(ARMEmitter::Reg::r4);
++  }
++
++  if (!TMP_ABIARGS) {
++    mov(TMP1, ARMEmitter::XReg::x0);
++  }
++  FillForABICall(false, true);
++  ret();
++
++  return Address;
++}
++
+ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+   auto Address = GetCursorAddress<uint64_t>();
+   constexpr static auto FallbackPointerReg = TMP4;
+@@ -2781,6 +2814,9 @@
+     Ptrs.ThreadDispatchSyscallHandler = ThreadDispatchSyscallHandler;
+     Ptrs.ThreadDispatchCPUIDHandler = ThreadDispatchCPUIDHandler;
+     Ptrs.ThreadDispatchRemoveCodeEntry = ThreadDispatchRemoveCodeEntry;
++    for (size_t i = 0; i < SplitAtomicHandlers.size(); ++i) {
++      Ptrs.SplitAtomicHandlers[i] = SplitAtomicHandlers[i];
++    }
+     Ptrs.GuestSignal_SynchronousFault = GuestSignal_SynchronousFault;
+     Ptrs.SignalReturnHandler = SignalHandlerReturnAddress;
+     Ptrs.SignalReturnHandlerRT = SignalHandlerReturnAddressRT;
+diff -ru a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -107,6 +107,8 @@
+ 
+   void EmitDispatcher();
+   uint64_t GenerateABICall(FallbackABI ABI);
++  uint64_t GenerateSplitAtomicCall(size_t Index);
++  std::array<uint64_t, 6> SplitAtomicHandlers {};
+ 
+   // Inline softfloat conversion emitters - avoid FPCR save/restore overhead
+   // These emit ARM64 code that performs the conversion using only integer ops
+diff -ru a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+@@ -10,6 +10,48 @@
+ #include "Interface/Core/JIT/JITClass.h"
+ 
+ namespace FEXCore::CPU {
++// MGT: ARM's atomic instructions fault across a 16-byte boundary, and the way through the exception costs several
++// microseconds. A game whose job threads share such a counter spends most of its time there (Need for Speed Heat).
++// Clobbers TMP1, and in the slow path all of the temporaries; NZCV stays. Value may be TMP2, Expected no temporary.
++void Arm64JITCore::EmitSplitAtomicCheck(IR::OpSize Size, SplitAtomicOp Operation, ARMEmitter::Register Value, ARMEmitter::Register Expected,
++                                        ARMEmitter::Register Dst, ARMEmitter::Register Addr, ARMEmitter::ForwardLabel* Done) {
++  if (!CTX->SplitAtomicCalls || Size == IR::OpSize::i8Bit) {
++    return;
++  }
++
++  const auto Bytes = IR::OpSizeToSize(Size);
++  const size_t Index = (Size == IR::OpSize::i16Bit ? 0 : Size == IR::OpSize::i32Bit ? 1 : 2) + (Operation == SplitAtomicOp::CAS ? 3 : 0);
++
++  // Bit 4 differs between the first and the last byte: they are in two groups of 16 bytes
++  ARMEmitter::ForwardLabel Fast;
++  add(ARMEmitter::Size::i64Bit, TMP1, Addr, Bytes - 1);
++  eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, Addr);
++  (void)tbz(TMP1, 4, &Fast);
++
++  // Both ends are written here first (nothing is added), so a page that can't be written faults at the program's own
++  // instruction and not inside FEX.
++  ldaddal(ARMEmitter::SubRegSize::i8Bit, ARMEmitter::Reg::zr, ARMEmitter::Reg::zr, Addr);
++  add(ARMEmitter::Size::i64Bit, TMP1, Addr, Bytes - 1);
++  ldaddal(ARMEmitter::SubRegSize::i8Bit, ARMEmitter::Reg::zr, ARMEmitter::Reg::zr, TMP1);
++
++  if (Value != TMP2) {
++    mov(ARMEmitter::Size::i64Bit, TMP2, Value);
++  }
++  mov(ARMEmitter::Size::i64Bit, TMP1, Addr);
++  if (Operation == SplitAtomicOp::CAS) {
++    mov(ARMEmitter::Size::i64Bit, TMP3, Expected);
++  } else {
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP3, static_cast<uint64_t>(Operation));
++  }
++  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
++  ldr(ARMEmitter::XReg::lr, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SplitAtomicHandlers) + Index * sizeof(uint64_t));
++  blr(ARMEmitter::Reg::r30);
++  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
++  mov(ARMEmitter::Size::i64Bit, Dst, TMP1.R());
++  (void)b(Done);
++  (void)Bind(&Fast);
++}
++
+ DEF_OP(CASPair) {
+   auto Op = IROp->C<IR::IROp_CASPair>();
+   if (DebugWatchActive) {
+@@ -109,6 +151,8 @@
+   auto Dst = GetReg(Node);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
++    ARMEmitter::ForwardLabel Done;
++    EmitSplitAtomicCheck(IROp->Size, SplitAtomicOp::CAS, Desired, Expected, Dst, MemSrc, &Done);
+     if (Expected == Dst && Dst != MemSrc && Dst != Desired) {
+       casal(SubEmitSize, Dst, Desired, MemSrc);
+     } else {
+@@ -116,6 +160,7 @@
+       casal(SubEmitSize, TMP2, Desired, MemSrc);
+       mov(EmitSize, Dst, TMP2.R());
+     }
++    (void)Bind(&Done);
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     ARMEmitter::ForwardLabel LoopNotExpected;
+@@ -165,7 +210,10 @@
+                                                           ARMEmitter::SubRegSize::i8Bit;
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
++    ARMEmitter::ForwardLabel Done;
++    EmitSplitAtomicCheck(IROp->Size, SplitAtomicOp::Swap, Src, Src, GetReg(Node), MemSrc, &Done);
+     ldswpal(SubEmitSize, Src, GetReg(Node), MemSrc);
++    (void)Bind(&Done);
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -188,7 +236,10 @@
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
++    ARMEmitter::ForwardLabel Done;
++    EmitSplitAtomicCheck(IROp->Size, SplitAtomicOp::Add, Src, Src, GetReg(Node), MemSrc, &Done);
+     ldaddal(SubEmitSize, Src, GetReg(Node), MemSrc);
++    (void)Bind(&Done);
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -213,7 +264,10 @@
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+     neg(EmitSize, TMP2, Src);
++    ARMEmitter::ForwardLabel Done;
++    EmitSplitAtomicCheck(IROp->Size, SplitAtomicOp::Add, TMP2, TMP2, GetReg(Node), MemSrc, &Done);
+     ldaddal(SubEmitSize, TMP2, GetReg(Node), MemSrc);
++    (void)Bind(&Done);
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -238,7 +292,10 @@
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
+     mvn(EmitSize, TMP2, Src);
++    ARMEmitter::ForwardLabel Done;
++    EmitSplitAtomicCheck(IROp->Size, SplitAtomicOp::Clr, TMP2, TMP2, GetReg(Node), MemSrc, &Done);
+     ldclral(SubEmitSize, TMP2, GetReg(Node), MemSrc);
++    (void)Bind(&Done);
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -262,7 +319,10 @@
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
++    ARMEmitter::ForwardLabel Done;
++    EmitSplitAtomicCheck(IROp->Size, SplitAtomicOp::Clr, Src, Src, GetReg(Node), MemSrc, &Done);
+     ldclral(SubEmitSize, Src, GetReg(Node), MemSrc);
++    (void)Bind(&Done);
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -286,7 +346,10 @@
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
++    ARMEmitter::ForwardLabel Done;
++    EmitSplitAtomicCheck(IROp->Size, SplitAtomicOp::Set, Src, Src, GetReg(Node), MemSrc, &Done);
+     ldsetal(SubEmitSize, Src, GetReg(Node), MemSrc);
++    (void)Bind(&Done);
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+@@ -310,7 +373,10 @@
+   auto Src = GetReg(Op->Value);
+ 
+   if (CTX->HostFeatures.SupportsAtomics) {
++    ARMEmitter::ForwardLabel Done;
++    EmitSplitAtomicCheck(IROp->Size, SplitAtomicOp::Eor, Src, Src, GetReg(Node), MemSrc, &Done);
+     ldeoral(SubEmitSize, Src, GetReg(Node), MemSrc);
++    (void)Bind(&Done);
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+diff -ru a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -22,6 +22,7 @@
+ #include "Utils/MemberFunctionToPointer.h"
+ #include "Utils/variable_length_integer.h"
+ 
++#include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Utils/Allocator.h>
+@@ -699,6 +700,9 @@
+     }
+     Ptrs.ExitFunctionLink = reinterpret_cast<uintptr_t>(&Arm64JITCore::ExitFunctionLink);
+     Ptrs.RDRANDFallback = reinterpret_cast<uint64_t>(RDRANDFallback);
++    for (size_t i = 0; i < ArchHelpers::Arm64::SPLIT_ATOMIC_FUNCTIONS; ++i) {
++      Ptrs.SplitAtomicFunctions[i] = ArchHelpers::Arm64::GetSplitAtomicFunction(i);
++    }
+   }
+ 
+   CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
+diff -ru a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -692,6 +692,10 @@
+   // Debug registers (X86State::DebugBreakpoints): the #DB trap of the two debug IR ops, and the data breakpoint
+   // checks every memory access emits while the thread has any (DebugWatchActive, set per compile)
+   bool DebugWatchActive {};
++  // MGT: before an atomic instruction: an address that crosses a 16-byte boundary goes to FEX's own code and on at Done
++  enum class SplitAtomicOp : uint32_t { Add = 0b0000, Clr = 0b0001, Eor = 0b0010, Set = 0b0011, Swap = 0b1000, CAS = ~0U };
++  void EmitSplitAtomicCheck(IR::OpSize Size, SplitAtomicOp Operation, ARMEmitter::Register Value, ARMEmitter::Register Expected,
++                            ARMEmitter::Register Dst, ARMEmitter::Register Addr, ARMEmitter::ForwardLabel* Done);
+   void EmitDebugTrap(ARMEmitter::Register RIP);
+   void EmitDebugWatchHit(uint8_t Bit);
+   void EmitDebugWatchCheck(ARMEmitter::Register Address, uint64_t Size, bool IsStore);
+diff -ru a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -1928,6 +1928,28 @@
+   return NumInstructionsToSkip * 4;
+ }
+ 
++// MGT: see the header. The registers of HandleAtomicMemOp are made up: 0 the address, 1 the value, 2 the result.
++template<uint32_t SizeLog2, bool IsCAS>
++static uint64_t SplitAtomic(uint64_t Addr, uint64_t Value, uint64_t OperationOrExpected, FEXCore::Core::CpuStateFrame* Frame) {
++  auto Mutex = static_cast<Context::ContextImpl*>(Frame->Thread->CTX)->GetSplitLockMutex();
++  if constexpr (IsCAS) {
++    return *DoCAS(1U << SizeLog2, Value, OperationOrExpected, Addr, Mutex);
++  } else {
++    uint64_t GPRs[3] {Addr, Value, 0};
++    const uint32_t Instr = (SizeLog2 << 30) | (1U << 16) | (static_cast<uint32_t>(OperationOrExpected) << 12) | (0U << 5) | 2U;
++    HandleAtomicMemOp(Instr, GPRs, Mutex);
++    return GPRs[2];
++  }
++}
++
++uint64_t GetSplitAtomicFunction(size_t Index) {
++  using Function = uint64_t (*)(uint64_t, uint64_t, uint64_t, FEXCore::Core::CpuStateFrame*);
++  constexpr static Function Functions[SPLIT_ATOMIC_FUNCTIONS] = {
++    SplitAtomic<1, false>, SplitAtomic<2, false>, SplitAtomic<3, false>, SplitAtomic<1, true>, SplitAtomic<2, true>, SplitAtomic<3, true>,
++  };
++  return reinterpret_cast<uint64_t>(Functions[Index]);
++}
++
+ [[nodiscard]]
+ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
+                                              uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT) {
+@@ -1943,7 +1965,7 @@
+   uint32_t DataReg = Instr & 0x1F;
+ 
+   auto CTX = static_cast<Context::ContextImpl*>(Thread->CTX);
+-  uint32_t* StrictSplitLockMutex {CTX->Config.StrictInProcessSplitLocks ? &CTX->StrictSplitLockMutex : nullptr};
++  uint32_t* StrictSplitLockMutex {CTX->GetSplitLockMutex()};
+ 
+   if (!IsJIT) [[unlikely]] {
+     if ((Instr & ArchHelpers::Arm64::CASPAL_MASK) == ArchHelpers::Arm64::CASPAL_INST) { // CASPAL
+diff -ru a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -391,6 +391,9 @@
+   uint64_t ExitFunctionLink {};
+   uint64_t MonoBackpatcherWrite {};
+   uint64_t RDRANDFallback {};
++  // MGT: locked operations across a 16-byte boundary, see ArchHelpers::Arm64::GetSplitAtomicFunction for the index
++  uint64_t SplitAtomicFunctions[6] {};
++  uint64_t SplitAtomicHandlers[6] {};
+   uint64_t ThunkCallbackRet {};
+ 
+   /**
+diff -ru a/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h b/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h
+--- a/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h
++++ b/FEXCore/include/FEXCore/Utils/ArchHelpers/Arm64.h
+@@ -34,4 +34,15 @@
+ [[nodiscard]]
+ FEX_DEFAULT_VISIBILITY std::optional<int32_t> HandleUnalignedAccess(
+   FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType, uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT = true);
++
++/**
++ * MGT: an x86 locked operation on an address that crosses a 16-byte boundary, called from the translated code instead of
++ * letting ARM's atomic instruction fault there. The same repair as HandleUnalignedAccess, always under the context's lock.
++ *
++ * The functions by index: 0 to 2 are read-modify-write (2, 4 and 8 bytes), 3 to 5 compare-and-swap (2, 4 and 8 bytes).
++ * Arguments: address, value, the operation (bits 12 to 15 of ARM's atomic memory operations) or the expected value, frame.
++ * Returns what was in memory.
++ */
++constexpr size_t SPLIT_ATOMIC_FUNCTIONS = 6;
++uint64_t GetSplitAtomicFunction(size_t Index);
+ } // namespace FEXCore::ArchHelpers::Arm64

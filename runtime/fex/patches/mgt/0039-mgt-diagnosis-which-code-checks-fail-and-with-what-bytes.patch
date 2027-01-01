@@ -1,0 +1,315 @@
+Subject: mgt: diagnosis: which code checks fail, and with what bytes
+
+A protected game's start in the mode that checks a block's bytes once, where the block starts, failed that check
+tens of thousands of times a second, while the mode that checks before every instruction saw about a hundred
+failures in all. The events file had no line for a failed check.
+
+With the diagnosis on (MGT_FEX_DIAG), now:
+- with MGT_FEX_DIAG_CHECKS=1 also: a line for each of the first 40 failed checks, and for 40 more after the 100,000th and the 1,000,000th: the entry
+  address, where the thread goes on, the range the translation's first check covers, the bytes it was made from and
+  the bytes found now (read without a fault), how long ago the translation was made, the pages' protection
+- with it, a line for each of the next 160 translations after such a group starts
+- after each line of counters, the entry addresses that failed most since the last one
+
+Nothing changes with the diagnosis off.
+---
+diff -ruN a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 22:06:52
++++ b/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 22:06:52
+@@ -898,6 +898,10 @@
+           const uint8_t* CheckBytes =
+             Thread->FrontendDecoder->CopyDecodedBytes(CheckAddress, CheckLength, DecodedSnapshot) ? DecodedSnapshot : ExistingCodePtr;
+           auto Value = FEXCore::Utils::crc32(CheckBytes, CheckLength);
++          if (CheckAddress == GuestRIP) {
++            // MGT (trial, diagnosis): what this translation's first check compares with
++            MGTDiag::NoteCheck(GuestRIP, CheckAddress, CheckLength, CheckBytes, CheckBytes == DecodedSnapshot);
++          }
+           auto CRC = WantsDiskCachePatching ?
+                        Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, CheckLength) :
+                        Thread->OpDispatcher->Constant(Value);
+@@ -1105,6 +1109,7 @@
+   // Generate IR + Meta Info
+   auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges] =
+     GenerateIR(Thread, GuestRIP, Config.GDBSymbols(), MaxInst);
++  MGTDiag::NoteTranslation(GuestRIP, StartAddr, Length, TotalInstructions);
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITInstructions, TotalInstructions);
+   if (Thread->FrontendDecoder->IsEntryWritable()) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITWritableInstructions, TotalInstructions);
+@@ -1958,6 +1963,7 @@
+ void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedJITHotInstructions, 1);
+   MGTDiag::Count(MGTDiag::Counter::CheckFailed);
++  MGTDiag::FailedCheck(GuestRIP, Frame->State.rip);
+   auto* CTX = static_cast<ContextImpl*>(Frame->Thread->CTX);
+   // Highball HB_FEX_SMC_INLINE_BLOCK_REMOVE (2026-10-30): a failed byte check on an inline page removes the failing unit's
+   // entry and the resuming block's entry (the JIT stored the resume address in State.rip), not the whole page: every
+diff -ruN a/FEXCore/include/FEXCore/Utils/MGTDiag.h b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+--- a/FEXCore/include/FEXCore/Utils/MGTDiag.h	2026-12-06 22:06:52
++++ b/FEXCore/include/FEXCore/Utils/MGTDiag.h	2026-12-06 22:22:28
+@@ -51,7 +51,7 @@
+   return Path;
+ }
+ 
+-inline constexpr uint32_t MaxEvents = 2000;
++inline constexpr uint32_t MaxEvents = 4000;
+ inline std::mutex EventLock;
+ inline std::atomic<uint32_t> EventCount {};
+ inline int EventFD = -2; // -2: not opened yet
+@@ -119,6 +119,79 @@
+ inline int64_t LastCounterLineMs {};                  // EventLock
+ inline uint32_t CounterLines {};                      // EventLock
+ 
++// Failed code checks by the entry address of the translation they belong to, since the last counter line: which
++// translations keep failing. A slot is taken by the first address that gets it; what finds no slot is only counted.
++struct FailedEntry {
++  std::atomic<uint64_t> Entry {};
++  std::atomic<uint32_t> Number {};
++};
++inline constexpr uint32_t FailedEntryNumber = 2048;
++inline FailedEntry FailedEntries[FailedEntryNumber];
++inline std::atomic<uint64_t> FailedEntriesNotKept {};
++
++inline void CountFailedEntry(uint64_t Entry) {
++  const uint32_t Start = static_cast<uint32_t>((Entry * 0x9E3779B97F4A7C15ULL) >> 53);
++  for (uint32_t n = 0; n < 8; n++) {
++    auto& Slot = FailedEntries[(Start + n) % FailedEntryNumber];
++    uint64_t Have = Slot.Entry.load(std::memory_order_relaxed);
++    if (Have == 0 && Slot.Entry.compare_exchange_strong(Have, Entry, std::memory_order_relaxed)) {
++      Have = Entry;
++    }
++    if (Have == Entry) {
++      Slot.Number.fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
++  }
++  FailedEntriesNotKept.fetch_add(1, std::memory_order_relaxed);
++}
++
++// EventLock held: one line with the entries that failed most since the last one, then the list is emptied
++inline void WriteFailedEntries() {
++  uint64_t TopEntry[8] {};
++  uint32_t TopNumber[8] {};
++  uint32_t Entries = 0;
++  uint64_t All = 0;
++  for (auto& Slot : FailedEntries) {
++    const uint64_t Entry = Slot.Entry.exchange(0, std::memory_order_relaxed);
++    const uint32_t Number = Slot.Number.exchange(0, std::memory_order_relaxed);
++    if (!Entry || !Number) {
++      continue;
++    }
++    ++Entries;
++    All += Number;
++    uint32_t Least = 0;
++    for (uint32_t i = 1; i < 8; i++) {
++      if (TopNumber[i] < TopNumber[Least]) {
++        Least = i;
++      }
++    }
++    if (Number > TopNumber[Least]) {
++      TopNumber[Least] = Number;
++      TopEntry[Least] = Entry;
++    }
++  }
++  const uint64_t NotKept = FailedEntriesNotKept.exchange(0, std::memory_order_relaxed);
++  if (!Entries && !NotKept) {
++    return;
++  }
++  fextl::string Text = fextl::fmt::format("failed checks by entry: {} entries, {} failures (+{} of entries not kept); most:", Entries, All, NotKept);
++  for (uint32_t Done = 0; Done < 8; Done++) {
++    uint32_t Most = 0;
++    for (uint32_t i = 1; i < 8; i++) {
++      if (TopNumber[i] > TopNumber[Most]) {
++        Most = i;
++      }
++    }
++    if (!TopNumber[Most]) {
++      break;
++    }
++    Text += fextl::fmt::format(" {:x} x{}", TopEntry[Most], TopNumber[Most]);
++    TopNumber[Most] = 0;
++  }
++  Text += '\n';
++  [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
++}
++
+ inline void WriteCounterLine(int64_t NowMs) {
+   std::scoped_lock Lock {EventLock};
+   if (CounterLines >= MaxCounterLines) {
+@@ -152,6 +225,7 @@
+     At(Counter::OtherFaults), At(Counter::FaultsInFEX), At(Counter::Unaligned), At(Counter::CompileExceptions),
+     At(Counter::CodeLockGivenBack), At(Counter::FetchFaults), At(Counter::DecodeFaults), At(Counter::CompilesLeftBehind), At(Counter::LongWriteWaits));
+   [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
++  WriteFailedEntries();
+ }
+ 
+ inline void Count(Counter Which, uint64_t N = 1) {
+@@ -248,5 +322,139 @@
+                            "waiting). Translations in progress:{}",
+                            ThisThreadID(), Word, Word & 0xffff, (Word >> 16) & 0x3fff,
+                            Who.empty() ? " none (a reader left without giving the lock back)" : Who));
++}
++
++// Code checks: the bytes each translation's first check was made from, kept to explain a check that fails. One slot
++// per entry address (a later translation of another entry may take it).
++struct CheckRecord {
++  uint64_t Entry {}; // 0: empty
++  uint64_t Address {};
++  int64_t AtUs {};
++  uint32_t Length {};
++  uint32_t Translations {}; // translations of this entry while it had the slot
++  bool FromDecoder {};      // the bytes as the decoder read them (else memory when the check was made)
++  uint8_t Bytes[48] {};
++};
++inline constexpr uint32_t CheckRecordNumber = 16384;
++inline CheckRecord CheckRecords[CheckRecordNumber]; // CheckRecordLock
++inline std::mutex CheckRecordLock;
++inline bool (*SafeReadFn)(uint64_t Address, void* Out, uint32_t Size) = nullptr; // false: not all of it can be read
++inline uint32_t (*PageProtectionFn)(uint64_t Address) = nullptr;                 // 0: not committed
++inline std::atomic<uint64_t> FailedCheckNumber {};
++inline std::atomic<int32_t> TranslationLinesLeft {};
++
++inline int64_t NowUs() {
++  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++inline CheckRecord& CheckRecordOf(uint64_t Entry) {
++  return CheckRecords[(Entry * 0x9E3779B97F4A7C15ULL) >> 50];
++}
++
++// The lines for single failed checks and the translations around them are written only with MGT_FEX_DIAG_CHECKS=1:
++// they take locks on a thread that is in the middle of the program's code (one start with them froze after 11 lines;
++// why is not known). The list by entry address after each counters line is always written.
++inline bool CheckLinesOn() {
++  static const bool Value = [] {
++    const char* Text = std::getenv("MGT_FEX_DIAG_CHECKS");
++    return On() && Text && Text[0] == '1';
++  }();
++  return Value;
++}
++
++// A translation's first code check was made: Length bytes at Address, compared with Bytes
++inline void NoteCheck(uint64_t Entry, uint64_t Address, uint32_t Length, const uint8_t* Bytes, bool FromDecoder) {
++  if (!CheckLinesOn()) {
++    return;
++  }
++  std::scoped_lock Lock {CheckRecordLock};
++  auto& Record = CheckRecordOf(Entry);
++  Record.Translations = Record.Entry == Entry ? Record.Translations + 1 : 1;
++  Record.Entry = Entry;
++  Record.Address = Address;
++  Record.AtUs = NowUs();
++  Record.Length = Length;
++  Record.FromDecoder = FromDecoder;
++  for (uint32_t i = 0; i < Length && i < sizeof(Record.Bytes); i++) {
++    Record.Bytes[i] = Bytes[i];
++  }
++}
++
++// The failures that get a line each, and the translations around them: the first 40, and 40 each after 100,000 and
++// after 1,000,000 (the steady state of a start that keeps failing)
++inline bool FailedCheckInWindow(uint64_t Number) {
++  return Number < 40 || (Number >= 100000 && Number < 100040) || (Number >= 1000000 && Number < 1000040);
++}
++
++inline void Hex(fextl::string& Text, const uint8_t* Bytes, uint32_t Length) {
++  for (uint32_t i = 0; i < Length; i++) {
++    Text += fextl::fmt::format("{:02x}", Bytes[i]);
++  }
++}
++
++// A code check failed: the translation entered at Entry is removed, the thread goes on at Resume
++inline void FailedCheck(uint64_t Entry, uint64_t Resume) {
++  if (!On()) {
++    return;
++  }
++  CountFailedEntry(Entry);
++  const uint64_t Number = FailedCheckNumber.fetch_add(1, std::memory_order_relaxed);
++  if (!CheckLinesOn() || !FailedCheckInWindow(Number)) {
++    return;
++  }
++  if (Number == 0 || Number == 100000 || Number == 1000000) {
++    TranslationLinesLeft.store(160, std::memory_order_relaxed);
++  }
++  CheckRecord Record;
++  {
++    std::scoped_lock Lock {CheckRecordLock};
++    Record = CheckRecordOf(Entry);
++  }
++  fextl::string Text = fextl::fmt::format("failed check {}: thread {}, entry {:x}, goes on at {:x}", Number + 1, ThisThreadID(), Entry, Resume);
++  if (Record.Entry != Entry) {
++    Text += "; no record of its check";
++    Event(Text);
++    return;
++  }
++  const uint32_t Kept = Record.Length < sizeof(Record.Bytes) ? Record.Length : sizeof(Record.Bytes);
++  Text += fextl::fmt::format("; checked {:x}+{} ({}), translation {} of this entry, made {} us ago; then ", Record.Address, Record.Length,
++                             Record.FromDecoder ? "bytes as decoded" : "bytes from memory", Record.Translations, NowUs() - Record.AtUs);
++  Hex(Text, Record.Bytes, Kept);
++  uint8_t Now[sizeof(Record.Bytes)] {};
++  if (SafeReadFn && SafeReadFn(Record.Address, Now, Kept)) {
++    Text += " now ";
++    Hex(Text, Now, Kept);
++    uint32_t First = Kept, Different = 0;
++    for (uint32_t i = 0; i < Kept; i++) {
++      if (Now[i] != Record.Bytes[i]) {
++        First = First == Kept ? i : First;
++        ++Different;
++      }
++    }
++    if (Different) {
++      Text += fextl::fmt::format(" ({} of {} bytes differ, the first at +{})", Different, Kept, First);
++    } else {
++      Text += Kept < Record.Length ? " (the same in these bytes)" : " (THE SAME)";
++    }
++  } else {
++    Text += " now not readable";
++  }
++  if (PageProtectionFn) {
++    const uint64_t Last = Record.Address + (Record.Length ? Record.Length - 1 : 0);
++    Text += fextl::fmt::format("; protection {:x}", PageProtectionFn(Record.Address));
++    if ((Last >> 12) != (Record.Address >> 12)) {
++      Text += fextl::fmt::format(", crosses into the next page: {:x}", PageProtectionFn(Last));
++    }
++  }
++  Event(Text);
++}
++
++// A translation was made (a line only around the failures that get lines)
++inline void NoteTranslation(uint64_t Entry, uint64_t Start, uint64_t Length, uint64_t Instructions) {
++  if (!On() || TranslationLinesLeft.load(std::memory_order_relaxed) <= 0) {
++    return;
++  }
++  if (TranslationLinesLeft.fetch_sub(1, std::memory_order_relaxed) > 0) {
++    Event(fextl::fmt::format("translated {:x} by thread {}: code {:x}+{}, {} instructions", Entry, ThisThreadID(), Start, Length, Instructions));
++  }
+ }
+ } // namespace FEXCore::MGTDiag
+diff -ruN a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp	2026-12-06 22:06:52
++++ b/Source/Windows/ARM64EC/Module.cpp	2026-12-06 22:06:52
+@@ -100,6 +100,7 @@
+ NTSTATUS NtContinueNative(ARM64_NT_CONTEXT* NativeContext, BOOLEAN Alert);
+ NTSTATUS NtAllocateVirtualMemoryNative(HANDLE, PVOID*, ULONG_PTR, SIZE_T*, ULONG, ULONG);
+ NTSTATUS NtProtectVirtualMemoryNative(HANDLE, PVOID*, SIZE_T*, ULONG, ULONG*);
++NTSTATUS WINAPI NtReadVirtualMemory(HANDLE, const void*, void*, SIZE_T, SIZE_T*);
+ NTSTATUS NtRaiseExceptionNative(EXCEPTION_RECORD*, ARM64_NT_CONTEXT*, BOOL);
+ static fextl::string AppConfigName {};
+ 
+@@ -982,6 +983,18 @@
+   if (FEXCore::MGTDiag::On()) {
+     FEXCore::MGTDiag::ThreadIDFn = [] { return static_cast<uint64_t>(GetCurrentThreadId()); };
+     FEXCore::MGTDiag::CodeLock.store(&CTX->GetCodeInvalidationMutex(), std::memory_order_relaxed);
++    // a failed code check's line: the bytes now (read without a fault) and the pages' protection
++    FEXCore::MGTDiag::SafeReadFn = [](uint64_t Address, void* Out, uint32_t Size) {
++      SIZE_T Got = 0;
++      return NtReadVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), Out, Size, &Got) == 0 && Got == Size;
++    };
++    FEXCore::MGTDiag::PageProtectionFn = [](uint64_t Address) -> uint32_t {
++      MEMORY_BASIC_INFORMATION Info {};
++      if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
++        return 0;
++      }
++      return Info.State == MEM_COMMIT ? Info.Protect : 0;
++    };
+     FEXCore::Utils::WritePriorityMutex::MGTLongWriteWait = &FEXCore::MGTDiag::LongWriteWait;
+   }
+   ImageTracker.emplace(*CTX, false);

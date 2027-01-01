@@ -1,0 +1,315 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: shared textures: Direct3D 11 writers and Direct3D 12 readers take turns
+
+Windows orders GPU work on a shared allocation across devices; Metal's command queues do not. With 0012 alone a
+Direct3D 12 read right after a Direct3D 11 write and Flush saw the frame before in 11 of 200 rounds
+(a test program). MetalFlight's fork met the same in a game's menu film ("the previous
+frame and magenta tiles") and added a gate (github.com/AndreaCodinLife/metalflight-mullion 5777ba1 and 0753203,
+LGPL-2.1); this follows it, with two differences: it acts only once Direct3D 12 has opened a shared texture in the
+process, so programs that share only between Direct3D 11 devices keep their speed, and it covers a flush too, not
+only copies and updates (the fork's build reads the newest colour in 4 of 200 rounds of the same test, whose writer
+clears and flushes).
+
+d3d12core: once a texture was opened (NoteSharedImport), every commit of a queue holds a gate shared; the exports
+MullionSharedWriteBegin / MullionSharedWriteEnd let a writer hold it alone after waiting, at most the given time, for
+what all queues committed. d3d11 (immediate context): CopyResource, CopySubresourceRegion1 and UpdateSubresource1 into
+a shared texture, and Flush1, take the gate and return only when their own work has completed on the GPU. Before any
+texture is opened in Direct3D 12 (so always with MULLION_SHARED_TEXTURES unset) MullionSharedWriteBegin answers FALSE
+and nothing changes. MULLION_SHARED_WRITE_GATE=0 turns the Direct3D 11 side off.
+Test: the same test's "order" line: 200 of 200 with this patch.
+
+Re-fitted 2026-12-01 to dttdrv/mullion main e43029f, onto upstream's own opening of shared textures (39f77321), which orders
+nothing. The gate starts only with MULLION_SHARED_TEXTURES=1, not with MULLION_METALVR alone.
+
+Refitted 2026-12-26 to upstream main 71baf66: context only.
+---
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 75f85c585e316daf790aee8eac8cc712e9f697cf..5b0f9dd0fae63df69e9e30fe51af4839a6a536c8 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -606,6 +606,10 @@ public:
+   void
+   STDMETHODCALLTYPE
+   Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
++    // a flush is where a writer of a shared texture hands its frame to another device: "... you must call Flush on
++    // the device that wrote before another device reads" holds on Windows because GPU work on a shared allocation is
++    // ordered there. Only once Direct3D 12 has opened a shared texture in this process (SharedWrite)
++    SharedWrite shared_write(this, nullptr, true);
+     std::lock_guard<d3d11_device_mutex> lock(mutex);
+ 
+     if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 19e9a04ec943b3aaa05edeb11c880575cd609f0d..f14b5331fa2ae4f1f58b06ee74e7b2da59d6ee45 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -48,6 +48,7 @@
+ #include "mullion_staging.hpp"
+ #include "d3d11_resource.hpp"
+ #include "mullion_texture.hpp"
++#include "util_env.hpp"
+ #include "util_flags.hpp"
+ #include "util_math.hpp"
+ #include "util_win32_compat.h"
+@@ -452,6 +453,74 @@ template <typename ContextInternalState> class MTLD3D11DeviceContextImplBase : p
+   friend class MTLD3D11ContextExt;
+ 
+   using mutex_t = ContextInternalState::device_mutex_t;
++
++protected:
++  // A write into a shared texture, or a flush, once Direct3D 12 has opened a shared texture in this process
++  // (MULLION_SHARED_TEXTURES=1; d3d12core's MullionSharedWriteBegin answers FALSE before that, and nothing here
++  // changes). Windows orders GPU work on a shared allocation across devices, Metal's queues do not: the writer waits
++  // for the Direct3D 12 work committed so far, keeps new commits out, and its own work has completed on the GPU when
++  // the call returns, so what Direct3D 12 commits next reads the new frame. Made first in a function, before its
++  // lock: it ends after the lock is gone. MULLION_SHARED_WRITE_GATE=0 turns it off. After MetalFlight's
++  // (github.com/AndreaCodinLife/metalflight-mullion 5777ba1), which waits at copies and updates only.
++  struct SharedWrite {
++    using Begin = BOOL(WINAPI *)(DWORD);
++    using End = void(WINAPI *)();
++    MTLD3D11DeviceContextImplBase *context;
++    End end = nullptr;
++    bool held = false;
++
++    static bool
++    IsSharedTexture(ID3D11Resource *resource) {
++      D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
++      D3D11_TEXTURE2D_DESC desc;
++      if (!resource)
++        return false;
++      resource->GetType(&dimension);
++      if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
++        return false;
++      static_cast<ID3D11Texture2D *>(resource)->GetDesc(&desc);
++      return (desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
++                                D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) != 0;
++    }
++
++    // destination: the texture written; none for a flush
++    SharedWrite(MTLD3D11DeviceContextImplBase *context, ID3D11Resource *destination, bool flush = false) :
++        context(context) {
++      static const bool enabled = env::getEnvVar("MULLION_SHARED_WRITE_GATE") != "0";
++      static std::atomic<Begin> begin_ = nullptr;
++      static std::atomic<End> end_ = nullptr;
++      if (!enabled || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
++        return;
++      auto begin = begin_.load(std::memory_order_acquire);
++      if (!begin) {
++        // d3d12core may come into the process later
++        HMODULE module = GetModuleHandleA("d3d12core.dll");
++        if (!module)
++          return;
++        end_.store(reinterpret_cast<End>(GetProcAddress(module, "MullionSharedWriteEnd")), std::memory_order_release);
++        begin = reinterpret_cast<Begin>(GetProcAddress(module, "MullionSharedWriteBegin"));
++        begin_.store(begin, std::memory_order_release);
++      }
++      end = end_.load(std::memory_order_acquire);
++      if (!begin || !end || (!flush && !IsSharedTexture(destination)))
++        return;
++      held = begin(2000);
++    }
++
++    ~SharedWrite() {
++      if (!held)
++        return;
++      {
++        std::lock_guard<mutex_t> lock(context->mutex);
++        context->WaitUntilGPUIdle();
++      }
++      end();
++    }
++    SharedWrite(const SharedWrite &) = delete;
++    SharedWrite &operator=(const SharedWrite &) = delete;
++  };
++
++private:
+ public:
+   HRESULT
+   STDMETHODCALLTYPE
+@@ -976,6 +1045,7 @@ public:
+   void
+   STDMETHODCALLTYPE
+   CopyResource(ID3D11Resource *pDstResource, ID3D11Resource *pSrcResource) override {
++    SharedWrite shared_write(this, pDstResource);
+     std::lock_guard<mutex_t> lock(mutex);
+     PredicatedOperation operation(this);
+     if (operation.skipped)
+@@ -1011,6 +1081,7 @@ public:
+       ID3D11Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ, ID3D11Resource *pSrcResource,
+       UINT SrcSubresource, const D3D11_BOX *pSrcBox, UINT CopyFlags
+   ) override {
++    SharedWrite shared_write(this, pDstResource);
+     std::lock_guard<mutex_t> lock(mutex);
+     PredicatedOperation operation(this);
+     if (operation.skipped)
+@@ -1099,6 +1170,7 @@ public:
+       ID3D11Resource *pDstResource, UINT DstSubresource, const D3D11_BOX *pDstBox, const void *pSrcData,
+       UINT SrcRowPitch, UINT SrcDepthPitch, UINT CopyFlags
+   ) override {
++    SharedWrite shared_write(this, pDstResource);
+     std::lock_guard<mutex_t> lock(mutex);
+     PredicatedOperation operation(this);
+     if (operation.skipped)
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index d249588a1821c962a89e1f28f1560edcce8b8ad4..f6f0981dedb99c81b181e97dd0a340725d5fba0c 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -88,6 +88,43 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
+     0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
+ };
+ 
++// Direct3D 11 writes into a shared texture that a queue here may be reading. Windows orders GPU work on a shared
++// allocation across devices; Metal's queues do not, and a read that overlaps the write, or comes before it, shows
++// the frame before or parts of both. Once a texture was opened (NoteSharedImport) every commit here holds the gate
++// shared, and a Direct3D 11 writer holds it alone: it waits for what the queues committed, writes, waits for its own
++// write and lets go (MullionSharedWriteBegin, called by d3d11's SharedWrite). After MetalFlight's gate
++// (github.com/AndreaCodinLife/metalflight-mullion 0753203).
++static SRWLOCK shared_write_gate = SRWLOCK_INIT;
++static std::atomic<bool> shared_imported = false;
++// commits of this thread that hold the gate: one thread never takes it twice, and never asks for it alone meanwhile
++static thread_local int shared_gate_depth = 0;
++
++void
++NoteSharedImport() {
++  shared_imported.store(true, std::memory_order_release);
++}
++
++struct SharedReadGate {
++  bool counted = false, held = false;
++  SharedReadGate() {
++    if (!shared_imported.load(std::memory_order_acquire))
++      return;
++    counted = true;
++    if (!shared_gate_depth++) {
++      AcquireSRWLockShared(&shared_write_gate);
++      held = true;
++    }
++  }
++  ~SharedReadGate() {
++    if (held)
++      ReleaseSRWLockShared(&shared_write_gate);
++    if (counted)
++      shared_gate_depth--;
++  }
++  SharedReadGate(const SharedReadGate &) = delete;
++  SharedReadGate &operator=(const SharedReadGate &) = delete;
++};
++
+ template <bool Metal4>
+ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory> {
+ 
+@@ -718,6 +755,27 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   }
+ 
+ public:
++  // what every queue of the process has committed so far has completed, or the time is up
++  static bool
++  WaitCommittedAll(DWORD timeout_ms) {
++    std::vector<std::shared_ptr<std::atomic<bool>>> waits;
++    {
++      std::lock_guard<mullion::mutex> lock(queues_mutex_);
++      for (auto queue : queues_) {
++        std::lock_guard<mullion::mutex> commit(queue->mutex_commit_);
++        waits.push_back(queue->retired_.Expect(queue->inflight_cmdbuf_seq_ - 1));
++      }
++    }
++    ULONGLONG deadline = GetTickCount64() + timeout_ms;
++    for (auto &reached : waits)
++      while (!reached->load(std::memory_order_acquire)) {
++        if (GetTickCount64() >= deadline)
++          return false;
++        Sleep(0);
++      }
++    return true;
++  }
++
+   static void
+   SettleAll(MTLD3D12Device *device) {
+     std::lock_guard<mullion::mutex> lock(queues_mutex_);
+@@ -1169,6 +1227,8 @@ private:
+   };
+ 
+   struct CommittingScope {
++    // before the queue's own lock: a writer that holds the gate alone reads each queue under that lock
++    SharedReadGate shared_read;
+     MTLD3D12CommandQueueImpl *queue;
+     std::lock_guard<mullion::mutex> lock;
+     InflightCommandBuffer *inflight;
+@@ -3226,4 +3286,38 @@ CreateCommandQueue(MTLD3D12Device *pDevice, const D3D12_COMMAND_QUEUE_DESC *pDes
+   return pDevice->UsesMetal4() ? create.template operator()<true>() : create.template operator()<false>();
+ };
+ 
++bool
++SharedWriteBegin(DWORD timeout_ms) {
++  // no texture opened: nothing here reads one. a thread in the middle of a commit of its own holds the gate shared
++  if (!shared_imported.load(std::memory_order_acquire) || shared_gate_depth)
++    return false;
++  AcquireSRWLockExclusive(&shared_write_gate);
++  // both kinds of queue, each with its own list
++  bool completed = MTLD3D12CommandQueueImpl<true>::WaitCommittedAll(timeout_ms);
++  completed &= MTLD3D12CommandQueueImpl<false>::WaitCommittedAll(timeout_ms);
++  if (!completed) {
++    static std::atomic<unsigned> reported = 0;
++    if (reported.fetch_add(1) < 8)
++      WARN("shared texture write: Direct3D 12 work still running after ", timeout_ms, " ms; writing anyway");
++  }
++  return true;
++}
++
++void
++SharedWriteEnd() {
++  ReleaseSRWLockExclusive(&shared_write_gate);
++}
++
+ } // namespace mullion
++
++// Called by d3d11 around a write into a shared texture and around a flush: TRUE when the gate is held, and
++// MullionSharedWriteEnd must follow on the same thread.
++extern "C" BOOL WINAPI
++MullionSharedWriteBegin(DWORD timeout_ms) {
++  return mullion::SharedWriteBegin(timeout_ms);
++}
++
++extern "C" void WINAPI
++MullionSharedWriteEnd() {
++  mullion::SharedWriteEnd();
++}
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index eb4f2a978af2da9edd337987744ba2bf2fa77e90..bad1d8747ca00c34d1eda80bbca6ec1a139b19bc 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -1413,6 +1413,9 @@ HRESULT CreateCommittedTexture(
+ 
+ // MGT: MULLION_SHARED_TEXTURES=1 opens Direct3D 11 shared textures in Direct3D 12 without the rest of MULLION_METALVR
+ bool SharedTexturesEnabled();
++// MGT: a shared texture was opened here: from then on Direct3D 11 writers and this module's queues take turns
++// (d3d12_command_queue.cpp, MullionSharedWriteBegin)
++void NoteSharedImport();
+ // the texture a shared handle names, from Direct3D 12, Direct3D 11 or another process (OpenSharedHandle): S_FALSE when
+ // the handle is not a shared texture's, for the caller to try it as a fence's
+ HRESULT OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **ppResource);
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 202561a379210400853aa792e92d82608d5acbfa..54d05e18a84d313ca36f08bd351df77162a8b0ad 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -2316,6 +2316,8 @@ OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **pp
+   HRESULT hr = texture->InitializeShared(data, handle);
+   if (FAILED(hr))
+     return hr;
++  if (SharedTexturesEnabled()) // MGT: with MULLION_METALVR alone as upstream
++    NoteSharedImport();
+   return texture->QueryInterface(riid, ppResource);
+ }
+ 
+diff --git a/src/d3d12/d3d12core.def b/src/d3d12/d3d12core.def
+index 80d3a802a9d5538f9c86d23c6c8f0f0b32c6d789..6303ace53cc2f2a630aebdc6bdf168221b5267c8 100644
+--- a/src/d3d12/d3d12core.def
++++ b/src/d3d12/d3d12core.def
+@@ -8,4 +8,6 @@ EXPORTS
+     D3D12SerializeVersionedRootSignature
+     D3D12GetInterface
+     D3D12EnableExperimentalFeatures
+-    D3D12SDKVersion DATA
+\ No newline at end of file
++    D3D12SDKVersion DATA
++    MullionSharedWriteBegin
++    MullionSharedWriteEnd

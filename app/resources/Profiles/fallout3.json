@@ -1,0 +1,39 @@
+{
+  "id": "fallout3",
+  "name": "Fallout 3",
+  "order": 21,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1454315831",
+      "catalogId": "1454315831",
+      "url": "https://www.gog.com/game/fallout_3_game_of_the_year_edition_game"
+    }
+  ],
+  "exeNames": [
+    "Fallout3.exe",
+    "FalloutLauncher.exe"
+  ],
+  "programs": [{"name": "Fallout3.exe", "role": "game"}, {"name": "FalloutLauncher.exe", "role": "starter"}],
+  "defaultDriver": "mtld3d",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "saveHints": [
+    "Documents/My Games/Fallout3"
+  ],
+  "status": "untested",
+  "note": "32-bit Direct3D 9. Uses MTLd3D. The game crashes by itself each time it quits (its loading screen's thread uses a screen that is already gone); MGT_DONOTRUN keeps Wine's crash window away, so it just closes. A crash while playing shows no window either. The GOG launcher (settings) is the second exe; the profile starts the game itself.",
+  "checkedByDefault": false,
+  "extras": [],
+  "environment": [
+    {
+      "name": "MGT_DONOTRUN",
+      "value": "winedbg"
+    }
+  ],
+  "folderNames": [
+    "Fallout 3",
+    "Fallout-3",
+    "Fallout 3 GOTY"
+  ]
+}

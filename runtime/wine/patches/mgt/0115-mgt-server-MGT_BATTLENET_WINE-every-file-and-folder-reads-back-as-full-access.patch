@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 16 Dec 2026 18:00:00 +0300
+Subject: [PATCH] mgt server: MGT_BATTLENET_WINE, every file and folder reads back as full access
+
+With MGT_BATTLENET_WINE=1 (MGT Launcher sets it for Battle.net's setup; the wineserver gets it from the setup's first
+program) every file and folder reads back as full access for SYSTEM, Administrators, Users, Interactive, its owner and
+Everyone, inherited on folders. Wine keeps no Windows permissions on files, so Battle.net's Agent never saw the ones it
+set and marked games non-playable ("Permissions check failure (2123)"). Nothing is stored and nothing is refused. Not
+Windows behaviour, so only behind the switch (Battle.net's own Wine pack patch 0004, there always on). Without the
+variable mode_to_sd is upstream's.
+---
+ server/file.c | 63 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/server/file.c b/server/file.c
+index 6748ddf..fe4fe4a 100644
+--- a/server/file.c
++++ b/server/file.c
+@@ -275,8 +275,71 @@ static struct fd *file_get_fd( struct object *obj )
+     return (struct fd *)grab_object( file->fd );
+ }
+ 
++/* MGT Launcher, with MGT_BATTLENET_WINE=1 (Battle.net's setup) only: every file and folder reads back as full access for SYSTEM,
++ * Administrators, Users, Interactive, its owner and Everyone, inherited on folders. Wine keeps no Windows permissions
++ * on files (a set only changes the Unix mode bits), and on the Mac access is decided by those bits alone, so a program
++ * that sets permissions and then checks them (Battle.net's Agent, before it marks a game playable) never sees what it
++ * set. Reading back full access tells such a program what it may do; nothing is stored and nothing is refused. */
++static const struct sid mgt_interactive_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_INTERACTIVE_RID } };
++
++static struct security_descriptor *mgt_full_access_sd( mode_t mode, const struct sid *user, const struct sid *group )
++{
++    const struct sid *sids[] = { &local_system_sid, &builtin_admins_sid, &builtin_users_sid,
++                                 &mgt_interactive_sid, user, &world_sid };
++    const unsigned int count = sizeof(sids) / sizeof(sids[0]);
++    unsigned char flags = (mode & S_IFDIR) ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0;
++    struct security_descriptor *sd;
++    size_t dacl_size = sizeof(struct acl);
++    struct ace *ace = NULL;
++    struct acl *dacl;
++    unsigned int i;
++    char *ptr;
++
++    for (i = 0; i < count; i++) dacl_size += sizeof(*ace) + sid_len( sids[i] );
++
++    sd = mem_alloc( sizeof(*sd) + sid_len( user ) + sid_len( group ) + dacl_size );
++    if (!sd) return sd;
++
++    sd->control = SE_DACL_PRESENT;
++    sd->owner_len = sid_len( user );
++    sd->group_len = sid_len( group );
++    sd->sacl_len = 0;
++    sd->dacl_len = dacl_size;
++
++    ptr = mem_append( sd + 1, user, sd->owner_len );
++    ptr = mem_append( ptr, group, sd->group_len );
++
++    dacl = (struct acl *)ptr;
++    dacl->revision = ACL_REVISION;
++    dacl->pad1     = 0;
++    dacl->size     = dacl_size;
++    dacl->count    = count;
++    dacl->pad2     = 0;
++
++    for (i = 0; i < count; i++)
++        ace = set_ace( i ? ace_next( ace ) : (struct ace *)(dacl + 1), sids[i],
++                       ACCESS_ALLOWED_ACE_TYPE, flags, FILE_ALL_ACCESS );
++
++    return sd;
++}
++
++/* MGT_BATTLENET_WINE=1: set by MGT Launcher for Battle.net's setup (the wineserver gets it from the setup's first
++ * program). */
++static int mgt_battlenet_wine(void)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *env = getenv( "MGT_BATTLENET_WINE" );
++        on = env && !strcmp( env, "1" );
++    }
++    return on;
++}
++
+ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, const struct sid *group )
+ {
++    if (mgt_battlenet_wine()) return mgt_full_access_sd( mode, user, group );
++
+     struct security_descriptor *sd;
+     unsigned char flags;
+     size_t dacl_size;

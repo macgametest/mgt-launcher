@@ -1,0 +1,54 @@
+kiln: a chain of updates starts with two full builds and has one every few dozen (MGT)
+
+After DOOM The Dark Ages Recomp (NightSightProductions, MIT), src/render/rn_rt.m: a structure the engine builds
+before its animated vertices are written holds triangles of no area, which Metal leaves out for good, so a refit of
+it cannot bring them back. Bottom-level structures only. IDM_RT_REBUILD=1 for it (off unless asked for: no gain was seen on this GPU).
+
+--- a/src/render/rn_rt.m	2026-12-20 17:12:31
++++ b/src/render/rn_rt.m	2026-12-20 17:12:31
+@@ -168,6 +168,7 @@
+     void *prev;                             // the structure the table still lists, until mtl's build is committed
+     uint64_t listed;                        // the resource id the table has for va (0: none)
+     bool built;                             // mtl holds a build (tracing an empty structure hangs the GPU)
++    uint32_t nfull, since_full;             // full builds in its chain of updates, and refits since the last one
+     uint64_t shape;                         // what mtl was built from (rt_shape): a refit needs the same
+     uint64_t need;                          // the size the structure in mtl needs (what its build asked for)
+     void *scratch; uint64_t scratch_size;   // id<MTLBuffer>, ours (the engine's scratch is not used)
+@@ -1655,6 +1656,14 @@
+     // the driver's shader conversion now drops as Windows drivers do; the guard keeps impossible vertices out of
+     // refits too. Full builds of every animated mesh every frame cost about 14 times as much GPU time.
+     static int norefit = -1; if (norefit < 0) norefit = getenv("RT_RN_RT_NOREFIT") != NULL;
++    // (After DOOM The Dark Ages Recomp's rn_rt.m, MIT): a structure the engine builds before its animated
++    // vertices are written holds triangles of no area, which Metal leaves out for good: refits of it show the mesh as
++    // scattered shards. So a chain's first two builds are full ones, and so is one in every few dozen (the tree keeps
++    // its quality). IDM_RT_REBUILD=1 for it (off unless asked for: no gain was seen on this GPU).
++    static int rebuild = -1;
++    if (rebuild < 0) { const char *v = getenv("IDM_RT_REBUILD"); rebuild = v && !strcmp(v, "1"); RN_LOG("rt: full builds in a chain of updates %s (IDM_RT_REBUILD)\n", rebuild ? "on: its first two, then one in 32 to 47" : "off"); }
++    extern bool idm_rt_full_on(void);   // (the driver's in-run comparison, IDM_GUARD_TRY)
++    static _Atomic uint64_t chain_fulls;
+     for (uint32_t i = 0; i < n; i++) {
+         RnAccel *dh = (RnAccel *)(uintptr_t)bi[i].dstAccelerationStructure, *sh = (RnAccel *)(uintptr_t)bi[i].srcAccelerationStructure;
+         if (!dh || !dh->slot) continue;
+@@ -1670,8 +1679,12 @@
+         // An update is a Metal refit of the structure at the source's address, when that holds a build of the same
+         // shape; anything else is a full build. (Read before the destination is given room: they are mostly the same.)
+         id<MTLAccelerationStructure> from = nil;
+-        if (bi[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR && !norefit && S && S->mtl && S->built && S->shape == shape)
+-            from = RN_OBJ(id<MTLAccelerationStructure>, S->mtl);
++        bool update = bi[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR && S && S->mtl && S->built;
++        uint32_t chain_full = update ? S->nfull : 0, chain_since = update ? S->since_full : 0;   // (read before D, which is mostly S, is written)
++        if (update && !norefit && S->shape == shape) {
++            if (!rebuild || !idm_rt_full_on() || top || (chain_full >= 2 && chain_since < 32 + (uint32_t)(((uintptr_t)D >> 6) & 15))) from = RN_OBJ(id<MTLAccelerationStructure>, S->mtl);
++            else { uint64_t nf = ++chain_fulls; if (!(nf & (nf - 1))) RN_LOG("rt: updates built in full so far: %llu (this one: %s)\n", (unsigned long long)nf, chain_full < 2 ? "its chain's second build" : "its chain's turn"); }
++        }
+         void *before = D->mtl;
+         // The room is what this build needs, not what the engine made the handle for (its worst case: 5.4 MB handles
+         // held builds of 0.3 MB, 430 MB of nothing in all). Ones rebuilt as they change get a quarter over, so a little
+@@ -1684,6 +1697,7 @@
+             pthread_mutex_unlock(&rt_mu); continue;
+         }
+         if (D->mtl != before && S == D) from = nil;   // (its structure was replaced by a larger one: built anew)
++        D->nfull = from ? chain_full : chain_full + 1; D->since_full = from ? chain_since + 1 : 0;
+         uint64_t need = MAX(sz.buildScratchBufferSize, sz.refitScratchBufferSize);
+         if (need > D->scratch_size || !D->scratch) {
+             if (D->scratch) { rn_defer_retire(D->scratch); scratch_bytes -= (int64_t)D->scratch_size; }

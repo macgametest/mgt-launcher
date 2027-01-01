@@ -1,0 +1,28 @@
+cryptbase: the random numbers' buffer comes from the process heap
+
+Upstream f47ba3e7 (Wine main, after 12.0-rc3), as it is. rc3 takes the buffer with malloc, so a program whose allocator
+replaces malloc and asks for random numbers at its start (mimalloc) calls it in a circle.
+
+
+diff --git a/dlls/cryptbase/cryptbase_main.c b/dlls/cryptbase/cryptbase_main.c
+index e9f663950c..37da5471bb 100644
+--- a/dlls/cryptbase/cryptbase_main.c
++++ b/dlls/cryptbase/cryptbase_main.c
+@@ -45,7 +45,7 @@ static BOOL fill_random_buffer(void)
+     ULONG len = sizeof(SYSTEM_INTERRUPT_INFORMATION) * NtCurrentTeb()->Peb->NumberOfProcessors;
+     NTSTATUS status;
+ 
+-    if (!random_buf && !(random_buf = malloc( len )))
++    if (!random_buf && !(random_buf = RtlAllocateHeap( GetProcessHeap(), 0, len )))
+     {
+         ERR( "failed to allocate %lu bytes for random buffer\n", len );
+         return FALSE;
+@@ -67,7 +67,7 @@ static void free_random_buffer(void)
+         return;
+ 
+     SecureZeroMemory( random_buf, random_len );
+-    free( random_buf );
++    RtlFreeHeap( GetProcessHeap(), 0, random_buf );
+ }
+ 
+ /******************************************************************************

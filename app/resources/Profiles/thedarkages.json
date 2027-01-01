@@ -1,0 +1,45 @@
+{
+  "id": "thedarkages",
+  "name": "DOOM: The Dark Ages",
+  "order": 4,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9PH9X0760B0T"
+    }
+  ],
+  "exeNames": [
+    "DOOMTheDarkAges.exe"
+  ],
+  "folderNames": [
+    "DOOM The Dark Ages"
+  ],
+  "defaultDriver": "kiln",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "saveHints": [
+    "Saved Games/id Software/DOOMTheDarkAges"
+  ],
+  "status": "tested",
+  "note": "Runs directly from Vulkan to Metal on MGT Kiln, with ray tracing (the game does not start without it) and DLSS. Keep Variable Rate Shading off in the game's video settings: with it on, dark areas show a grid of dots.",
+  "shortNote": "MGT Kiln, with DLSS. Keep Variable Rate Shading off.",
+  "checkedByDefault": false,
+  "argPresets": [
+    {
+      "title": "Skip intro",
+      "args": "+com_skipIntroVideo 1"
+    }
+  ],
+  "extras": [],
+  "testedResults": [
+    {
+      "backend": "kiln",
+      "result": "Tested"
+    }
+  ],
+  "releaseGraphics": [
+    "kiln"
+  ],
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true
+}

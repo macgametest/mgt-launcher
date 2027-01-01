@@ -1,0 +1,498 @@
+d3d12.volumeSlices: a UAV of some of a 3D texture's W slices is one of those, not of the whole texture: the shaders add the first slice, which the descriptor holds, and clears keep to the slices (Flight Simulator's clouds and light). Only for a program that has the option in config.cpp, with a mark of its own in the shader cache's keys.
+
+--- a/dxmt.conf
++++ b/dxmt.conf
+@@ -93,6 +93,7 @@
+ # d3d11.defuseFma = False
+ # d3d12.defuseFma = False
+ # d3d12.compilerCrashGuard = False
++# d3d12.volumeSlices = False
+ 
+ # Override the maximum feature level of created d3d11 device.
+ #
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -360,6 +360,8 @@ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_OPT_RAW_LOAD_PADDED = 1 << 18,
+   /** MGT: d3d12.compilerCrashGuard, see KeepOneConstantLoad. */
+   SM50_SHADER_FLAG_COMPILER_CRASH_GUARD = 1 << 19,
++  /** MGT: d3d12.volumeSlices: a 3D texture's UAV descriptor holds the view's first W slice and slice count. */
++  SM50_SHADER_FLAG_VOLUME_SLICES = 1 << 20,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -449,6 +449,7 @@ llvm::Error convert_dxbc_pixel_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .volumeSlices = bool(shader_flags & SM50_SHADER_FLAG_VOLUME_SLICES),
+       },
+       builder, nulldbg
+   );
+@@ -602,6 +603,7 @@ llvm::Error convert_dxbc_compute_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .volumeSlices = bool(shader_flags & SM50_SHADER_FLAG_VOLUME_SLICES),
+       },
+       builder, nulldbg
+   );
+@@ -797,6 +799,7 @@ llvm::Error convert_dxbc_vertex_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .volumeSlices = bool(shader_flags & SM50_SHADER_FLAG_VOLUME_SLICES),
+       },
+       builder, nulldbg
+   );
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -183,6 +183,7 @@ convert_dxbc_geometry_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .volumeSlices = bool(shader_flags & SM50_SHADER_FLAG_VOLUME_SLICES),
+       },
+       builder, nulldbg
+   );
+@@ -656,6 +657,7 @@ convert_dxbc_vertex_for_geometry_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .volumeSlices = bool(shader_flags & SM50_SHADER_FLAG_VOLUME_SLICES),
+       },
+       builder, nulldbg
+   );
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -330,6 +330,7 @@ convert_dxbc_vertex_hull_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .volumeSlices = bool(shader_flags & SM50_SHADER_FLAG_VOLUME_SLICES),
+       },
+       builder, nulldbg
+   );
+@@ -976,6 +977,7 @@ convert_dxbc_tesselator_domain_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .volumeSlices = bool(shader_flags & SM50_SHADER_FLAG_VOLUME_SLICES),
+       },
+       builder, nulldbg
+   );
+--- a/src/airconv/dxil_converter_mesh.cpp
++++ b/src/airconv/dxil_converter_mesh.cpp
+@@ -849,6 +849,7 @@ convert_mesh_stage(
+       {
+           .sampleNaNToZero = bool(setup.shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(setup.shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .volumeSlices = bool(setup.shader_flags & SM50_SHADER_FLAG_VOLUME_SLICES),
+       },
+       builder, nulldbg
+   );
+--- a/src/airconv/dxil_converter_rayshader.cpp
++++ b/src/airconv/dxil_converter_rayshader.cpp
+@@ -444,6 +444,7 @@ ConvertRayShader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .volumeSlices = bool(shader_flags & SM50_SHADER_FLAG_VOLUME_SLICES),
+       },
+       builder, nulldbg
+   );
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -112,12 +112,28 @@ class AIRBuilderOptions {
+ public:
+   bool sampleNaNToZero = false;
+   bool defuseFma = false;
++  bool volumeSlices = false; // MGT
+ };
+ 
+ class AIRBuilder {
+ public:
+   AIRBuilder(IRBuilderBase &ir_builder, raw_ostream &debug) : builder(ir_builder), debug(debug), options() {}
+ 
++  // MGT: a texel of a 3D texture's UAV in the texture itself. A view of some of its W slices counts from its first one;
++  // Metal has no such view, so the descriptor's metadata holds the first slice (low half) and the count (high half). A
++  // texel outside the view goes outside the texture (which has 2048 slices at most), where nothing is read or written.
++  Value *
++  CreateVolumeSliceAddress(Value *Address, Value *Metadata) {
++    if (!options.volumeSlices || !Metadata)
++      return Address;
++    auto *Slice = builder.CreateExtractElement(Address, (uint64_t)2);
++    auto *First = builder.CreateTrunc(Metadata, builder.getInt32Ty());
++    auto *Count = builder.CreateTrunc(builder.CreateLShr(Metadata, (uint64_t)32), builder.getInt32Ty());
++    auto *Inside = builder.CreateICmpULT(Slice, Count);
++    Slice = builder.CreateSelect(Inside, builder.CreateAdd(Slice, First), builder.getInt32(0x7fff));
++    return builder.CreateInsertElement(Address, Slice, (uint64_t)2);
++  }
++
+   AIRBuilder(const AIRBuilderOptions &options, IRBuilderBase &ir_builder, raw_ostream &debug) :
+       builder(ir_builder),
+       debug(debug),
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -1541,6 +1541,7 @@ Converter::operator()(const InstLoadUAVTyped &load) {
+     break;
+   case Texture::texture3d:
+     Address = LoadOperand(load.src_address, kMaskVecXYZ);
++    Address = air.CreateVolumeSliceAddress(Address, Tex->Metadata); // MGT
+     break;
+   default: // invalid type
+     return;
+@@ -1595,6 +1596,7 @@ Converter::operator()(const InstStoreUAVTyped &store) {
+     break;
+   case Texture::texture3d:
+     Address = LoadOperand(store.src_address, kMaskVecXYZ);
++    Address = air.CreateVolumeSliceAddress(Address, Tex->Metadata); // MGT
+     break;
+   default: // invalid type
+     return;
+@@ -2546,6 +2548,7 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
+       break;
+     case Texture::texture3d:
+       Address = LoadOperand(atomic.dst_address, kMaskVecXYZ);
++      Address = air.CreateVolumeSliceAddress(Address, Tex->Metadata); // MGT
+       break;
+     default:
+       return;
+@@ -2606,6 +2609,7 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
+       break;
+     case Texture::texture3d:
+       Address = LoadOperand(atomic.dst_address, kMaskVecXYZ);
++      Address = air.CreateVolumeSliceAddress(Address, Tex->Metadata); // MGT
+       break;
+     default:
+       return;
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -2395,6 +2395,8 @@ Converter::EmitTextureStore(CallInst &Call) {
+     return Address.takeError();
+ 
+   auto [Position, Slice, Unused] = *Address;
++  if (Descriptor->ResourceKindLogical == Texture::texture3d) // MGT
++    Position = air.CreateVolumeSliceAddress(Position, Descriptor->Metadata);
+   auto Texture = MakeTexture(*Descriptor);
+   auto *TyElement = GetTextureSampleType(Texture.sample_type);
+   auto *TyVec = FixedVectorType::get(TyElement, 4);
+@@ -2444,8 +2446,14 @@ Converter::EmitTextureLoad(CallInst &Call) {
+     return Address.takeError();
+ 
+   auto [Position, Slice, SampleIndex] = *Address;
++  if (Descriptor->ResourceKindLogical == Texture::texture3d && Handle->resource_class == ResourceClass::UAV) // MGT
++    Position = air.CreateVolumeSliceAddress(Position, Descriptor->Metadata);
+   auto Texture = MakeTexture(*Descriptor);
+   Value *Level = SampleIndex ? air.getInt(0) : *MipOrSampleIndex;
++  // MGT: a UAV has one mip and DXIL gives none (undef): Metal then reads whatever level a register holds. With
++  // d3d12.volumeSlices only, as it changes shaders that are already in the caches.
++  if (Handle->resource_class == ResourceClass::UAV && air.getOptions().volumeSlices)
++    Level = air.getInt(0);
+   if (SampleIndex) {
+     // Sample counts the GPU lacks are lowered when the texture is made (8x on Apple GPUs is 4x), so a sample index
+     // the game picked for the count it asked for is kept within the real one.
+@@ -3669,6 +3677,8 @@ Converter::EmitAtomicRMW(const CallInst &Call) {
+     Position = ir.CreateAdd(Position, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+     Position = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Position->getType()), Position);
+   }
++  if (Texture->ResourceKindLogical == Texture::texture3d) // MGT
++    Position = air.CreateVolumeSliceAddress(Position, Texture->Metadata);
+   if ((*NewValue)->getType()->isIntegerTy(64) && !atomic64_.native) // MGT
+     return EmitLockedAtomic(TexelWord(*Texture, Position, Slice, false), BinOp, nullptr, *NewValue);
+   if (Texture->SampleType == Texture::sample_float) { // MGT: a float exchange, which DXIL gives as one of its bits
+@@ -3783,6 +3793,8 @@ Converter::EmitAtomicCmpXchg(const CallInst &Call) {
+     Position = ir.CreateAdd(Position, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+     Position = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Position->getType()), Position);
+   }
++  if (Texture->ResourceKindLogical == Texture::texture3d) // MGT
++    Position = air.CreateVolumeSliceAddress(Position, Texture->Metadata);
+   if ((*NewValue)->getType()->isIntegerTy(64)) // MGT
+     return EmitLockedAtomic(TexelWord(*Texture, Position, Slice, false), AtomicRMWInst::Xchg, *Compare, *NewValue);
+   if (Texture->SampleType == Texture::sample_float) { // MGT: a float's compare is of its bits
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2848,6 +2848,8 @@ public:
+     }
+     case ShaderVisibleDescriptorType::UAVTexture: {
+       allocator_->clear_uav_.begin(color, Descriptor.UAVTexture.texture, Descriptor.UAVTexture.view);
++      if (Descriptor.UAVTexture.slice_count) // MGT
++        allocator_->clear_uav_.setSlices(Descriptor.UAVTexture.first_slice, Descriptor.UAVTexture.slice_count);
+       full_rect = {
+           0, 0, (LONG)Descriptor.UAVTexture.texture->width(Descriptor.UAVTexture.view),
+           (LONG)Descriptor.UAVTexture.texture->height(Descriptor.UAVTexture.view)
+@@ -2904,6 +2906,8 @@ public:
+     }
+     case ShaderVisibleDescriptorType::UAVTexture: {
+       allocator_->clear_uav_.begin(color, Descriptor.UAVTexture.texture, Descriptor.UAVTexture.view);
++      if (Descriptor.UAVTexture.slice_count) // MGT
++        allocator_->clear_uav_.setSlices(Descriptor.UAVTexture.first_slice, Descriptor.UAVTexture.slice_count);
+       full_rect = {
+           0, 0, (LONG)Descriptor.UAVTexture.texture->width(Descriptor.UAVTexture.view),
+           (LONG)Descriptor.UAVTexture.texture->height(Descriptor.UAVTexture.view)
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -228,18 +228,23 @@ public:
+   }
+ 
+   virtual HRESULT
+-  AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View) {
++  AddUnorderedAccessView(
++      UINT Index, Texture *Texture, TextureViewKey View, uint32_t FirstSlice, uint32_t SliceCount
++  ) {
+     if (Index >= descriptors_.size())
+       return E_INVALIDARG;
+     auto &cpu_storage = descriptors_[Index];
+     cpu_storage.type = ShaderVisibleDescriptorType::UAVTexture;
+     cpu_storage.UAVTexture.texture = Texture; // 
+     cpu_storage.UAVTexture.view = View;
++    cpu_storage.UAVTexture.first_slice = FirstSlice;
++    cpu_storage.UAVTexture.slice_count = SliceCount;
+     if (mapped_argument_buffer_) {
+       auto &texture_view = Texture->view(View);
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.UAVTexture.resource_id = texture_view.gpuResourceID;
+-      gpu_storage.UAVTexture.metadata = TextureMetadata(Texture->arrayLength(View), 0);
++      gpu_storage.UAVTexture.metadata = SliceCount ? (uint64_t)SliceCount << 32 | FirstSlice // MGT
++                                                   : TextureMetadata(Texture->arrayLength(View), 0);
+       // MGT: which texels these are, whatever view they are seen through (dxil_converter_atomic64.cpp)
+       gpu_storage.UAVTexture.padding[0] = (uint64_t)Texture;
+       gpu_storage.UAVTexture.padding[1] = (uint64_t)View.mip_start << 32 | (uint64_t)View.array_start;
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -115,7 +115,13 @@ struct SRVTextureCPUStorage {
+   TextureViewKey view{};
+ };
+ 
+-using UAVTextureCPUStorage = SRVTextureCPUStorage;
++struct UAVTextureCPUStorage {
++  Texture *texture = nullptr;
++  TextureViewKey view{};
++  // MGT: a 3D texture's W slices in this view (d3d12.volumeSlices); 0 slices: all of them
++  uint32_t first_slice = 0;
++  uint32_t slice_count = 0;
++};
+ 
+ struct UAVTexelBufferCPUStorage {
+   Buffer *buffer = nullptr;
+@@ -159,7 +165,9 @@ public:
+ 
+   virtual HRESULT AddConstantBufferView(UINT Index, UINT64 VA, UINT32 SizeInBytes) = 0;
+ 
+-  virtual HRESULT AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View) = 0;
++  virtual HRESULT AddUnorderedAccessView(
++      UINT Index, Texture *Texture, TextureViewKey View, uint32_t FirstSlice = 0, uint32_t SliceCount = 0 // MGT
++  ) = 0;
+ 
+   virtual HRESULT AddUnorderedAccessView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;
+ 
+--- a/src/d3d12/d3d12_shader_cache.cpp
++++ b/src/d3d12/d3d12_shader_cache.cpp
+@@ -495,6 +495,23 @@ ShaderOptions() {
+   return value;
+ }
+ 
++/**
++ * MGT: d3d12.volumeSlices. Without it a UAV of some of a 3D texture's W slices is one of the whole texture: what is
++ * meant for its first slice goes to the texture's. With it the shaders add the first slice, which the descriptor holds.
++ */
++constexpr uint32_t kVolumeSlicesRevision = 1;
++
++bool
++VolumeSlices() {
++  static const bool value = [] {
++    bool v = Config::getInstance().getOption<bool>("d3d12.volumeSlices", false);
++    if (v)
++      Logger::info("d3d12.volumeSlices: a 3D texture's UAV keeps to its W slices");
++    return v;
++  }();
++  return value;
++}
++
+ void
+ PrepareShaderOptions(SM50_SHADER_COMMON_DATA &common, ShaderOptStats &all) {
+   uint32_t options = ShaderOptions();
+@@ -525,6 +542,8 @@ PrepareShaderOptions(SM50_SHADER_COMMON_DATA &common, ShaderOptStats &all) {
+     flags |= SM50_SHADER_FLAG_DEFUSE_FMA;
+   if (CompilerCrashGuard())
+     flags |= SM50_SHADER_FLAG_COMPILER_CRASH_GUARD;
++  if (VolumeSlices())
++    flags |= SM50_SHADER_FLAG_VOLUME_SLICES;
+   common.flags = (SM50_SHADER_FLAG)flags;
+   all = {};
+   all.stats.type = SM50_SHADER_OPT_STATS;
+@@ -675,6 +694,46 @@ ReadsTypedBuffer(const D3D12_SHADER_BYTECODE &bytecode) {
+   return false;
+ }
+ 
++// MGT: whether a shader may have a 3D texture's UAV: a DXBC program that declares one, and every DXIL shader.
++static bool
++WritesTexture3D(const D3D12_SHADER_BYTECODE &bytecode) {
++  auto bytes = static_cast<const uint8_t *>(bytecode.pShaderBytecode);
++  size_t size = bytecode.BytecodeLength;
++  auto u32 = [&](size_t offset) {
++    uint32_t value;
++    memcpy(&value, bytes + offset, sizeof(value));
++    return value;
++  };
++  if (!bytes || size < 32 || memcmp(bytes, "DXBC", 4))
++    return true;
++  uint32_t chunk_count = u32(28);
++  if (chunk_count > 64 || 32 + size_t(chunk_count) * 4 > size)
++    return true;
++  for (uint32_t i = 0; i < chunk_count; i++) {
++    size_t chunk = u32(32 + i * 4);
++    if (chunk + 16 > size)
++      return true;
++    if (memcmp(bytes + chunk, "SHEX", 4) && memcmp(bytes + chunk, "SHDR", 4))
++      continue;
++    size_t program = chunk + 8, token_count = u32(program + 4);
++    if (program + token_count * 4 > size)
++      return true;
++    for (size_t at = 2; at < token_count;) {
++      uint32_t token = u32(program + at * 4), opcode = token & 0x7ff;
++      size_t length = (token >> 24) & 0x7f;
++      if (opcode == 53) // custom data holds its length in its second token
++        length = at + 1 < token_count ? u32(program + (at + 1) * 4) : 0;
++      if (!length)
++        return true;
++      if (opcode == 156 && ((token >> 11) & 0x1f) == 5)
++        return true;
++      at += length;
++    }
++    return false;
++  }
++  return true;
++}
++
+ // MGT: whether a DXBC pixel shader has a 3D texture and asks for a texture's size: every shader the converter changes for
+ // d3d12.compilerCrashGuard, and perhaps some that it doesn't. False for DXIL.
+ static bool
+@@ -752,6 +811,10 @@ HashShaderBytecode(Sha1HashState &state, const D3D12_SHADER_BYTECODE &bytecode)
+     state.update(uint32_t(0x64726775u)); // "ugrd"
+     state.update(kCompilerCrashGuardRevision);
+   }
++  if (VolumeSlices() && WritesTexture3D(bytecode)) {
++    state.update(uint32_t(0x6c6f7675u)); // "uvol"
++    state.update(kVolumeSlicesRevision);
++  }
+ }
+ 
+ WMT::Reference<WMT::Function>
+--- a/src/d3d12/d3d12_shader_cache.hpp
++++ b/src/d3d12/d3d12_shader_cache.hpp
+@@ -210,6 +210,8 @@ struct ShaderOptStats {
+ 
+ /** Sets the converter flags for ShaderOptions() in common, and chains stats (zeroed) after it. */
+ void PrepareShaderOptions(SM50_SHADER_COMMON_DATA &common, ShaderOptStats &stats);
++// MGT: d3d12.volumeSlices: shaders and clears keep to the W slices of a 3D texture's UAV. Per game, in config.cpp.
++bool VolumeSlices();
+ 
+ /** After a conversion: counts what the options did (debug builds: shaderOpt* in the stats lines), and zeroes stats. */
+ void CountShaderOptions(ShaderOptStats &stats);
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_device.hpp"
++#include "d3d12_shader_cache.hpp" // MGT: VolumeSlices
+ #include "d3d12_tiling.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "d3d12_shared.hpp"
+@@ -953,6 +954,15 @@ public:
+       view_descriptor.firstArraySlice = 0;
+       view_descriptor.arraySize = 1;
+       View = texture->createView(view_descriptor);
++      if (VolumeSlices()) { // MGT
++        uint32_t depth = std::max<uint32_t>(desc_.DepthOrArraySize >> ViewDesc.Texture3D.MipSlice, 1);
++        uint32_t first = ViewDesc.Texture3D.FirstWSlice;
++        if (first >= depth || !ViewDesc.Texture3D.WSize)
++          return Heap->AddUnorderedAccessView(Index, &ViewDesc); // no slice: nothing is read or written, not what was here
++        return Heap->AddUnorderedAccessView(
++            Index, texture.ptr(), View, first, std::min<uint32_t>(ViewDesc.Texture3D.WSize, depth - first)
++        );
++      }
+       if (ViewDesc.Texture3D.FirstWSlice > 0) {
+         ERR("3D UAV with WSlice unsupported");
+       }
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -540,12 +540,14 @@ struct DXMTClearFloatMetadata {
+   float4 value;
+   uint2 offset;
+   uint2 size;
++  uint first_slice; // MGT: of a 3D texture
+ };
+ 
+ struct DXMTClearUintMetadata {
+   uint4 value;
+   uint2 offset;
+   uint2 size;
++  uint first_slice; // MGT: of a 3D texture
+ };
+ 
+ [[kernel]] void cs_clear_texture2d_float(
+@@ -570,7 +572,7 @@ struct DXMTClearUintMetadata {
+     uint3 pos [[thread_position_in_grid]]
+ ) {
+   uint2 final_pos = meta.offset + pos.xy;
+-  tex.write(meta.value, uint3(final_pos.x, final_pos.y, pos.z));
++  tex.write(meta.value, uint3(final_pos.x, final_pos.y, meta.first_slice + pos.z));
+ }
+ 
+ [[kernel]] void cs_clear_texture2d_uint(
+@@ -595,7 +597,7 @@ struct DXMTClearUintMetadata {
+     uint3 pos [[thread_position_in_grid]]
+ ) {
+   uint2 final_pos = meta.offset + pos.xy;
+-  tex.write(meta.value, uint3(final_pos.x, final_pos.y, pos.z));
++  tex.write(meta.value, uint3(final_pos.x, final_pos.y, meta.first_slice + pos.z));
+ }
+ 
+ [[kernel]] void cs_clear_tbuffer_float(
+--- a/src/dxmt/dxmt_command_clear.hpp
++++ b/src/dxmt/dxmt_command_clear.hpp
+@@ -125,6 +125,13 @@ public:
+     );
+   }
+ 
++  // MGT: only these W slices of the 3D texture given to begin()
++  void
++  setSlices(uint32_t first, uint32_t count) {
++    meta_temp_.first_slice = first;
++    dispatch_depth_ = count;
++  }
++
+   void
+   begin(const std::array<float, 4> &color, Buffer *buffer, BufferViewKey view) {
+ 
+@@ -225,6 +232,7 @@ public:
+     clearing_buffer_ = nullptr;
+     clearing_view_ = 0;
+     dispatch_depth_ = 1;
++    meta_temp_.first_slice = 0;
+     invalid_target_ = false;
+   };
+ 
+@@ -356,6 +364,8 @@ private:
+     };
+     uint32_t offset[2];
+     uint32_t size[2];
++    uint32_t first_slice = 0; // MGT: of a 3D texture
++    uint32_t padding[3] = {};
+   };
+   DXMTClearMetadata meta_temp_;
+ };
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -64,6 +64,7 @@ namespace dxmt {
+     /** MGT: Microsoft Flight Simulator (2020) */
+     { R"(\\FlightSimulator\.exe$)", {{
+       { "d3d12.compilerCrashGuard",   "True" },
++      { "d3d12.volumeSlices",         "True" },
+     }} },
+     /** Helldivers 2 */
+     { R"(\\helldivers2\.exe$)", {{

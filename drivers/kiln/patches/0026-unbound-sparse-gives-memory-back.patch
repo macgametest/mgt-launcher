@@ -1,0 +1,62 @@
+kiln: a put-off sparse buffer with nothing bound gives its memory back (MGT)
+
+After DOOM The Dark Ages Recomp (NightSightProductions, MIT), src/render/rn_resource.m: a sparse buffer backed whole
+(the ray tracing shader binding table, 512 MB, made at every level load of the Great Circle) held its memory until it
+was destroyed, also when the engine had unbound every page. Now its memory is released when no page is bound, and made
+again at its next bind. Only buffers whose address the engine holds as the renderer's own (resolved where used).
+IDM_SPARSE_KEEP=1: kept as before. Logs when such a buffer is destroyed.
+
+--- a/src/render/rn_objects.h	2026-12-21 15:15:49
++++ b/src/render/rn_objects.h	2026-12-21 15:15:49
+@@ -27,6 +27,7 @@
+     uint64_t fake;          // a sparse buffer whose Metal buffer is put off: the address the engine was given for it (rn_addr_real)
+     struct RnOwnSparse *own; // a sparse buffer whose pages we map ourselves, where the engine has bound something (rn_resource.m)
+     bool unres;             // a sparse buffer backed whole that the engine has bound nothing into yet: not resident (free)
++    uint8_t *wpages; uint32_t nwbound;   // a put-off sparse buffer's pages the engine has bound (its memory goes when none is)
+     bool sparse_api;        // made with VK_BUFFER_CREATE_SPARSE_BINDING_BIT: its memory comes in 64 KB pages (MGT)
+     bool placed;            // bound into a heap memory, its Metal buffer placed there: noted at bind, as Vulkan lets the
+                             // engine free the memory before it destroys the buffer (mem then names freed memory)
+--- a/src/render/rn_resource.m	2026-12-21 15:15:49
++++ b/src/render/rn_resource.m	2026-12-21 15:15:49
+@@ -255,6 +255,9 @@
+ void rn_wr_place(uint32_t kind, void *obj, void *heap, uint64_t addr, uint64_t off, uint64_t size, uint64_t who);   // rn_rt.m
+ void rn_wr_unplace(void *obj);
+ void I_vulkan_1_dll_vkDestroyBuffer(CPU *c) { RnBuffer *b = PTR(A1);
++    if (b && b->sparse_api && !b->sparse && !b->own) { static int said; if (said++ < 40)   // so a log shows whether the engine lets them go
++        RN_LOG("sparse(whole): the %llu MB buffer destroyed (%s)\n", (unsigned long long)(b->size >> 20), b->unres ? "it held no memory" : "its memory goes with it"); }
++    if (b) { free(b->wpages); b->wpages = NULL; }
+     rn_wr_unplace(b);
+     if (b && b->fake) { pthread_mutex_lock(&sparse_mu); fakes[(b->fake - RN_FAKE_BASE) >> 40] = NULL; pthread_mutex_unlock(&sparse_mu); }
+     if (b && b->placed && b->mtl) rn_mem_placed_buf -= b->size;   // (never through b->mem: it may be freed already)
+@@ -354,6 +357,31 @@
+                                moved ? " MOVED (memory was mapped elsewhere)" : "", rebound ? " REBOUND (range had other memory)" : ""); }
+                     if ((nb + nun) % 500 == 0) RN_LOG("sparse(whole): %llu binds (%.1f MB, %llu of shared/mapped memory), %llu unbinds, %llu moved, %llu rebound; %u ranges live\n",
+                         (unsigned long long)nb, bytes / 1048576.0, (unsigned long long)nshared, (unsigned long long)nun, (unsigned long long)nmoved, (unsigned long long)nrebound, nl);
++                    pthread_mutex_unlock(&sparse_mu);
++                }
++                if (b && b->fake && !b->sparse && !b->own && !getenv("IDM_SPARSE_KEEP")) {
++                    // The Great Circle makes a new 512 MB shader binding table at every level load and
++                    // binds 1 MB of it; the last one it only unbinds. On Windows an unbound sparse buffer is address space;
++                    // backed whole here it held 512 MB a load. When the engine has nothing bound in such a buffer, its
++                    // memory is released, as Vulkan lets unbound pages lose their contents; the next bind makes it again.
++                    // Only buffers whose address the engine holds as ours (b->fake: resolved where it is used), so no
++                    // address it holds changes. IDM_SPARSE_KEEP=1: kept, as before.
++                    uint64_t pages = (b->size + RN_SPARSE_PAGE - 1) / RN_SPARSE_PAGE, p0 = mb[k].resourceOffset / RN_SPARSE_PAGE,
++                             p1 = (mb[k].resourceOffset + mb[k].size + RN_SPARSE_PAGE - 1) / RN_SPARSE_PAGE;
++                    pthread_mutex_lock(&sparse_mu);
++                    if (!b->wpages) b->wpages = calloc(pages, 1);
++                    for (uint64_t p = p0; b->wpages && p < p1 && p < pages; p++) {
++                        if (m && !b->wpages[p]) { b->wpages[p] = 1; b->nwbound++; }
++                        else if (!m && b->wpages[p]) { b->wpages[p] = 0; b->nwbound--; }
++                    }
++                    if (!m && b->wpages && !b->nwbound && b->mtl && !b->unres && !b->mem) {
++                        id<MTLBuffer> old_mtl = RN_OBJ(id<MTLBuffer>, b->mtl);
++                        rn_mem_own_buf -= old_mtl.length;
++                        rn_bda_forget(b->mtl);
++                        if (rn_m4) rn_defer_retire(b->mtl); else { rn_resident(b->mtl, false); RN_RELEASE(b->mtl); }
++                        b->mtl = NULL; b->unres = true;
++                        static int said; if (said++ < 40) RN_LOG("sparse(whole): the %llu MB buffer has nothing bound now: its memory released (made again at its next bind; IDM_SPARSE_KEEP=1: kept)\n", (unsigned long long)(b->size >> 20));
++                    }
+                     pthread_mutex_unlock(&sparse_mu);
+                 }
+                 if (!b || !b->sparse || !q) continue;   // backed whole: nothing to do

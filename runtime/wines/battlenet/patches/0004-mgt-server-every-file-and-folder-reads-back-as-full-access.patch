@@ -1,0 +1,102 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: server: every file and folder reads back as full access.
+
+Battle.net's Wine only. Wine keeps no Windows permissions on files: a set only changes the Unix mode bits, and on
+the Mac access is decided by those bits alone. Battle.net's Agent sets permissions on every file of an install
+(Administrators, Users, SYSTEM), reads them back, and marks the game non-playable when it does not see what it set
+("Permissions check failure (2123)"); the game's button then turns into Update. Reading back full access for SYSTEM,
+Administrators, Users, Interactive, the owner and Everyone (inherited on folders) tells such a program what it may
+do. Nothing is stored and nothing is refused; sets work as before.
+
+--- a/server/file.c
++++ b/server/file.c
+@@ -275,22 +275,27 @@
+     return (struct fd *)grab_object( file->fd );
+ }
+ 
++/* MGT Launcher, in Battle.net's Wine only: every file and folder reads back as full access for SYSTEM,
++ * Administrators, Users, Interactive, its owner and Everyone, inherited on folders. Wine keeps no Windows permissions
++ * on files (a set only changes the Unix mode bits), and on the Mac access is decided by those bits alone, so a program
++ * that sets permissions and then checks them (Battle.net's Agent, before it marks a game playable) never sees what it
++ * set. Reading back full access tells such a program what it may do; nothing is stored and nothing is refused. */
++static const struct sid mgt_interactive_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_INTERACTIVE_RID } };
++
+ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, const struct sid *group )
+ {
++    const struct sid *sids[] = { &local_system_sid, &builtin_admins_sid, &builtin_users_sid,
++                                 &mgt_interactive_sid, user, &world_sid };
++    const unsigned int count = sizeof(sids) / sizeof(sids[0]);
++    unsigned char flags = (mode & S_IFDIR) ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0;
+     struct security_descriptor *sd;
+-    unsigned char flags;
+-    size_t dacl_size;
+-    struct ace *ace;
++    size_t dacl_size = sizeof(struct acl);
++    struct ace *ace = NULL;
+     struct acl *dacl;
++    unsigned int i;
+     char *ptr;
+ 
+-    dacl_size = sizeof(*dacl) + sizeof(*ace) + sid_len( &local_system_sid );
+-    if (mode & S_IRWXU) dacl_size += sizeof(*ace) + sid_len( user );
+-    if ((!(mode & S_IRUSR) && (mode & (S_IRGRP|S_IROTH))) ||
+-        (!(mode & S_IWUSR) && (mode & (S_IWGRP|S_IWOTH))) ||
+-        (!(mode & S_IXUSR) && (mode & (S_IXGRP|S_IXOTH))))
+-        dacl_size += sizeof(*ace) + sid_len( user );
+-    if (mode & S_IRWXO) dacl_size += sizeof(*ace) + sid_len( &world_sid );
++    for (i = 0; i < count; i++) dacl_size += sizeof(*ace) + sid_len( sids[i] );
+ 
+     sd = mem_alloc( sizeof(*sd) + sid_len( user ) + sid_len( group ) + dacl_size );
+     if (!sd) return sd;
+@@ -308,47 +313,12 @@
+     dacl->revision = ACL_REVISION;
+     dacl->pad1     = 0;
+     dacl->size     = dacl_size;
+-    dacl->count    = 1;
++    dacl->count    = count;
+     dacl->pad2     = 0;
+-    if (mode & S_IRWXU) dacl->count++;
+-    if ((!(mode & S_IRUSR) && (mode & (S_IRGRP|S_IROTH))) ||
+-        (!(mode & S_IWUSR) && (mode & (S_IWGRP|S_IWOTH))) ||
+-        (!(mode & S_IXUSR) && (mode & (S_IXGRP|S_IXOTH))))
+-        dacl->count++;
+-    if (mode & S_IRWXO) dacl->count++;
+ 
+-    flags = (mode & S_IFDIR) ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0;
+-
+-    /* always give FILE_ALL_ACCESS for Local System */
+-    ace = set_ace( (struct ace *)(dacl + 1), &local_system_sid,
+-                   ACCESS_ALLOWED_ACE_TYPE, flags, FILE_ALL_ACCESS );
+-
+-    if (mode & S_IRWXU)
+-    {
+-        /* appropriate access rights for the user */
+-        ace = set_ace( ace_next( ace ), user, ACCESS_ALLOWED_ACE_TYPE, flags, WRITE_DAC | WRITE_OWNER );
+-        if (mode & S_IRUSR) ace->mask |= FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+-        if (mode & S_IWUSR) ace->mask |= FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD;
+-    }
+-    if ((!(mode & S_IRUSR) && (mode & (S_IRGRP|S_IROTH))) ||
+-        (!(mode & S_IWUSR) && (mode & (S_IWGRP|S_IWOTH))) ||
+-        (!(mode & S_IXUSR) && (mode & (S_IXGRP|S_IXOTH))))
+-    {
+-        /* deny just in case the user is a member of the group */
+-        ace = set_ace( ace_next( ace ), user, ACCESS_DENIED_ACE_TYPE, flags, 0 );
+-        if (!(mode & S_IRUSR) && (mode & (S_IRGRP|S_IROTH)))
+-            ace->mask |= FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+-        if (!(mode & S_IWUSR) && (mode & (S_IWGRP|S_IWOTH)))
+-            ace->mask |= FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD;
+-        ace->mask &= ~STANDARD_RIGHTS_ALL; /* never deny standard rights */
+-    }
+-    if (mode & S_IRWXO)
+-    {
+-        /* appropriate access rights for Everyone */
+-        ace = set_ace( ace_next( ace ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, flags, 0 );
+-        if (mode & S_IROTH) ace->mask |= FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+-        if (mode & S_IWOTH) ace->mask |= FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD;
+-    }
++    for (i = 0; i < count; i++)
++        ace = set_ace( i ? ace_next( ace ) : (struct ace *)(dacl + 1), sids[i],
++                       ACCESS_ALLOWED_ACE_TYPE, flags, FILE_ALL_ACCESS );
+ 
+     return sd;
+ }

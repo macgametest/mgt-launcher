@@ -1,0 +1,81 @@
+--- a/src/render/rn_rt.m
++++ b/src/render/rn_rt.m
+@@ -1827,6 +1827,10 @@
+         id<MTLBuffer> inst = RN_OBJ(id<MTLBuffer>, D->inst);
+         D->inst_n = cnt; D->usage = (uint32_t)usage_of(bi[i].flags);
+         pthread_mutex_unlock(&rt_mu);
++        { static int on = -1, said; if (on < 0) on = getenv("IDM_RT_SETS") != NULL;   // (MGT) debugging
++          if (on && said++ < 12) { const uint32_t *v = src && src.storageMode != MTLStorageModePrivate ? (const uint32_t *)((const uint8_t *)src.contents + off) : NULL;
++              RN_LOG("rt: top level build into 0x%llx: %u instances, mode %d, flags 0x%x, records %s", (unsigned long long)dh->va, cnt, (int)bi[i].mode, bi[i].flags, v ? "" : "not readable here\n");
++              for (uint32_t k = 0; v && k < MIN(cnt, 4u); k++, v += 16) RN_LOG("rt:    {mask %02x custom %u flags %02x offset %u ref 0x%x%08x}\n", v[12] >> 24, v[12] & 0xffffff, v[13] >> 24, v[13] & 0xffffff, v[15], v[14]); } }
+         if (!cnt) continue;
+         if (!ce) {
+             ce = rt_pre;
+@@ -2060,6 +2064,31 @@
+ //   buffer 1   RtCtx: the table regions, the launch size
+ //   buffer 2   the pipeline's groups: {closest hit, any hit, general} module indices
+ uint64_t rn_rt_set(void *enc, const RnShaderInfo *si, uint32_t s, RnSet *set);   // rn_draw.m
++bool rn_accel_built(void *accel) {
++    pthread_mutex_lock(&rt_mu);
++    RnAccel *a = accel; bool b = a && a->slot && a->slot->mtl && a->slot->built;
++    pthread_mutex_unlock(&rt_mu);
++    return b;
++}
++// (MGT) a top-level structure without instances, built once: every ray misses in it
++uint64_t rn_rt_empty_tlas(void) {
++    static uint64_t rid; static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        MTLInstanceAccelerationStructureDescriptor *d = [MTLInstanceAccelerationStructureDescriptor descriptor];
++        d.instanceDescriptorBuffer = [dev() newBufferWithLength:256 options:MTLResourceStorageModeShared]; d.instanceCount = 0;
++        d.instancedAccelerationStructures = @[];
++        MTLAccelerationStructureSizes sz = [dev() accelerationStructureSizesWithDescriptor:d];
++        id<MTLAccelerationStructure> as = [dev() newAccelerationStructureWithSize:MAX(sz.accelerationStructureSize, 256)];
++        id<MTLBuffer> scratch = [dev() newBufferWithLength:MAX(sz.buildScratchBufferSize, 256) options:MTLResourceStorageModePrivate];
++        id<MTLCommandBuffer> cb = [[dev() newCommandQueue] commandBuffer];
++        id<MTLAccelerationStructureCommandEncoder> e = [cb accelerationStructureCommandEncoder];
++        [e buildAccelerationStructure:as descriptor:d scratchBuffer:scratch scratchBufferOffset:0];
++        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++        RN_LOG("rt: an empty structure stands in for those not built yet (%s)\n", cb.error ? cb.error.localizedDescription.UTF8String : "built");
++        if (!cb.error) { void *m = RN_RETAIN(as); rn_resident(m, true); rn_resident_commit(); rid = rid_of(m); }
++    });
++    return rid;
++}
+ typedef struct RtCtx { uint64_t raygen, miss, miss_stride, hit, hit_stride; uint32_t size_x, size_y, size_z, ngroup; uint64_t stats, cap;
+                        uint64_t inst[2]; uint32_t ninst[2]; } RtCtx;   // (MGT) the bound top-level structures' converted instances   // rt.metal's
+ // ---------------- the capture's trace (RT_RN_RT_CAPTURE=1) ----------------
+@@ -2183,7 +2212,7 @@
+     }
+     // every acceleration structure in the bound sets has to hold a build: tracing an empty one hangs the GPU
+     pthread_mutex_lock(&rt_mu);
+-    bool ready = true;
++    bool ready = true; uint32_t unbuilt = 0;
+     RtSlot *tlas = NULL;   // (the capture's: the first bound top-level structure)
+     RtSlot *tops[2] = {NULL, NULL}; uint64_t top_at[2] = {0, 0}; uint32_t top_n[2] = {0, 0}; bool more = false;   // (MGT: RtCtx.inst)
+     for (uint32_t s = 0; s < 8 && ready; s++) {
+@@ -2192,6 +2221,9 @@
+             if (set->slot[k].type != VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) continue;
+             RnAccel *a = set->slot[k].obj;
+             ready = a && a->slot && a->slot->mtl && a->slot->built;
++            // (MGT) one not built, or a slot never written, beside one that is: the set gets an empty structure there
++            // (rn_rt_empty_tlas; Kitten Space Agency binds an array of which it uses one, and one no shader reads)
++            if (!ready) { unbuilt++; ready = true; continue; }
+             if (ready && !tlas && a->slot->inst) tlas = a->slot;
+             if (ready && a->slot->inst && a->slot != tops[0] && a->slot != tops[1]) {
+                 int t = !tops[0] ? 0 : !tops[1] ? 1 : -1;
+@@ -2200,6 +2232,16 @@
+             }
+         }
+     }
++    if (unbuilt && !tlas) ready = false;
++    { static uint32_t nt; static int on = -1; if (on < 0) on = getenv("IDM_RT_SETS") != NULL;   // (MGT) debugging: what a trace is given
++      if (on && (nt++ < 6 || nt % 997 < 4)) for (uint32_t s = 0; s < 8; s++) { RnSet *set = cmd->rt_sets[s];
++          for (uint32_t k = 0; set && k < set->nslot; k++) { if (set->slot[k].type != VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) continue;
++              RnAccel *A = set->slot[k].obj; RtSlot *S = A ? A->slot : NULL;
++              RN_LOG("rt: trace %u: set %u slot %u: accel %p type %d va 0x%llx, structure %p built %d, instances %u\n", nt, s, k, (void *)A, A ? (int)A->type : -1,
++                     A ? (unsigned long long)A->va : 0ull, S ? S->mtl : NULL, S ? S->built : 0, S ? S->inst_n : 0); } }
++          if (on && (nt < 8 || nt % 997 < 4)) { const uint32_t *u = inst_stat().contents;
++              RN_LOG("rt: trace %u: instances so far: %u resolved, %u not (%u named none, %u hidden, the last reference 0x%x%08x, number %u of %u, table of %u), %llu builds, %llu top level, %llu refits\n",
++                     nt, u[0], u[1], u[4], u[9], u[6], u[5], u[7], u[8], u[10], (unsigned long long)builds, (unsigned long long)tlas_builds, (unsigned long long)refits); } }
+     pthread_mutex_unlock(&rt_mu);
+     if (ready && (more || !tops[0])) {
+         static int said; if (said++ < 2) RN_LOG("rt: a trace with %s: hit group offsets over 255 may wrap there\n",

@@ -1,0 +1,33 @@
+{
+  "id": "far-cry-6",
+  "name": "Far Cry 6",
+  "order": 46,
+  "stores": [],
+  "launcherGames": [
+    "ubisoft-connect/5266"
+  ],
+  "exeNames": [
+    "FarCry6.exe"
+  ],
+  "folderNames": [
+    "Far Cry 6"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-amd",
+  "nvidiaDLSS": false,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, from Ubisoft Connect: install it there and start it from Ubisoft Connect's tab. It needs FEX: on CrossArchitecture it does not run. FEX_STRICTINPROCESSSPLITLOCKS keeps it from crashing while it loads; leave it on. The game has no DLSS; its upscaler is AMD's FSR.",
+  "shortNote": "Direct3D 12, through Ubisoft Connect. Needs FEX.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "FEX_STRICTINPROCESSSPLITLOCKS",
+      "value": "1"
+    }
+  ]
+}

@@ -1,0 +1,445 @@
+General fixes, written again from our Mullion patches 0002, 0003, 0004, 0007, 0008, 0011, 0014 and 0024.
+
+diff -ruN a/src/d3d12/d3d12.cpp b/src/d3d12/d3d12.cpp
+--- a/src/d3d12/d3d12.cpp	2026-12-22 13:51:26
++++ b/src/d3d12/d3d12.cpp	2026-12-22 13:51:35
+@@ -39,6 +39,9 @@
+   if (MinimumFeatureLevel < D3D_FEATURE_LEVEL_11_0)
+     return E_INVALIDARG;
+ 
++  // MGT: as on Windows, D3D12Core.dll is loaded once there is a device (src/d3d12core)
++  static const HMODULE core [[maybe_unused]] = LoadLibraryW(L"d3d12core.dll");
++
+   HRESULT hr;
+ 
+   if (!pAdapter) {
+diff -ruN a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+--- a/src/d3d12/d3d12_command_queue.cpp	2026-12-22 13:51:26
++++ b/src/d3d12/d3d12_command_queue.cpp	2026-12-22 13:51:35
+@@ -28,6 +28,7 @@
+ #include "d3d12_pageable.hpp"
+ #include "dxgi_interfaces.h"
+ #include "log/log.hpp"
++#include "util_hotpatch.h"
+ #include "util_env.hpp"
+ #include "wsi_platform.hpp"
+ #include <atomic>
+@@ -2218,6 +2219,8 @@
+     return CopyMove::Move;
+   }
+ 
++  // MGT: a patchable x64 entry, as the swap chain's Present has: overlays hook these two too (Rockstar's Social Club)
++  DXMT_HOTPATCHABLE
+   void STDMETHODCALLTYPE
+   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
+     debug_hitch::NoteExecute();
+@@ -4024,6 +4027,7 @@
+ 
+   void STDMETHODCALLTYPE EndEvent() {};
+ 
++  DXMT_HOTPATCHABLE
+   HRESULT STDMETHODCALLTYPE
+   Signal(ID3D12Fence *pFence, UINT64 Value) {
+     auto fence = static_cast<MTLD3D12Fence *>(pFence)->fence;
+diff -ruN a/src/d3d12core/d3d12core.def b/src/d3d12core/d3d12core.def
+--- a/src/d3d12core/d3d12core.def	1970-01-01 02:00:00
++++ b/src/d3d12core/d3d12core.def	2026-12-22 13:51:35
+@@ -0,0 +1,4 @@
++LIBRARY d3d12core.dll
++EXPORTS
++    D3D12SDKVersion DATA
++    D3D12GetInterface = d3d12.D3D12GetInterface
+diff -ruN a/src/d3d12core/main.c b/src/d3d12core/main.c
+--- a/src/d3d12core/main.c	1970-01-01 02:00:00
++++ b/src/d3d12core/main.c	2026-12-22 13:51:35
+@@ -0,0 +1,14 @@
++/* MGT: the D3D12Core.dll a Direct3D 12 program finds loaded. Direct3D 12 itself is in d3d12.dll; this module exports the
++ * Agility SDK version, which programs built with that SDK read from it and want at least as high as their own
++ * (GTA V Enhanced: 611). 619, as D3DMetal's. LGPL-2.1-or-later. */
++#include <windef.h>
++#include <winbase.h>
++
++__declspec(dllexport) UINT D3D12SDKVersion = 619;
++
++BOOL WINAPI
++DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
++  if (reason == DLL_PROCESS_ATTACH)
++    DisableThreadLibraryCalls(instance);
++  return TRUE;
++}
+diff -ruN a/src/d3d12core/meson.build b/src/d3d12core/meson.build
+--- a/src/d3d12core/meson.build	1970-01-01 02:00:00
++++ b/src/d3d12core/meson.build	2026-12-22 13:51:35
+@@ -0,0 +1,16 @@
++d3d12core_dll = shared_library('d3d12core', ['main.c'],
++  name_prefix         : '',
++  install             : true,
++  install_dir         : windows_native_install_dir,
++  vs_module_defs      : 'd3d12core.def',
++)
++
++if wine_builtin_dll
++custom_target('postprocess_libd3d12core',
++  input : d3d12core_dll,
++  output: 'd3d12core.dll.postproc',
++  command : [ winebuild, '--builtin', '@INPUT@' ],
++  depends : d3d12core_dll,
++  build_by_default : true
++)
++endif
+diff -ruN a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+--- a/src/dxgi/dxgi_adapter.cpp	2026-12-22 13:51:26
++++ b/src/dxgi/dxgi_adapter.cpp	2026-12-22 13:51:35
+@@ -8,6 +8,7 @@
+ #include "config/config.hpp"
+ #include "util_string.hpp"
+ #include "util_adapter_luid.hpp"
++#include "mgt_identity.hpp"
+ #include "log/log.hpp"
+ #include "wsi_monitor.hpp"
+ #include "dxgi_interfaces.h"
+@@ -147,6 +148,16 @@
+     return hr;
+   }
+ 
++  // MGT: the card the whole Windows setup shows (MGT_GPU_IDENTITY), unless the program's own settings show another one
++  // or NVIDIA's functions are on and it is not NVIDIA's
++  const mgt::GpuIdentity *Card() const {
++    auto &card = mgt::gpuIdentity();
++    if (!card.fits(options_.customVendorId, options_.customDeviceId, options_.customDeviceDesc) ||
++        (g_extension_enabled == VendorExtension::Nvidia && card.vendor != 0x10DE))
++      return nullptr;
++    return &card;
++  }
++
+   HRESULT STDMETHODCALLTYPE GetDesc3(DXGI_ADAPTER_DESC3 *pDesc) final {
+     if (pDesc == nullptr)
+       return E_INVALIDARG;
+@@ -185,6 +196,16 @@
+ 
+     pDesc->SubSysId = 0;
+     pDesc->Revision = 0;
++    if (auto card = Card()) {
++      std::memset(pDesc->Description, 0, sizeof(pDesc->Description));
++      str::transcodeString(
++          pDesc->Description, sizeof(pDesc->Description) / sizeof(pDesc->Description[0]) - 1, card->name.c_str(),
++          card->name.size());
++      pDesc->VendorId = card->vendor;
++      pDesc->DeviceId = card->device;
++      pDesc->SubSysId = card->subsystem;
++      pDesc->Revision = card->revision;
++    }
+     pDesc->DedicatedVideoMemory = LocalVideoMemory();
+     pDesc->DedicatedSystemMemory = 0;
+     pDesc->SharedSystemMemory = 0;
+@@ -220,8 +241,13 @@
+ 
+     // We can't really reconstruct the version numbers
+     // returned by Windows drivers from Metal
+-    if (SUCCEEDED(hr) && umd_version)
+-      umd_version->QuadPart = ~0ull;
++    // MGT: but a version a program can take for one (GTA V Enhanced stops at 65535.65535...): the card's, else as Mullion's
++    if (SUCCEEDED(hr) && umd_version) {
++      auto card = Card();
++      bool nvidia = options_.customVendorId == 0x10DE || g_extension_enabled == VendorExtension::Nvidia;
++      umd_version->HighPart = card ? card->versionHigh() : 0x00230000u;
++      umd_version->LowPart = card ? card->versionLow() : nvidia ? 0x0013270fu : 0xffffffffu;
++    }
+ 
+     if (FAILED(hr)) {
+       Logger::err("DXGI: CheckInterfaceSupport: Unsupported interface");
+diff -ruN a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+--- a/src/dxgi/dxgi_factory.cpp	2026-12-22 13:51:26
++++ b/src/dxgi/dxgi_factory.cpp	2026-12-22 13:51:35
+@@ -8,13 +8,16 @@
+ #include "util_string.hpp"
+ #include "wsi_window.hpp"
+ #include "Metal.hpp"
++#include "thread.hpp"
++#include <mutex>
++#include <unordered_map>
+ 
+ namespace dxmt {
+ 
+ Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,
+                                    IDXGIFactory2 *pFactory, Config &config);
+ 
+-class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory6> {
++class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory7> {
+ 
+ public:
+   MTLDXGIFactory(UINT Flags) : flags_(Flags) {};
+@@ -30,7 +33,8 @@
+         riid == __uuidof(IDXGIFactory) || riid == __uuidof(IDXGIFactory1) ||
+         riid == __uuidof(IDXGIFactory2) || riid == __uuidof(IDXGIFactory2) ||
+         riid == __uuidof(IDXGIFactory3) || riid == __uuidof(IDXGIFactory4) ||
+-        riid == __uuidof(IDXGIFactory5) || riid == __uuidof(IDXGIFactory6)) {
++        riid == __uuidof(IDXGIFactory5) || riid == __uuidof(IDXGIFactory6) ||
++        riid == __uuidof(IDXGIFactory7)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -318,7 +322,28 @@
+     return adapter->QueryInterface(riid, ppvAdapter);
+   };
+ 
++  // MGT: IDXGIFactory7 (Windows 10 1809). The adapter list never changes here, so a registered event is kept with its
++  // cookie and never signaled. Programs ask for the interface as a sign of a Windows recent enough for the DirectX 12
++  // Agility SDK (GTA V Enhanced stops without it).
++  HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE hEvent, DWORD *pdwCookie) final {
++    if (!hEvent || !pdwCookie)
++      return DXGI_ERROR_INVALID_CALL;
++    std::lock_guard lock(adapters_changed_mutex_);
++    *pdwCookie = ++adapters_changed_cookie_;
++    adapters_changed_.emplace(*pdwCookie, hEvent);
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE UnregisterAdaptersChangedEvent(DWORD dwCookie) final {
++    std::lock_guard lock(adapters_changed_mutex_);
++    adapters_changed_.erase(dwCookie);
++    return S_OK;
++  }
++
+ private:
++  inline static dxmt::mutex adapters_changed_mutex_;
++  inline static std::unordered_map<DWORD, HANDLE> adapters_changed_;
++  inline static DWORD adapters_changed_cookie_ = 0;
+   UINT flags_;
+ 
+   HWND associated_window_ = nullptr;
+diff -ruN a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+--- a/src/dxmt/dxmt_buffer.cpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_buffer.cpp	2026-12-22 13:51:35
+@@ -21,6 +21,7 @@
+ #include "log/log.hpp"
+ #include <algorithm>
+ #include "thread.hpp"
++#include "util_env.hpp"
+ #include "util_likely.hpp"
+ #include "util_math.hpp"
+ #include "wsi_platform.hpp"
+@@ -180,10 +181,16 @@
+   return BufferViewKey(i, std::nullopt);;
+ }
+ 
++bool
++MapMemoryWriteCombined() {
++  static const bool wanted = env::getEnvVar("DXMT_WRITE_COMBINED") == "1";
++  return wanted;
++}
++
+ Rc<BufferAllocation>
+ Buffer::allocate(Flags<BufferAllocationFlag> flags) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+-  if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(BufferAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(BufferAllocationFlag::CpuInvisible)) {
+@@ -202,7 +209,7 @@
+ Rc<BufferAllocation>
+ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+-  if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(BufferAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(BufferAllocationFlag::CpuInvisible)) {
+diff -ruN a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+--- a/src/dxmt/dxmt_buffer.hpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_buffer.hpp	2026-12-22 13:51:35
+@@ -29,6 +29,11 @@
+ 
+ namespace dxmt {
+ 
++// MGT: whether memory a program maps and writes itself (CpuWriteCombined) is asked of Metal as write-combined. Not by
++// default: x86 code translated by FEX stores through ordered instructions (STLUR), and one such store into
++// write-combined memory takes about 130 ns where it takes 0.5 ns into ordinary memory. DXMT_WRITE_COMBINED=1 asks for it.
++bool MapMemoryWriteCombined();
++
+ enum class BufferAllocationFlag : uint32_t {
+   GpuReadonly = 0,
+   NoTracking = 0,
+diff -ruN a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+--- a/src/dxmt/dxmt_context.cpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_context.cpp	2026-12-22 13:51:35
+@@ -1299,8 +1299,10 @@
+       auto render = reinterpret_cast<RenderEncoderData *>(latter);
+       auto clear = reinterpret_cast<ClearEncoderData *>(former);
+ 
++      // MGT: not `break`, which leaves the loop and goes on as if both were Clear passes, reading the Render pass as
++      // a Clear pass (its fields there hold numbers, such as a clear colour, used as a texture pointer)
+       if (render->render_target_array_length != clear->array_length)
+-        break;
++        return hasDataDependency(latter, former) ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;
+ 
+       if (clear->clear_dsv) {
+         if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
+@@ -1343,7 +1345,7 @@
+           return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+         }
+       }
+-      break;
++      return hasDataDependency(latter, former) ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;
+     }
+     if (latter->type == EncoderType::Clear && former->type == EncoderType::Render) {
+       auto render = reinterpret_cast<RenderEncoderData *>(former);
+diff -ruN a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+--- a/src/dxmt/dxmt_texture.cpp	2026-12-22 13:51:26
++++ b/src/dxmt/dxmt_texture.cpp	2026-12-22 13:51:35
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dxmt_texture.hpp"
++#include "dxmt_buffer.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_residency.hpp"
+ #include "log/log.hpp"
+@@ -199,7 +200,7 @@
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   WMTTextureInfo info = info_; // copy
+   info.mach_port = 0;
+-  if (flags.test(TextureAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(TextureAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(TextureAllocationFlag::CpuInvisible)) {
+@@ -229,7 +230,7 @@
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   WMTTextureInfo info = info_; // copy
+   info.mach_port = 0;
+-  if (flags.test(TextureAllocationFlag::CpuWriteCombined)) {
++  if (flags.test(TextureAllocationFlag::CpuWriteCombined) && MapMemoryWriteCombined()) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+   }
+   if (flags.test(TextureAllocationFlag::CpuInvisible)) {
+diff -ruN a/src/meson.build b/src/meson.build
+--- a/src/meson.build	2026-12-22 13:51:26
++++ b/src/meson.build	2026-12-22 13:51:35
+@@ -16,6 +16,7 @@
+ subdir('d3d12')
+ subdir('ffxapi')
+ subdir('slapi')
++subdir('d3d12core')
+ endif
+ 
+ if get_option('enable_nvapi')
+diff -ruN a/src/nvapi/nvapi.cpp b/src/nvapi/nvapi.cpp
+--- a/src/nvapi/nvapi.cpp	2026-12-22 13:51:26
++++ b/src/nvapi/nvapi.cpp	2026-12-22 13:51:35
+@@ -5,6 +5,7 @@
+ #include "../dxgi/dxgi_interfaces.h"
+ #include "com/com_pointer.hpp"
+ #include "util_adapter_luid.hpp"
++#include "mgt_identity.hpp"
+ #include "log/log.hpp"
+ #include "nvapi_lite_common.h"
+ #include "util_string.hpp"
+@@ -656,7 +657,10 @@
+ 
+ NVAPI_INTERFACE
+ NvAPI_GPU_GetFullName(NvPhysicalGpuHandle hPhysicalGpu, NvAPI_ShortString szName) {
++  // MGT: DXGI's card, so a game that compares the two sees one
+   std::string adapter_str = "NVIDIA GeForce RTX 4090";
++  if (auto &card = mgt::gpuIdentity(); card.valid && card.vendor == 0x10DE && card.name.size() < sizeof(NvAPI_ShortString))
++    adapter_str = card.name;
+ 
+   if (!szName)
+     return NVAPI_INVALID_ARGUMENT;
+diff -ruN a/src/nvngx/nvngx.cpp b/src/nvngx/nvngx.cpp
+--- a/src/nvngx/nvngx.cpp	2026-12-22 13:51:26
++++ b/src/nvngx/nvngx.cpp	2026-12-22 13:51:35
+@@ -198,6 +198,8 @@
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_AllocateParameters(NVNGXParameter **out_params) {
++  if (!out_params) // MGT: a game may ask so and go by the failure (DEATHLOOP)
++    return NVNGX_RESULT_INVALID_PARAMETER;
+   *out_params = new ParametersImpl();
+   return NVNGX_RESULT_OK;
+ }
+@@ -278,6 +280,8 @@
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_GetCapabilityParameters(NVNGXParameter **out_params) {
++  if (!out_params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
+   auto out_parameters = new ParametersImpl();
+ 
+   out_parameters->Set("SuperSampling.Available", 1u);
+diff -ruN a/src/util/mgt_identity.hpp b/src/util/mgt_identity.hpp
+--- a/src/util/mgt_identity.hpp	1970-01-01 02:00:00
++++ b/src/util/mgt_identity.hpp	2026-12-22 13:51:35
+@@ -0,0 +1,71 @@
++#pragma once
++
++// MGT: the graphics card every place of the Windows setup shows. MGT_GPU_IDENTITY is this program's own; without it
++// the session's counts, which Wine's device list shows too. The format is in Wine's dlls/win32u/sysparams.c:
++// 1|vendor|device|subsystem|revision|version|date|Direct3D 9 driver file|provider|name, or "none" for the Mac's GPU.
++// Only what is reported follows it: features, memory and shader caches stay those of the real GPU.
++
++#include <windows.h>
++#include <cstdio>
++#include <cstring>
++#include <string>
++
++namespace mgt {
++
++struct GpuIdentity {
++  bool valid = false;
++  unsigned int vendor = 0, device = 0, subsystem = 0, revision = 0;
++  unsigned int version[4] = {};
++  std::string name;
++
++  // whether the program's own settings (below zero or empty: not set) show this card or leave it open
++  bool fits(int vendor_id, int device_id, const std::string &description) const {
++    return valid && (vendor_id < 0 || unsigned(vendor_id) == vendor) &&
++           (device_id < 0 || unsigned(device_id) == device) && (description.empty() || description == name);
++  }
++
++  long versionHigh() const { return long((version[0] << 16) | version[1]); }
++  unsigned long versionLow() const { return (version[2] << 16) | version[3]; }
++};
++
++constexpr const char *kDisplayKey = "System\\CurrentControlSet\\Control\\MGT\\Display";
++
++inline const GpuIdentity &gpuIdentity() {
++  static const GpuIdentity identity = [] {
++    GpuIdentity id;
++    char text[512] = {}, file[64], provider[64], name[128];
++    unsigned int year, month, day;
++    int end = 0;
++    DWORD size = GetEnvironmentVariableA("MGT_GPU_IDENTITY", text, sizeof(text));
++    if (!size || size >= sizeof(text)) {
++      size = sizeof(text);
++      if (RegGetValueA(HKEY_LOCAL_MACHINE, kDisplayKey, "Identity", RRF_RT_REG_SZ, nullptr, text, &size))
++        return id;
++    }
++    if (std::sscanf(text, "1|%4x|%4x|%8x|%2x|%u.%u.%u.%u|%4u-%2u-%2u|%63[^|]|%63[^|]|%127[^|]%n", &id.vendor,
++                    &id.device, &id.subsystem, &id.revision, &id.version[0], &id.version[1], &id.version[2],
++                    &id.version[3], &year, &month, &day, file, provider, name, &end) != 14 ||
++        !end || text[end])
++      return id;
++    for (auto part : id.version)
++      if (part > 0xffff)
++        return id;
++    id.name = name;
++    id.valid = id.vendor && id.device;
++    return id;
++  }();
++  return identity;
++}
++
++// the LUID Wine's device list has in this session, for when Wine cannot be asked for it
++inline bool sessionLuid(LUID &luid) {
++  LUID value = {};
++  DWORD size = sizeof(value);
++  if (RegGetValueA(HKEY_LOCAL_MACHINE, kDisplayKey, "Luid0", RRF_RT_REG_BINARY, nullptr, &value, &size) ||
++      size != sizeof(value))
++    return false;
++  luid = value;
++  return true;
++}
++
++} // namespace mgt

@@ -1,0 +1,87 @@
+Subject: base/0022-ARM64EC-GuestProtection-the-page-protection-a-progra.patch
+
+base/0022-ARM64EC-GuestProtection-the-page-protection-a-progra.patch
+reworked: only GuestProtection here; the other exports beside it (x87 state, MXCSR, debug registers) come with their own patches
+---
+diff --git a/Source/Windows/ARM64EC/BTInterface.h b/Source/Windows/ARM64EC/BTInterface.h
+index 97c480c0be1ad950bd4b54a541660295b75a970b..66fac895b50cc198e22aa8ad490423ffb39d8788 100644
+--- a/Source/Windows/ARM64EC/BTInterface.h
++++ b/Source/Windows/ARM64EC/BTInterface.h
+@@ -27,4 +27,5 @@ void STDMETHODCALLTYPE GetX87State(XMM_SAVE_AREA32* FltSave);
+ void STDMETHODCALLTYPE KeepX64DebugRegisters(CONTEXT* Context);
+ BOOL STDMETHODCALLTYPE GetX64Mxcsr(UINT32* Mxcsr);
+ BOOL STDMETHODCALLTYPE SetX64Mxcsr(UINT32 Mxcsr);
++ULONG STDMETHODCALLTYPE GuestProtection(void* Address, ULONG Prot);
+ }
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index a509dbaa31e706b3b4199c1bbef5a2467b778fe6..5a9d2f26751119388a41fd63af05397d79e4e2aa 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1448,6 +1448,18 @@ void GetX87State(XMM_SAVE_AREA32* FltSave) {
+   }
+ }
+ 
++// Not part of the Windows emulator interface. The protection a program set on the page at Address, given the one the
++// page has (Prot), for ntdll's NtProtectVirtualMemory (the old protection it returns) and NtQueryVirtualMemory: FEX
++// makes the program's read-write-execute pages that hold translated code read-execute, so that a write faults into its
++// SMC tracking, and a program must not see that step. A program that saved a page's protection, changed it and
++// restored what it saved got read-execute back from FEX and faulted on its own next write (smcprot.exe, 2026-10-18).
++ULONG GuestProtection(void* Address, ULONG Prot) {
++  if (!InvalidationTracker) {
++    return Prot;
++  }
++  return InvalidationTracker->GuestProtection(reinterpret_cast<uint64_t>(Address), Prot);
++}
++
+ void UpdateProcessorInformation(SYSTEM_CPU_INFORMATION* Info) {
+   CPUFeatures->UpdateInformation(Info);
+ }
+diff --git a/Source/Windows/ARM64EC/libarm64ecfex.def b/Source/Windows/ARM64EC/libarm64ecfex.def
+index e5ff9df1bd8152692dfefe816b8030825e9ebd9d..c1dd31756434c4a4ad84a6074a2dd6d520694218 100644
+--- a/Source/Windows/ARM64EC/libarm64ecfex.def
++++ b/Source/Windows/ARM64EC/libarm64ecfex.def
+@@ -25,3 +25,4 @@ EXPORTS
+   KeepX64DebugRegisters
+   GetX64Mxcsr
+   SetX64Mxcsr
++  GuestProtection
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 6286eba187df03ec3b788eca3cb2cfe8bd40b500..a7b5a6a7cb19463b3107ef59b8bdd10cb74fce6c 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -508,6 +508,19 @@ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t S
+   return ProtectRWXIntervalsInternal(Address, Size, true);
+ }
+ 
++ULONG InvalidationTracker::GuestProtection(uint64_t Address, ULONG Prot) {
++  std::shared_lock Lock(IntervalsLock, std::try_to_lock);
++  if (!Lock.owns_lock() || SMCDetectionDisabled || !RWXIntervals.Query(Address).Enclosed) {
++    return Prot;
++  }
++  // The modifiers (PAGE_GUARD, PAGE_NOCACHE, PAGE_WRITECOMBINE) stay as they are
++  constexpr ULONG Modifiers = PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE;
++  if ((Prot & ~Modifiers) == GetTrapProt(Address)) {
++    return GetUntrapProt(Address) | (Prot & Modifiers);
++  }
++  return Prot;
++}
++
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+   std::shared_lock Lock(IntervalsLock);
+   const auto XResult = XIntervals.Query(Address);
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 2a0f1f58336dcb9b12a4688bee503e5890297c63..e995d4af2a708f7a74f9075bb64eade6aafad30e 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -49,6 +49,11 @@ public:
+ 
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
+ 
++  // The protection the program set at Address, given the one the page has: FEX's write trap on a read-write-execute
++  // page (read-execute, or read-only for a DEP-promoted one) reads back as the program's own protection. Never blocks
++  // (ntdll calls it while the program queries memory, maybe while this tracker's lock is held elsewhere).
++  ULONG GuestProtection(uint64_t Address, ULONG Prot);
++
+ private:
+   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+   void DisableSMCDetection();

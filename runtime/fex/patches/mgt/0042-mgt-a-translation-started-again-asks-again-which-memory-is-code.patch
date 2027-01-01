@@ -1,0 +1,26 @@
+Subject: mgt: a translation started again asks again which memory is code
+
+A translation that is started again because its read of code raised an exception (a guard page after the block's
+first instruction) is to end its block before that address. The decoder only learned of the address when it asked
+which memory is code, and it keeps the last answer until some code is thrown away: with no such event in between, the
+second try read the page again, and that exception went to the program with the emulator's own state.
+
+The second try now forgets the remembered answer first.
+
+---
+diff -ruN a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 23:03:27
++++ b/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 23:03:27
+@@ -1207,6 +1207,12 @@
+       Token = ++Thread->MGTCodeLockSeq;
+     }
+     Thread->MGTCodeLockToken = Token;
++    // A translation started again after its read of code raised an exception (MGTDecodeEnd) must ask again which
++    // memory is code: the answer the decoder remembers from the first try still covers that address, and it is only
++    // forgotten when some code is thrown away.
++    if (Thread->MGTDecodeEnd) {
++      Thread->FrontendDecoder->ResetExecutableRangeCache();
++    }
+     Thread->MGTCompileRIP = RIP;
+     Thread->MGTCompileSlot = FEXCore::MGTDiag::EnterCompile(RIP);
+   }

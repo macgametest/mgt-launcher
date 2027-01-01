@@ -1,0 +1,64 @@
+Subject: 64-bit mode: FS and GS selectors read as on Windows
+
+MOV r, FS/GS gave a constant zero in 64-bit mode and PUSH FS/GS pushed the segment's base. Both now give the
+selector the thread has, as hardware does. A new ARM64EC thread starts with the values of a 64-bit Windows thread
+(CS 0x33, SS/DS/ES/GS 0x2b, FS 0x53) instead of CS 0x30 and zeros; a thread context already set the same values.
+A program that reads its selectors (mov eax, gs; push cs) can compare them with what Windows gives. The bases in use
+are not touched.
+---
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -385,11 +385,12 @@ void OpDispatchBuilder::PUSHSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
+     case FEXCore::X86Tables::DecodeFlags::FLAG_DS_PREFIX:
+       Src = _LoadContextGPR(SrcSize, offsetof(FEXCore::Core::CPUState, ds_cached));
+       break;
++    // PUSH FS/GS pushes the selector, in 64-bit mode too (the base, which was pushed here, is not the selector)
+     case FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX:
+-      Src = _LoadContextGPR(SrcSize, offsetof(FEXCore::Core::CPUState, fs_cached));
++      Src = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, fs_idx));
+       break;
+     case FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX:
+-      Src = _LoadContextGPR(SrcSize, offsetof(FEXCore::Core::CPUState, gs_cached));
++      Src = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, gs_idx));
+       break;
+     default: FEX_UNREACHABLE;
+     }
+@@ -1358,19 +1359,12 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
+       break;
+     case FEXCore::X86State::REG_RBP: // GS
+     case FEXCore::X86State::REG_R13: // GS
+-      if (Is64BitMode) {
+-        Segment = Constant(0);
+-      } else {
+-        Segment = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, gs_idx));
+-      }
++      // In 64-bit mode too: the selector the thread has (0x2b on Windows), not a constant zero
++      Segment = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, gs_idx));
+       break;
+     case FEXCore::X86State::REG_RSP: // FS
+     case FEXCore::X86State::REG_R12: // FS
+-      if (Is64BitMode) {
+-        Segment = Constant(0);
+-      } else {
+-        Segment = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, fs_idx));
+-      }
++      Segment = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, fs_idx));
+       break;
+     default: UnimplementedOp(Op); return;
+     }
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1586,8 +1586,12 @@ NTSTATUS ThreadInit() {
+   // TODO: LDTs are currently unsupported, mirror them to GDT.
+   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &NewSegments[0];
+ 
+-  Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
++  // The selectors a 64-bit Windows thread starts with: a program that reads them (mov r, gs) sees these on hardware,
++  // and gets them from every thread context. Only this first state had zeros (and CS without its privilege bits).
++  Frame->State.cs_idx = (FEXCore::Core::CPUState::DEFAULT_USER_CS << 3) | 3;
+   Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
++  Frame->State.ss_idx = Frame->State.ds_idx = Frame->State.es_idx = Frame->State.gs_idx = 0x2b;
++  Frame->State.fs_idx = 0x53;
+ 
+   FEX::Windows::CallRetStack::InitializeThread(Thread);
+   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);

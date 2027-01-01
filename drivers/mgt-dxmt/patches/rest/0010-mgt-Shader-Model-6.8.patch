@@ -1,0 +1,3244 @@
+Shader Model 6.8: waves, quads, 64-bit atomics, barriers, sampling, values of a mesh draw.
+
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -227,6 +227,10 @@
+   // Alloy: Direct3D 12 stream output from a vertex shader (SM50_SHADER_STREAM_OUTPUT12_DATA)
+   SM50_SHADER_STREAM_OUTPUT12 = 32,
+   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
++  /** MGT: a list as SM50_SHADER_VARYING_MASKS_DATA has it, for a mesh shader: the columns of its register that the
++   * pixel shader has each of its inputs in. DXC packs a mesh shader's vertex and primitive outputs apart and the pixel
++   * shader's inputs together, so the same value can be in other columns there. */
++  SM50_SHADER_MESH_VARYING_COLUMNS = 64,
+ };
+ 
+ struct SM50_SHADER_COMPILATION_ARGUMENT_DATA {
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -290,8 +290,11 @@
+                             : Texture::MemoryAccess::access_read;
+     auto [Handle, Metadata] =
+         GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, UAV.range.lower_bound, DescriptorOffset);
+-    return TextureDescirptor{Handle,       Metadata,  UAV.global_coherent, ResourceKind, ResourceKindLogical,
+-                             MemoryAccess, SampleType};
++    return TextureDescirptor{
++        Handle,       Metadata,   UAV.global_coherent,
++        ResourceKind, ResourceKindLogical, MemoryAccess,
++        SampleType,   DescriptorFields(Builder, HeapPointer, Index, UAV.range.lower_bound, DescriptorOffset)
++    };
+   }
+ 
+   virtual llvm::Optional<BufferDescriptor>
+@@ -353,9 +356,46 @@
+     auto Descriptor = Kinds;
+     Descriptor.ResourceHandle = Handle;
+     Descriptor.Metadata = Metadata;
++    Descriptor.Fields = DescriptorFields(Builder, HeapPointer, Index, 0, 0);
+     return Descriptor;
+   }
+ 
++  // MGT: the four qwords of a descriptor of a resource
++  llvm::Value *
++  DescriptorFields(
++      llvm::air::AIRBuilder &AIR, llvm::Value *IntPtr, llvm::Value *Index, RangeId RangeId, uint32_t DescriptorOffset
++  ) {
++    auto &B = AIR.builder;
++    auto *I64 = llvm::Type::getInt64Ty(AIR.getContext());
++    auto *Number = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
++    return B.CreateGEP(I64, B.CreatePointerCast(IntPtr, I64->getPointerTo(2)), {B.CreateMul(Number, AIR.getInt(4))});
++  }
++
++  llvm::Optional<CounterDescriptor>
++  GetHeapCounter(llvm::air::AIRBuilder &Builder, llvm::Value *Index) override {
++    if (~RootSignatureArgumentIndex == 0 || ~HeapResourcesArgIndex == 0)
++      return {};
++    auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, HeapResourcesArgIndex);
++    return CounterDescriptor{GetUAVCounterDescriptor(Builder, HeapPointer, Index, 0, 0)};
++  }
++
++  uint32_t NumStaticSamplers = 0;
++
++  // The table's address follows the static samplers (MTLD3D12RootSignature::EncodedStaticSamplers).
++  llvm::Value *
++  GetAtomicLocks(llvm::air::AIRBuilder &Builder) override {
++    if (~StaticSamplerArgumentIndex == 0)
++      return nullptr;
++    auto &B = Builder.builder;
++    auto *I64 = llvm::Type::getInt64Ty(Builder.getContext());
++    auto *Samplers =
++        StaticSamplers ? StaticSamplers : B.GetInsertBlock()->getParent()->getArg(StaticSamplerArgumentIndex);
++    auto *Address = B.CreateLoad(
++        I64, B.CreateConstGEP1_32(I64, B.CreatePointerCast(Samplers, I64->getPointerTo(2)), NumStaticSamplers * 4)
++    );
++    return B.CreateIntToPtr(Address, Builder.getIntTy()->getPointerTo(1));
++  }
++
+   virtual llvm::Optional<BufferDescriptor>
+   GetHeapBuffer(llvm::air::AIRBuilder &Builder, llvm::Value *Index, uint32_t StructureStride, bool GlobalCoherent) {
+     if (~RootSignatureArgumentIndex == 0 || ~HeapResourcesArgIndex == 0)
+@@ -695,7 +735,8 @@
+       .arg_name = "rootsig",
+   });
+ 
+-  if (root_sig.NumStaticSamplers == 0)
++  binding_map->NumStaticSamplers = root_sig.NumStaticSamplers;
++  if (root_sig.NumStaticSamplers == 0 && !shader_info->use_atomic_locks && !ray)
+     return binding_map;
+ 
+   for (unsigned i = 0; i < root_sig.NumStaticSamplers; i++) {
+@@ -792,6 +833,15 @@
+   llvm::Optional<SamplerDescriptor>
+   GetHeapSampler(llvm::air::AIRBuilder &Builder, llvm::Value *Index) override {
+     return First([&](BindingMap &map) { return map.GetHeapSampler(Builder, Index); });
++  }
++  llvm::Optional<CounterDescriptor>
++  GetHeapCounter(llvm::air::AIRBuilder &Builder, llvm::Value *Index) override {
++    return First([&](BindingMap &map) { return map.GetHeapCounter(Builder, Index); });
++  }
++  llvm::Value *
++  GetAtomicLocks(llvm::air::AIRBuilder &Builder) override {
++    // the global root signature's, which every dispatch has
++    return maps[1] ? maps[1]->GetAtomicLocks(Builder) : nullptr;
+   }
+ };
+ 
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -108,6 +108,7 @@
+   bool no_control_point_phase_passthrough = false;
+   bool output_control_point_read = false;
+   bool use_msad = false;
++  bool use_atomic_locks = false; // MGT: dxil_converter_atomic64.cpp
+   bool use_samplepos = false;
+   std::vector<PhaseInfo> phases;
+   uint32_t pull_mode_reg_mask = 0;
+@@ -144,6 +145,7 @@
+ struct interpolant_descriptor {
+   uint32_t arg_index;
+   bool perspective;
++  bool half = false; // MGT
+ };
+ 
+ /**
+@@ -169,6 +171,7 @@
+   uint32_t clip_index = 0;
+   uint32_t slot = 0;
+   air::MSLScalerOrVectorType type = air::msl_float4;
++  std::string user; // MGT: a user attribute's name
+ };
+ 
+ /** What a DirectX 12 mesh or amplification shader declares (DXIL MSState / ASState and its signatures). */
+@@ -529,6 +532,21 @@
+ // MGT: looks in `first`, then in `second`; either may be null
+ std::unique_ptr<BindingMap>
+ combine_bindings(std::unique_ptr<BindingMap> first, std::unique_ptr<BindingMap> second);
++
++/**
++ * MGT: where a write past a buffer's end goes. Reads past the end go to null, whose page Metal gives every shader and
++ * which reads as 0, but writes to that page are not dropped (seen on an M5 Pro): after one to null, reads past the end
++ * gave what it wrote. This is another part of the page, that no read reaches (they add at most a structure's 2048
++ * bytes to null).
++ */
++inline llvm::Constant *
++out_of_range_write(llvm::Type *pointer) {
++  if (pointer->getPointerAddressSpace() != 1)
++    return llvm::Constant::getNullValue(pointer);
++  return llvm::ConstantExpr::getIntToPtr(
++      llvm::ConstantInt::get(llvm::Type::getInt64Ty(pointer->getContext()), 8192), pointer
++  );
++}
+ 
+ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version);
+ 
+--- /dev/null
++++ b/src/airconv/dxil_atomic64.hpp
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include "dxil_metadata.hpp"
++#include "llvm/ADT/ArrayRef.h"
++#include "llvm/IR/Instructions.h"
++#include <optional>
++#include <vector>
++
++namespace dxmt::dxil {
++
++/** MGT: how a shader does its 64-bit atomics (dxil_converter_atomic64.cpp). */
++struct Atomic64Use {
++  bool native = false; // those on resources are all unsigned min or max with the old value unused
++  bool locks = false;  // some need the device's table of locks
++  // those on resources, or on groupshared memory, are all this op, on buffers, with the old value unused
++  std::optional<llvm::AtomicRMWInst::BinOp> split_buffers, split_shared;
++};
++
++Atomic64Use
++scan_atomic64(llvm::ArrayRef<const llvm::Function *> Functions, const std::vector<Resource> &Resources);
++
++} // namespace dxmt::dxil
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -8,6 +8,7 @@
+ #include "llvm/Support/raw_ostream.h"
+ 
+ #include "airconv_error.hpp"
++#include "dxil_atomic64.hpp"
+ #include "nt/dxil_constants.hpp"
+ #include "nt/dxil_converter_base.hpp"
+ 
+@@ -535,6 +536,8 @@
+         shader->signature_handlers.push_back([=, user = *user, reg = reg + row,
+                                               interpolation = *interpolation](SignatureContext &ctx) {
+           bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << i)) && interpolation != air::Interpolation::flat;
++          auto *vector = std::get_if<air::MSLVector>(&*msl_type); // MGT
++          bool half = vector && std::holds_alternative<air::MSLHalf>(vector->scaler);
+           // Alloy shaderopt 0x40: the vertex shader of this pipeline packed the same list (the caller made it from
+           // this shader's input signature). Anything that doesn't fit fails the compile; the caller then compiles
+           // both shaders without the list.
+@@ -577,7 +580,8 @@
+             ctx.resource.interpolant_map[reg] = interpolant_descriptor{
+                 arg, (interpolation == air::Interpolation::sample_perspective ||
+                       interpolation == air::Interpolation::center_perspective ||
+-                      interpolation == air::Interpolation::centroid_perspective)
++                      interpolation == air::Interpolation::centroid_perspective),
++                half
+             };
+             uint32_t sampleidx_at = ~0u;
+             switch (interpolation) {
+@@ -589,7 +593,7 @@
+               break;
+             }
+             ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
+-              return io.InitializeInterpolatedInput(arg, reg, mask, interpolation, sampleidx_at);
++              return io.InitializeInterpolatedInput(arg, reg, mask, interpolation, sampleidx_at, half);
+             });
+           } else {
+             ctx.prologue.Add([=](IOHelper &io) -> llvm::Error { return io.InitializeInput(arg, reg, mask); });
+@@ -1125,6 +1129,15 @@
+       // shader->input_control_point_count = property.ds_state.input_control_point_count; // not used
+       break;
+     }
++    case EntryPropertyTag::WaveSize:
++    case EntryPropertyTag::RangedWaveSize:
++      // MGT: a wave is a SIMD group, which has 32 lanes on every Apple GPU
++      if (property.wave_size.least > 32 || property.wave_size.most < 32)
++        return unsupported(
++            "dxil: a shader for waves of " + std::to_string(property.wave_size.least) + " to " +
++            std::to_string(property.wave_size.most) + " lanes (they have 32)"
++        );
++      break;
+     default:
+       break;
+     }
+@@ -1191,6 +1204,8 @@
+     }
+   }
+ 
++  shader_info.use_atomic_locks = scan_atomic64(functions, entry.resources).locks; // MGT
++
+   // clang-format off
+   for (auto func : functions) { for (auto &bb : *func) {
+     for (auto &inst : bb) {
+@@ -1274,6 +1289,9 @@
+         break;
+       case kOpSampleCmp:
+       case kOpSampleCmpLevelZero:
++      case kOpSampleCmpLevel: // MGT: these three
++      case kOpSampleCmpGrad:
++      case kOpSampleCmpBias:
+       case kOpTextureGatherCmp:
+         if (auto err = record_usage(false, false, true, true))
+           return err;
+--- /dev/null
++++ b/src/airconv/dxil_converter_atomic64.cpp
+@@ -0,0 +1,472 @@
++/*
++ * MGT: 64-bit atomics (Shader Model 6.6), and exchanges of floats on typed resources, which Metal lacks too. The lock
++ * table, the rounds in which a SIMD group takes its locks, the split of ops that commute and the keys of words follow
++ * Mullion's (dttdrv/mullion, LGPL-2.1+).
++ *
++ * Metal has 64-bit unsigned minimum and maximum on device memory and on textures, without the old value. A shader that
++ * needs nothing else uses those: Unreal's Nanite writes its visibility buffer so. A shader whose 64-bit atomics are
++ * all the same add, and, or or xor on buffers, and that never uses the old value, does them as two 32-bit atomics.
++ * Every other shader updates the word under a lock.
++ *
++ * The locks are a table of the device's: word 0 is the mask that turns a hash into a lock's number, then come the
++ * locks, and last a flag that an atomic gave up waiting. A shader finds the table's address after its root signature's
++ * static samplers. A lock counts its holders: even is free, odd is held, and each release makes it the next even
++ * number.
++ *
++ * Shaders with different kinds of these atomics on one word at the same time, without a barrier between, race.
++ */
++#include "airconv_error.hpp"
++#include "dxbc_converter.hpp"
++#include "dxil_atomic64.hpp"
++#include "nt/air_builder.hpp"
++#include "nt/dxil_constants.hpp"
++#include "nt/dxil_converter_base.hpp"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Support/Error.h"
++#include "llvm/Transforms/Utils/LowerAtomic.h"
++#include <optional>
++
++namespace dxmt::dxil {
++
++using namespace llvm;
++using namespace llvm::air;
++
++std::optional<uint32_t> asU32(llvm::Value *value);
++llvm::Expected<std::pair<uint8_t, uint32_t>>
++resolve_handle(const llvm::Value *handle, const std::vector<Resource> &resources);
++
++namespace {
++
++constexpr uint64_t kHash = 0x9e3779b97f4a7c15; // Fibonacci hashing
++
++// the order of DxilConstants.h's AtomicBinOpCode
++std::optional<AtomicRMWInst::BinOp>
++atomic_op(Value *Code) {
++  constexpr AtomicRMWInst::BinOp Ops[] = {
++      AtomicRMWInst::Add, AtomicRMWInst::And,  AtomicRMWInst::Or,   AtomicRMWInst::Xor,  AtomicRMWInst::Min,
++      AtomicRMWInst::Max, AtomicRMWInst::UMin, AtomicRMWInst::UMax, AtomicRMWInst::Xchg,
++  };
++  auto Number = asU32(Code);
++  return Number && *Number < std::size(Ops) ? std::optional(Ops[*Number]) : std::nullopt;
++}
++
++// an op that is done on 32-bit halves, as the op on each: a subtract is an add of the negated value
++std::optional<AtomicRMWInst::BinOp>
++split_kind(AtomicRMWInst::BinOp Op) {
++  switch (Op) {
++  case AtomicRMWInst::Add:
++  case AtomicRMWInst::Sub:
++    return AtomicRMWInst::Add;
++  case AtomicRMWInst::And:
++  case AtomicRMWInst::Or:
++  case AtomicRMWInst::Xor:
++    return Op;
++  default:
++    return std::nullopt;
++  }
++}
++
++// the declared or heap resource a handle is, as far as an atomic needs it
++struct HandleKind {
++  bool raw_buffer = false; // a raw or structured buffer: its words are a buffer's memory
++  bool floats = false;     // a typed resource of floats
++};
++
++HandleKind
++handle_kind(Value *Handle, const std::vector<Resource> &Resources) {
++  auto Of = [](ResourceKind Kind, ComponentType Component) {
++    bool Raw = Kind == ResourceKind::RawBuffer || Kind == ResourceKind::StructuredBuffer;
++    return HandleKind{Raw, !Raw && Component == ComponentType::F32};
++  };
++  if (auto Key = resolve_handle(Handle, Resources); !Key) {
++    consumeError(Key.takeError());
++    return {};
++  } else {
++    for (auto &Resource : Resources)
++      if (Key->first == (uint8_t)Resource.resource_class && Key->second == Resource.id)
++        return Of(Resource.kind, (ComponentType)Resource.element_type);
++  }
++  // from a descriptor heap: what annotateHandle says
++  auto *Call = dyn_cast<CallInst>(Handle);
++  if (!Call || Call->arg_size() < 3)
++    return {};
++  auto *Properties = dyn_cast<Constant>(Call->getArgOperand(2));
++  auto *Basic = Properties && Properties->getType()->isAggregateType()
++                    ? dyn_cast_or_null<ConstantInt>(Properties->getAggregateElement(0u))
++                    : nullptr;
++  auto *Extra = Basic ? dyn_cast_or_null<ConstantInt>(Properties->getAggregateElement(1u)) : nullptr;
++  if (!Extra)
++    return {};
++  return Of((ResourceKind)(Basic->getZExtValue() & 0xff), (ComponentType)(Extra->getZExtValue() & 0xff));
++}
++
++} // namespace
++
++Atomic64Use
++scan_atomic64(ArrayRef<const Function *> Functions, const std::vector<Resource> &Resources) {
++  Atomic64Use Use;
++  bool Native = true, SplitBuffers = true, SplitShared = true, Resource = false, Shared = false, Floats = false;
++  auto Splits = [](std::optional<AtomicRMWInst::BinOp> &Kind, bool &Same, std::optional<AtomicRMWInst::BinOp> Next) {
++    Same = Same && Next && (!Kind || *Kind == *Next);
++    Kind = Next;
++  };
++  for (auto *Function : Functions) {
++    if (!Function)
++      continue;
++    for (auto &I : instructions(const_cast<llvm::Function *>(Function))) {
++      if (auto *RMW = dyn_cast<AtomicRMWInst>(&I); RMW && RMW->getType()->isIntegerTy(64)) {
++        Shared = true;
++        Splits(Use.split_shared, SplitShared, RMW->use_empty() ? split_kind(RMW->getOperation()) : std::nullopt);
++      } else if (auto *Swap = dyn_cast<AtomicCmpXchgInst>(&I); Swap && Swap->getCompareOperand()->getType()->isIntegerTy(64)) {
++        Shared = true;
++        SplitShared = false;
++      }
++      auto *Call = dyn_cast<CallInst>(&I);
++      if (!Call || !Call->getCalledFunction() || !Call->getCalledFunction()->getName().startswith("dx.op."))
++        continue;
++      auto Op = asU32(Call->getArgOperand(0));
++      if (!Op || (*Op != kOpAtomicBinOp && *Op != kOpAtomicCmpXchg))
++        continue;
++      if (!Call->getType()->isIntegerTy(64)) {
++        Floats |= handle_kind(Call->getArgOperand(1), Resources).floats;
++        continue;
++      }
++      Resource = true;
++      auto Kind = *Op == kOpAtomicBinOp && Call->use_empty() ? atomic_op(Call->getArgOperand(2)) : std::nullopt;
++      Native = Native && Kind && (*Kind == AtomicRMWInst::UMin || *Kind == AtomicRMWInst::UMax);
++      Splits(
++          Use.split_buffers, SplitBuffers,
++          Kind && handle_kind(Call->getArgOperand(1), Resources).raw_buffer ? split_kind(*Kind) : std::nullopt
++      );
++    }
++  }
++  Use.native = Resource && Native;
++  if (!Resource || !SplitBuffers)
++    Use.split_buffers.reset();
++  if (!Shared || !SplitShared)
++    Use.split_shared.reset();
++  Use.locks = (Resource && !Use.native && !Use.split_buffers) || (Shared && !Use.split_shared) || Floats;
++  return Use;
++}
++
++// The fences and coherent texture accesses that the locks need came with Metal 3.2: the shader's module says so.
++void
++Converter::RequireMetal32() {
++  if (SupportsNonExecutionBarrier())
++    return;
++  for (auto Name : {"air.version", "air.language_version"})
++    if (auto *Version = ctx.module.getNamedMetadata(Name))
++      Version->clearOperands();
++  dxmt::dxbc::setup_metal_version(ctx.module, SM50_SHADER_METAL_320);
++}
++
++llvm::Value *
++Converter::AtomicLocks() {
++  auto *Locks = ctx.binding.GetAtomicLocks(air);
++  if (Locks)
++    RequireMetal32();
++  return Locks;
++}
++
++// The word at a pointer into a buffer or groupshared memory. Groupshared words are keyed with their threadgroup's
++// position, so that threadgroups don't share the lock of the same word.
++Converter::Word64
++Converter::WordAt(llvm::Value *Pointer) {
++  auto *I32 = ir.getInt32Ty();
++  auto *I64 = ir.getInt64Ty();
++  auto Space = Pointer->getType()->getPointerAddressSpace();
++  llvm::Value *Key = ir.CreateLShr(ir.CreatePtrToInt(Pointer, I64), 3);
++  if (Space == 3) {
++    for (unsigned i = 0; i < 3; i++) {
++      auto *Group = ctx.resource.mesh_stage ? ir.CreateExtractElement(ctx.resource.mesh_group_position, (uint64_t)i)
++                                            : air.CreateGetGroupID(i);
++      Key = ir.CreateAdd(ir.CreateMul(Key, ir.getInt64(kHash)), ir.CreateZExt(Group, I64));
++    }
++    return {Key, MemFlags::Threadgroup, nullptr, [=, this] { return (llvm::Value *)ir.CreateLoad(I64, Pointer); },
++            [=, this](llvm::Value *V) { ir.CreateStore(V, Pointer); }};
++  }
++  // each half is read and written atomically: a stale read under the lock would lose another thread's step
++  auto Half = [=, this](unsigned i) {
++    return ir.CreateConstGEP1_32(I32, ir.CreateBitCast(Pointer, I32->getPointerTo(Space)), i);
++  };
++  auto Read = [=, this](unsigned i) -> llvm::Value * {
++    return ir.CreateZExt(air.CreateAtomicRMW(AtomicRMWInst::Or, Half(i), ir.getInt32(0)), I64);
++  };
++  return {Key, MemFlags::Device, Pointer,
++          [=, this] {
++            auto *Low = Read(0);
++            return ir.CreateOr(Low, ir.CreateShl(Read(1), 32));
++          },
++          [=, this](llvm::Value *V) {
++            air.CreateAtomicRMW(AtomicRMWInst::Xchg, Half(0), ir.CreateTrunc(V, I32));
++            air.CreateAtomicRMW(AtomicRMWInst::Xchg, Half(1), ir.CreateTrunc(ir.CreateLShr(V, 32), I32));
++          }};
++}
++
++// The texel of a typed resource, 64 bits as two 32-bit components or the bits of one float. It is keyed with the
++// texture's own identity and the texel's place in it, which its view's descriptor has, so that views of one texture
++// share the texel's lock; a typed buffer's with its address, as a word at a pointer is.
++Converter::Word64
++Converter::TexelWord(const dxmt::dxbc::TextureDescirptor &Descriptor, llvm::Value *Position, llvm::Value *Slice, bool Floats) {
++  auto *I32 = ir.getInt32Ty();
++  auto *I64 = ir.getInt64Ty();
++  auto Field = [&](unsigned i) -> llvm::Value * {
++    return ir.CreateLoad(I64, ir.CreateConstGEP1_32(I64, Descriptor.Fields, i));
++  };
++  llvm::Value *Key = nullptr;
++  if (Descriptor.ResourceKindLogical == Texture::texture_buffer) {
++    // the address of the view's first element, whose number the position includes
++    auto *Element = ir.CreateSub(Position, ir.CreateTrunc(Descriptor.Metadata, I32));
++    Key = ir.CreateLShr(
++        ir.CreateAdd(Field(0), ir.CreateMul(ir.CreateZExt(Element, I64), ir.getInt64(Floats ? 4 : 8))), Floats ? 2 : 3
++    );
++  } else {
++    Key = Field(2);
++    auto *Origin = Field(3); // the view's first array slice (low half) and mip (high half)
++    unsigned Count = Position->getType()->isVectorTy() ? cast<FixedVectorType>(Position->getType())->getNumElements() : 1;
++    for (unsigned i = 0; i < 3; i++) {
++      llvm::Value *Part = i >= Count                          ? ir.getInt32(0)
++                          : Position->getType()->isVectorTy() ? ir.CreateExtractElement(Position, (uint64_t)i)
++                                                              : Position;
++      if (i == 2)
++        Part = ir.CreateAdd(Slice ? Slice : Part, ir.CreateTrunc(Origin, I32));
++      Key = ir.CreateAdd(ir.CreateMul(Key, ir.getInt64(kHash)), ir.CreateZExt(Part, I64));
++    }
++    Key = ir.CreateAdd(ir.CreateMul(Key, ir.getInt64(kHash)), ir.CreateLShr(Origin, 32));
++  }
++  auto Texture = MakeTexture(Descriptor);
++  auto *Handle = Descriptor.ResourceHandle;
++  return {Key, MemFlags::Texture, nullptr,
++          [=, this]() -> llvm::Value * {
++            auto *Texel = air.CreateRead(Texture, Handle, Position, Slice, nullptr, air.getInt(0), true).first;
++            auto *Low = ir.CreateZExt(ir.CreateBitCast(ir.CreateExtractElement(Texel, 0ull), I32), I64);
++            if (Floats)
++              return Low;
++            return ir.CreateOr(Low, ir.CreateShl(ir.CreateZExt(ir.CreateExtractElement(Texel, 1ull), I64), 32));
++          },
++          [=, this](llvm::Value *V) {
++            llvm::Value *Texel;
++            if (Floats) {
++              Texel = ir.CreateVectorSplat(4, ir.CreateBitCast(ir.CreateTrunc(V, I32), ir.getFloatTy()));
++            } else {
++              Texel = Constant::getNullValue(FixedVectorType::get(I32, 4));
++              Texel = ir.CreateInsertElement(Texel, ir.CreateTrunc(V, I32), 0ull);
++              Texel = ir.CreateInsertElement(Texel, ir.CreateTrunc(ir.CreateLShr(V, 32), I32), 1ull);
++            }
++            air.CreateWrite(Texture, Handle, Position, Slice, nullptr, air.getInt(0), Texel, true);
++          }};
++}
++
++// An add, subtract, and, or or xor as an atomic on each 32-bit half. An add carries into the high half when the low
++// half wraps, which each add's own low step tells. Between the halves the word is part way through a step, so this is
++// only for words that everything else changes the same way, unread.
++void
++Converter::SplitAtomic64(llvm::Value *Pointer, AtomicRMWInst::BinOp Op, llvm::Value *Value) {
++  auto *I32 = ir.getInt32Ty();
++  if (Op == AtomicRMWInst::Sub)
++    Value = ir.CreateNeg(Value);
++  auto *Low = ir.CreateBitCast(Pointer, I32->getPointerTo(Pointer->getType()->getPointerAddressSpace()));
++  auto *High = ir.CreateConstGEP1_32(I32, Low, 1);
++  auto *LowValue = ir.CreateTrunc(Value, I32);
++  auto *HighValue = ir.CreateTrunc(ir.CreateLShr(Value, 32), I32);
++  auto Kind = *split_kind(Op);
++  auto *Old = air.CreateAtomicRMW(Kind, Low, LowValue);
++  if (Kind == AtomicRMWInst::Add)
++    HighValue = ir.CreateAdd(HighValue, ir.CreateZExt(ir.CreateICmpULT(ir.CreateAdd(Old, LowValue), Old), I32));
++  air.CreateAtomicRMW(Kind, High, HighValue);
++}
++
++/*
++ * Update of a word's old value under its lock, which gives the old value.
++ *
++ * The lanes of a SIMD group take their locks in rounds: in each, the first pending lane, and every pending lane whose
++ * lock isn't the first's, tries its lock once, and a lane that takes it updates the word and releases the lock in the
++ * same round. So no lane waits on a lock its own group holds (the group's lanes don't run apart), lanes of different
++ * words don't wait for each other, and lanes of one word take turns. Then, with every lock the group took released,
++ * its first lane still waiting spins on its own lock.
++ *
++ * A wait is bounded, well inside the GPU's watchdog: a lane gives up once its lock hasn't changed for kSpins tries, and
++ * raises the table's flag. A lock that changes is passing between other lanes, so the lane goes on waiting.
++ */
++llvm::Value *
++Converter::Locked(
++    const Word64 &Word, llvm::Value *Locks, llvm::function_ref<llvm::Value *(llvm::Value *)> Update,
++    std::optional<AtomicRMWInst::BinOp> Op, llvm::Value *Operand
++) {
++  constexpr uint32_t kSpins = 1u << 24;
++  auto *I1 = ir.getInt1Ty();
++  auto *I32 = ir.getInt32Ty();
++  auto *I64 = ir.getInt64Ty();
++  auto Scope = Word.memory == MemFlags::Threadgroup ? ThreadScope::Threadgroup : ThreadScope::Device;
++  auto Block = [&](const char *Name) { return BasicBlock::Create(air.getContext(), Name, ctx.function); };
++  auto *Head = ir.GetInsertBlock();
++  auto *Loop = Block("atomic64"), *Attempt = Block("atomic64_attempt"), *Gate = Block("atomic64_gate"),
++       *Try = Block("atomic64_try"), *Deferred = Block("atomic64_deferred"), *Held = Block("atomic64_held"),
++       *Retry = Block("atomic64_retry"), *Waiting = Block("atomic64_waiting"), *GivenUp = Block("atomic64_given_up"),
++       *Next = Block("atomic64_next"), *Chosen = Block("atomic64_chosen"), *Spin = Block("atomic64_spin"),
++       *SpinRetry = Block("atomic64_spin_retry"), *SpinHeld = Block("atomic64_spin_held"),
++       *SpinGivenUp = Block("atomic64_spin_given_up"), *RoundEnd = Block("atomic64_round_end"),
++       *Exit = Block("atomic64_done");
++
++  // a pixel shader's helper lanes take no part: their atomics do nothing, so one would spin on a lock forever
++  llvm::Value *Takes = ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER
++                           ? ir.CreateNot(air.CreateSIMDIsHelperThread())
++                           : (llvm::Value *)ir.getTrue();
++  auto *Hash = ir.CreateTrunc(ir.CreateLShr(ir.CreateMul(Word.key, ir.getInt64(kHash)), 32), I32);
++  auto *Mask = ir.CreateLoad(I32, Locks);
++  auto *Index = ir.CreateAdd(ir.CreateAnd(Hash, Mask), ir.getInt32(1));
++  auto *Lock = ir.CreateGEP(I32, Locks, {Index});
++  ir.CreateBr(Loop);
++
++  auto TryLock = [&](llvm::Value *Last) {
++    auto *Free = ir.CreateAnd(Last, ir.getInt32(~1u));
++    return ir.CreateAtomicCmpXchg(
++        Lock, Free, ir.CreateOr(Free, ir.getInt32(1)), {}, AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
++    );
++  };
++  auto GiveUp = [&](BasicBlock *To) {
++    air.CreateAtomicRMW(
++        AtomicRMWInst::Or, ir.CreateGEP(I32, Locks, {ir.CreateAdd(Mask, ir.getInt32(2))}), ir.getInt32(1)
++    );
++    ir.CreateBr(To);
++  };
++  // the word's update, under the lock, which is then released
++  auto Hold = [&](BasicBlock *To) {
++    air.CreateAtomicFence(Word.memory, Scope);
++    auto *Value = Word.read();
++    // an exchange's write doesn't wait on the read for its value, so nothing else keeps them in order
++    air.CreateAtomicFence(Word.memory, Scope);
++    // a step written as a split one's is never undone by a split step of another shader
++    if (Word.pointer && Op && split_kind(*Op))
++      SplitAtomic64(Word.pointer, *Op, Operand);
++    else
++      Word.write(Update(Value));
++    air.CreateAtomicFence(Word.memory, Scope);
++    air.CreateAtomicRMW(AtomicRMWInst::Add, Lock, ir.getInt32(1));
++    ir.CreateBr(To);
++    return Value;
++  };
++
++  ir.SetInsertPoint(Loop);
++  auto *Pending = ir.CreatePHI(I1, 2), *Old = ir.CreatePHI(I64, 2);
++  auto *Spins = ir.CreatePHI(I32, 2), *Last = ir.CreatePHI(I32, 2);
++  Pending->addIncoming(Takes, Head);
++  Old->addIncoming(ir.getInt64(0), Head);
++  Spins->addIncoming(ir.getInt32(0), Head);
++  Last->addIncoming(ir.getInt32(0), Head);
++  ir.CreateCondBr(air.CreateSIMDAllAny(Pending, true), Attempt, Exit);
++
++  ir.SetInsertPoint(Attempt);
++  ir.CreateCondBr(Pending, Gate, Next);
++
++  // the pending lanes alone: the first's lock, which the others that want it leave to the first this round
++  ir.SetInsertPoint(Gate);
++  auto *FirstIndex = air.CreateSIMDBroadcastFirst(Index);
++  auto *IsFirst = air.CreateSIMDIsFirst();
++  ir.CreateCondBr(ir.CreateOr(IsFirst, ir.CreateICmpNE(Index, FirstIndex)), Try, Deferred);
++  ir.SetInsertPoint(Deferred);
++  ir.CreateBr(Next);
++
++  ir.SetInsertPoint(Try);
++  auto *Exchange = TryLock(Last);
++  auto *Seen = ir.CreateExtractValue(Exchange, 0);
++  ir.CreateCondBr(ir.CreateExtractValue(Exchange, 1), Held, Retry);
++  ir.SetInsertPoint(Retry);
++  auto *Spun = ir.CreateSelect(ir.CreateICmpEQ(Seen, Last), ir.CreateAdd(Spins, ir.getInt32(1)), ir.getInt32(0));
++  ir.CreateCondBr(ir.CreateICmpEQ(Spun, ir.getInt32(kSpins)), GivenUp, Waiting);
++  ir.SetInsertPoint(Waiting);
++  ir.CreateBr(Next);
++  ir.SetInsertPoint(GivenUp);
++  GiveUp(Next);
++  ir.SetInsertPoint(Held);
++  auto *Value = Hold(Next);
++
++  ir.SetInsertPoint(Next);
++  auto *Still = ir.CreatePHI(I1, 5), *Got = ir.CreatePHI(I64, 5);
++  auto *SpinsNext = ir.CreatePHI(I32, 5), *LastNext = ir.CreatePHI(I32, 5);
++  auto Incoming = [&](BasicBlock *From, llvm::Value *S, llvm::Value *G, llvm::Value *N, llvm::Value *L) {
++    Still->addIncoming(S, From);
++    Got->addIncoming(G, From);
++    SpinsNext->addIncoming(N, From);
++    LastNext->addIncoming(L, From);
++  };
++  // done: the lane that held its lock, and one that gave up
++  Incoming(Held, ir.getFalse(), Value, Spins, Last);
++  Incoming(GivenUp, ir.getFalse(), ir.getInt64(0), Spins, Last);
++  // still waiting: a lane that lost this round, one that left its word to the first, and one with nothing to do
++  Incoming(Waiting, ir.getTrue(), Old, Spun, Seen);
++  Incoming(Deferred, ir.getTrue(), Old, Spins, Last);
++  Incoming(Attempt, Pending, Old, Spins, Last);
++  ir.CreateCondBr(Still, Chosen, RoundEnd);
++
++  ir.SetInsertPoint(Chosen);
++  ir.CreateCondBr(air.CreateSIMDIsFirst(), Spin, RoundEnd);
++  ir.SetInsertPoint(Spin);
++  auto *SpinSpins = ir.CreatePHI(I32, 2), *SpinLast = ir.CreatePHI(I32, 2);
++  SpinSpins->addIncoming(SpinsNext, Chosen);
++  SpinLast->addIncoming(LastNext, Chosen);
++  auto *SpinExchange = TryLock(SpinLast);
++  auto *SpinSeen = ir.CreateExtractValue(SpinExchange, 0);
++  ir.CreateCondBr(ir.CreateExtractValue(SpinExchange, 1), SpinHeld, SpinRetry);
++  ir.SetInsertPoint(SpinRetry);
++  auto *SpinSpun =
++      ir.CreateSelect(ir.CreateICmpEQ(SpinSeen, SpinLast), ir.CreateAdd(SpinSpins, ir.getInt32(1)), ir.getInt32(0));
++  SpinSpins->addIncoming(SpinSpun, SpinRetry);
++  SpinLast->addIncoming(SpinSeen, SpinRetry);
++  ir.CreateCondBr(ir.CreateICmpEQ(SpinSpun, ir.getInt32(kSpins)), SpinGivenUp, Spin);
++  ir.SetInsertPoint(SpinGivenUp);
++  GiveUp(RoundEnd);
++  ir.SetInsertPoint(SpinHeld);
++  auto *SpinValue = Hold(RoundEnd);
++
++  ir.SetInsertPoint(RoundEnd);
++  auto *StillEnd = ir.CreatePHI(I1, 4), *GotEnd = ir.CreatePHI(I64, 4);
++  for (auto *From : {Next, Chosen}) {
++    StillEnd->addIncoming(Still, From);
++    GotEnd->addIncoming(Got, From);
++  }
++  StillEnd->addIncoming(ir.getFalse(), SpinHeld);
++  GotEnd->addIncoming(SpinValue, SpinHeld);
++  StillEnd->addIncoming(ir.getFalse(), SpinGivenUp);
++  GotEnd->addIncoming(ir.getInt64(0), SpinGivenUp);
++  Pending->addIncoming(StillEnd, RoundEnd);
++  Old->addIncoming(GotEnd, RoundEnd);
++  Spins->addIncoming(SpinsNext, RoundEnd);
++  Last->addIncoming(LastNext, RoundEnd);
++  ir.CreateBr(Loop);
++
++  ir.SetInsertPoint(Exit);
++  return Old;
++}
++
++// An atomic of 64 bits (or of a float's bits, the low half) on a word that needs a lock. Compare is null for all but
++// a compare-exchange.
++llvm::Expected<llvm::Value *>
++Converter::EmitLockedAtomic(const Word64 &Word, AtomicRMWInst::BinOp Op, llvm::Value *Compare, llvm::Value *Value) {
++  auto *Locks = AtomicLocks();
++  if (!Locks)
++    return unsupported("dxil: a 64-bit atomic without the table of locks");
++  return Locked(
++      Word, Locks,
++      [&](llvm::Value *Old) -> llvm::Value * {
++        return Compare ? ir.CreateSelect(ir.CreateICmpEQ(Old, Compare), Value, Old)
++                       : buildAtomicRMWValue(Op, ir, Old, Value);
++      },
++      Compare ? std::nullopt : std::optional(Op), Value
++  );
++}
++
++// A groupshared 64-bit atomic, which DXIL has as LLVM's own instructions.
++llvm::Expected<llvm::Value *>
++Converter::EmitSharedAtomic64(llvm::Value *Pointer, AtomicRMWInst::BinOp Op, llvm::Value *Compare, llvm::Value *Value) {
++  if (atomic64_.split_shared && !Compare) {
++    SplitAtomic64(Pointer, Op, Value);
++    return (llvm::Value *)UndefValue::get(ir.getInt64Ty());
++  }
++  return EmitLockedAtomic(WordAt(Pointer), Op, Compare, Value);
++}
++
++} // namespace dxmt::dxil
+--- /dev/null
++++ b/src/airconv/dxil_converter_lanes.cpp
+@@ -0,0 +1,477 @@
++/*
++ * MGT: the wave, quad and derivative operations of Shader Model 6.0 to 6.8 on Metal's SIMD groups. How the lanes are
++ * walked, the quads of compute shaders and the level of detail made from them follow Mullion's (dttdrv/mullion,
++ * LGPL-2.1+).
++ *
++ * A pixel shader's helper lanes take no part in wave operations, unless the shader says so
++ * ("waveops-include-helper-lanes"): they give a reduction the value that changes nothing, and are left out of every
++ * mask of lanes. Metal's own functions count them.
++ *
++ * Metal has reductions for values of 32 bits and less. For 64-bit ones, and for the masked prefixes of Shader Model
++ * 6.5, the active lanes are walked one by one.
++ */
++#include "airconv_error.hpp"
++#include "dxbc_converter.hpp"
++#include "nt/air_builder.hpp"
++#include "nt/dxil_constants.hpp"
++#include "nt/dxil_converter_base.hpp"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/Support/Error.h"
++#include <optional>
++#include <string>
++
++namespace dxmt::dxil {
++
++using namespace llvm;
++using namespace llvm::air;
++
++std::optional<uint32_t> asU32(llvm::Value *value);
++
++void
++Converter::InitializeLanes() {
++  auto *Function = entry.function;
++  helper_waves_ = ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER ||
++                  (Function && Function->hasFnAttribute("waveops-include-helper-lanes"));
++  compute_ = ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER;
++  if (!compute_ || !Function)
++    return;
++  for (auto &property : entry.properties)
++    if (property.tag == EntryPropertyTag::NumThreads) {
++      threads_[0] = property.num_threads.x;
++      threads_[1] = property.num_threads.y;
++      threads_[2] = property.num_threads.z;
++    }
++  // Shader Model 6.6: in groups with an even X and Y, a quad is a 2x2 block of thread IDs. A Metal quad is four
++  // consecutive threads, which the quads of other groups are as well, so the IDs of such a group are made from the
++  // flattened one.
++  if (threads_[0] % 2 || threads_[1] % 2)
++    return;
++  for (auto &I : instructions(const_cast<llvm::Function *>(Function))) {
++    auto *Call = dyn_cast<CallInst>(&I);
++    if (!Call || !Call->getCalledFunction() || !Call->getCalledFunction()->getName().startswith("dx.op."))
++      continue;
++    auto Op = asU32(Call->getArgOperand(0));
++    if (!Op)
++      continue;
++    switch (*Op) {
++    case kOpDerivCoarseX:
++    case kOpDerivCoarseY:
++    case kOpDerivFineX:
++    case kOpDerivFineY:
++    case kOpSample:
++    case kOpSampleBias:
++    case kOpSampleCmp:
++    case kOpSampleCmpBias:
++    case kOpCalculateLOD:
++    case kOpQuadOp:
++    case kOpQuadReadLaneAt:
++    case kOpQuadVote:
++      quads_2d_ = true;
++      return;
++    default:
++      break;
++    }
++  }
++}
++
++// A thread's place in its group of 2x2 quads: the flattened ID's quad, placed in X, Y and Z order, and its lane in the
++// quad (x, then y). Made once, before the shader's body.
++llvm::Value *
++Converter::QuadGroupThread(unsigned Component) {
++  if (!quad_thread_[0]) {
++    IRBuilderBase::InsertPointGuard Guard(ir);
++    ir.SetInsertPoint(private_init_);
++    auto *Flat = air.CreateGetLocalLinearID();
++    auto *Quad = ir.CreateLShr(Flat, 2);
++    auto *Lane = ir.CreateAnd(Flat, 3);
++    auto *HalfX = ir.getInt32(threads_[0] / 2);
++    auto *HalfY = ir.getInt32(threads_[1] / 2);
++    quad_thread_[0] = ir.CreateOr(ir.CreateShl(ir.CreateURem(Quad, HalfX), 1), ir.CreateAnd(Lane, 1));
++    quad_thread_[1] =
++        ir.CreateOr(ir.CreateShl(ir.CreateURem(ir.CreateUDiv(Quad, HalfX), HalfY), 1), ir.CreateLShr(Lane, 1));
++    quad_thread_[2] = ir.CreateUDiv(Quad, ir.getInt32(threads_[0] / 2 * (threads_[1] / 2)));
++  }
++  return quad_thread_[Component];
++}
++
++llvm::Value *
++Converter::QuadThreadId(ThreadBuiltin Kind, unsigned Component) {
++  switch (Kind) {
++  case ThreadBuiltin::kLocalLinearId:
++    return ir.CreateAdd(
++        ir.CreateMul(
++            ir.CreateAdd(ir.CreateMul(QuadGroupThread(2), ir.getInt32(threads_[1])), QuadGroupThread(1)),
++            ir.getInt32(threads_[0])
++        ),
++        QuadGroupThread(0)
++    );
++  case ThreadBuiltin::kGlobalId:
++    return ir.CreateAdd(
++        ir.CreateMul(air.CreateGetGroupID(Component), ir.getInt32(threads_[Component])), QuadGroupThread(Component)
++    );
++  case ThreadBuiltin::kGroupId:
++    return air.CreateGetGroupID(Component);
++  default:
++    return QuadGroupThread(Component);
++  }
++}
++
++// Condition, but false in a helper lane that takes no part.
++llvm::Value *
++Converter::WithoutHelpers(llvm::Value *Condition) {
++  return helper_waves_ ? Condition : ir.CreateAnd(Condition, ir.CreateNot(air.CreateSIMDIsHelperThread()));
++}
++
++// The mask of the lanes that take part and whose condition holds.
++llvm::Value *
++Converter::LanesWhere(llvm::Value *Condition) {
++  return air.CreateSIMDBallot(WithoutHelpers(Condition));
++}
++
++llvm::Value *
++Converter::LowestLane(llvm::Value *Lanes) {
++  return ir.CreateTrunc(air.CreateCountZero(Lanes, true), ir.getInt32Ty());
++}
++
++llvm::Value *
++Converter::LaneMaskWords(llvm::Value *Mask, llvm::Type *Type) {
++  auto *I32 = ir.getInt32Ty();
++  llvm::Value *Result = ConstantAggregateZero::get(Type);
++  Result = ir.CreateInsertValue(Result, ir.CreateTrunc(Mask, I32), {0u});
++  return ir.CreateInsertValue(Result, ir.CreateTrunc(ir.CreateLShr(Mask, 32), I32), {1u});
++}
++
++// Combine over the lanes that take part in turn, of what Count makes of each lane's Value. The same in every lane but
++// for what Count adds.
++llvm::Value *
++Converter::OverLanes(
++    llvm::Value *Value, llvm::Value *Identity,
++    llvm::function_ref<llvm::Value *(llvm::Value *Lane, llvm::Value *Theirs)> Count, const Combine &Combine
++) {
++  auto *Lanes = LanesWhere(ir.getTrue());
++  auto *Head = ir.GetInsertBlock();
++  auto *Loop = BasicBlock::Create(air.getContext(), "wave_lanes", ctx.function);
++  auto *Exit = BasicBlock::Create(air.getContext(), "wave_done", ctx.function);
++  // (a lone helper lane has no lanes to walk)
++  ir.CreateCondBr(ir.CreateICmpNE(Lanes, ir.getInt64(0)), Loop, Exit);
++  ir.SetInsertPoint(Loop);
++  auto *Remaining = ir.CreatePHI(ir.getInt64Ty(), 2);
++  auto *Result = ir.CreatePHI(Identity->getType(), 2);
++  Remaining->addIncoming(Lanes, Head);
++  Result->addIncoming(Identity, Head);
++  auto *Lane = LowestLane(Remaining);
++  auto *Next = Combine(Result, Count(Lane, ShuffleScalar(Value, ir.CreateTrunc(Lane, ir.getInt16Ty()))));
++  auto *Rest = ir.CreateAnd(Remaining, ir.CreateSub(Remaining, ir.getInt64(1)));
++  Remaining->addIncoming(Rest, Loop);
++  Result->addIncoming(Next, Loop);
++  ir.CreateCondBr(ir.CreateICmpNE(Rest, ir.getInt64(0)), Loop, Exit);
++  ir.SetInsertPoint(Exit);
++  auto *Done = ir.CreatePHI(Identity->getType(), 2);
++  Done->addIncoming(Identity, Head);
++  Done->addIncoming(Next, Loop);
++  return Done;
++}
++
++// A reduction, or the prefix over the lanes before this one, of the lanes that take part or of those in Group.
++llvm::Value *
++Converter::WaveReduce(AIRBuilder::SIMDOp Op, llvm::Value *Value, bool Signed, bool Prefix, llvm::Value *Group) {
++  auto *Type = Value->getType();
++  bool Float = Type->isFloatingPointTy();
++  auto Width = Type->getPrimitiveSizeInBits().getFixedSize();
++  llvm::Value *Identity = Constant::getNullValue(Type);
++  switch (Op) {
++  case AIRBuilder::simd_product:
++    Identity = Float ? ConstantFP::get(Type, 1.0) : ConstantInt::get(Type, 1);
++    break;
++  case AIRBuilder::simd_min:
++    Identity = Float    ? ConstantFP::getInfinity(Type)
++               : Signed ? ConstantInt::get(Type, APInt::getSignedMaxValue(Width))
++                        : ConstantInt::get(Type, APInt::getMaxValue(Width));
++    break;
++  case AIRBuilder::simd_max:
++    if (Float)
++      Identity = ConstantFP::getInfinity(Type, true);
++    else if (Signed)
++      Identity = ConstantInt::get(Type, APInt::getSignedMinValue(Width));
++    break;
++  case AIRBuilder::simd_and:
++    Identity = Constant::getAllOnesValue(Type);
++    break;
++  default:
++    break;
++  }
++  if (Width != 64 && !Group) {
++    if (!helper_waves_)
++      Value = ir.CreateSelect(air.CreateSIMDIsHelperThread(), Identity, Value);
++    return air.CreateSIMDOp(Op, Value, Signed, Prefix);
++  }
++  auto Combine = [&](llvm::Value *A, llvm::Value *B) -> llvm::Value * {
++    switch (Op) {
++    case AIRBuilder::simd_sum:
++      return Float ? ir.CreateFAdd(A, B) : ir.CreateAdd(A, B);
++    case AIRBuilder::simd_product:
++      return Float ? ir.CreateFMul(A, B) : ir.CreateMul(A, B);
++    case AIRBuilder::simd_min:
++      return ir.CreateSelect(
++          Float    ? ir.CreateFCmpOLT(A, B)
++          : Signed ? ir.CreateICmpSLT(A, B)
++                   : ir.CreateICmpULT(A, B),
++          A, B
++      );
++    case AIRBuilder::simd_max:
++      return ir.CreateSelect(
++          Float    ? ir.CreateFCmpOGT(A, B)
++          : Signed ? ir.CreateICmpSGT(A, B)
++                   : ir.CreateICmpUGT(A, B),
++          A, B
++      );
++    case AIRBuilder::simd_and:
++      return ir.CreateAnd(A, B);
++    case AIRBuilder::simd_or:
++      return ir.CreateOr(A, B);
++    default:
++      return ir.CreateXor(A, B);
++    }
++  };
++  auto *Self = Prefix ? air.CreateGetBuiltinID("get_thread_index_in_simdgroup") : nullptr;
++  return OverLanes(
++      Value, Identity,
++      [&](llvm::Value *Lane, llvm::Value *Theirs) -> llvm::Value * {
++        llvm::Value *Counted = Prefix ? ir.CreateICmpULT(Lane, Self) : ir.getTrue();
++        if (Group)
++          Counted = ir.CreateAnd(
++              Counted, ir.CreateTrunc(ir.CreateLShr(Group, ir.CreateZExt(Lane, ir.getInt64Ty())), ir.getInt1Ty())
++          );
++        return ir.CreateSelect(Counted, Theirs, Identity);
++      },
++      Combine
++  );
++}
++
++llvm::Expected<llvm::Value *>
++Converter::EmitWaveOp(const llvm::CallInst &Call, uint32_t OpId) {
++  llvm::Value *Operand = nullptr;
++  if (Call.arg_size() > 1) {
++    auto Value = Get(Call.getArgOperand(1));
++    if (!Value)
++      return Value.takeError();
++    Operand = *Value;
++  }
++  auto LaneMask = [&]() -> llvm::Expected<llvm::Value *> { // the first two of its four words: there are 32 lanes
++    auto Word0 = Get(Call.getArgOperand(2));
++    if (!Word0)
++      return Word0.takeError();
++    auto Word1 = Get(Call.getArgOperand(3));
++    if (!Word1)
++      return Word1.takeError();
++    return ir.CreateOr(
++        ir.CreateZExt(*Word0, ir.getInt64Ty()), ir.CreateShl(ir.CreateZExt(*Word1, ir.getInt64Ty()), 32)
++    );
++  };
++  auto Count = [&](llvm::Value *Lanes) -> llvm::Value * {
++    auto *I32 = ir.getInt32Ty();
++    return ir.CreateAdd(
++        air.CreateIntUnOp(AIRBuilder::popcount, ir.CreateTrunc(Lanes, I32)),
++        air.CreateIntUnOp(AIRBuilder::popcount, ir.CreateTrunc(ir.CreateLShr(Lanes, 32), I32))
++    );
++  };
++  auto Before = [&]() -> llvm::Value * { // the lanes before this one
++    auto *Self = ir.CreateZExt(air.CreateGetBuiltinID("get_thread_index_in_simdgroup"), ir.getInt64Ty());
++    return ir.CreateSub(ir.CreateShl(ir.getInt64(1), Self), ir.getInt64(1));
++  };
++
++  switch (OpId) {
++  case kOpWaveIsFirstLane:
++    if (helper_waves_)
++      return air.CreateSIMDIsFirst();
++    return ir.CreateICmpEQ(
++        air.CreateGetBuiltinID("get_thread_index_in_simdgroup"), LowestLane(LanesWhere(ir.getTrue()))
++    );
++  case kOpWaveAnyTrue:
++    return helper_waves_ ? air.CreateSIMDAllAny(Operand, true)
++                         : ir.CreateICmpNE(LanesWhere(Operand), ir.getInt64(0));
++  case kOpWaveAllTrue:
++    return helper_waves_ ? air.CreateSIMDAllAny(Operand, false)
++                         : ir.CreateICmpEQ(LanesWhere(ir.CreateNot(Operand)), ir.getInt64(0));
++  case kOpWaveActiveAllEqual: {
++    auto *First = ShuffleScalar(Operand, ir.CreateTrunc(LowestLane(LanesWhere(ir.getTrue())), ir.getInt16Ty()));
++    auto *Equal =
++        Operand->getType()->isFloatingPointTy() ? ir.CreateFCmpOEQ(Operand, First) : ir.CreateICmpEQ(Operand, First);
++    return ir.CreateICmpEQ(LanesWhere(ir.CreateNot(Equal)), ir.getInt64(0));
++  }
++  case kOpWaveActiveBallot:
++    return LaneMaskWords(LanesWhere(Operand), MapType(Call.getType()));
++  case kOpWaveAllBitCount:
++    return Count(LanesWhere(Operand));
++  case kOpWavePrefixBitCount:
++    return Count(ir.CreateAnd(LanesWhere(Operand), Before()));
++  case kOpWaveMultiPrefixBitCount: {
++    auto Group = LaneMask();
++    if (!Group)
++      return Group.takeError();
++    return Count(ir.CreateAnd(ir.CreateAnd(LanesWhere(Operand), *Group), Before()));
++  }
++  case kOpWaveMatch: {
++    // the lanes whose value has the same bits, so that each lane matches itself
++    auto *Mine = ir.CreateBitCast(Operand, ir.getIntNTy(Operand->getType()->getPrimitiveSizeInBits()));
++    auto *Mask = OverLanes(
++        Mine, ir.getInt64(0),
++        [&](llvm::Value *Lane, llvm::Value *Theirs) -> llvm::Value * {
++          return ir.CreateSelect(
++              ir.CreateICmpEQ(Theirs, Mine), ir.CreateShl(ir.getInt64(1), ir.CreateZExt(Lane, ir.getInt64Ty())),
++              ir.getInt64(0)
++          );
++        },
++        [&](llvm::Value *A, llvm::Value *B) -> llvm::Value * { return ir.CreateOr(A, B); }
++    );
++    return LaneMaskWords(Mask, MapType(Call.getType()));
++  }
++  case kOpWaveReadLaneFirst: {
++    // Every lane gets the value, a helper's too, and where only helpers are left the first of them gives it: a loop
++    // that runs until a lane's value is the first lane's would never end for a helper that is given anything else.
++    llvm::Value *Lanes = LanesWhere(ir.getTrue());
++    if (!helper_waves_)
++      Lanes = ir.CreateSelect(ir.CreateICmpNE(Lanes, ir.getInt64(0)), Lanes, air.CreateSIMDBallot(ir.getTrue()));
++    else if (Operand->getType()->getPrimitiveSizeInBits() >= 16 && Operand->getType()->getPrimitiveSizeInBits() < 64)
++      return air.CreateSIMDBroadcastFirst(Operand);
++    return ShuffleScalar(Operand, ir.CreateTrunc(LowestLane(Lanes), ir.getInt16Ty()));
++  }
++  case kOpWaveActiveOp:
++  case kOpWavePrefixOp: {
++    auto Op = asU32(Call.getArgOperand(2));
++    auto Sign = asU32(Call.getArgOperand(3));
++    if (!Op || *Op > 3 || !Sign || *Sign > 1) // sum, product, min, max
++      return unsupported("dxil: invalid wave operation");
++    return WaveReduce((AIRBuilder::SIMDOp)(AIRBuilder::simd_sum + *Op), Operand, !*Sign, OpId == kOpWavePrefixOp);
++  }
++  case kOpWaveActiveBit: {
++    auto Op = asU32(Call.getArgOperand(2));
++    if (!Op || *Op > 2) // and, or, xor
++      return unsupported("dxil: invalid waveActiveBit op");
++    return WaveReduce((AIRBuilder::SIMDOp)(AIRBuilder::simd_and + *Op), Operand, false, false);
++  }
++  case kOpWaveMultiPrefixOp: {
++    constexpr AIRBuilder::SIMDOp Ops[] = {
++        AIRBuilder::simd_sum, AIRBuilder::simd_and, AIRBuilder::simd_or, AIRBuilder::simd_xor, AIRBuilder::simd_product
++    };
++    auto Op = asU32(Call.getArgOperand(6));
++    if (!Op || *Op >= std::size(Ops) || (Operand->getType()->isFloatingPointTy() && *Op >= 1 && *Op <= 3))
++      return unsupported("dxil: invalid waveMultiPrefixOp op");
++    auto Group = LaneMask();
++    if (!Group)
++      return Group.takeError();
++    return WaveReduce(Ops[*Op], Operand, false, true, *Group);
++  }
++  default:
++    return unsupported("dxil: unsupported wave operation " + std::to_string(OpId));
++  }
++}
++
++// Value in lane Lane of the quad, of any type.
++llvm::Value *
++Converter::QuadShuffle(llvm::Value *Value, llvm::Value *Lane) {
++  auto *Type = Value->getType();
++  auto *I32 = ir.getInt32Ty();
++  if (Type->isIntegerTy(1))
++    return ir.CreateTrunc(air.CreateShuffle(ir.CreateZExt(Value, I32), Lane, true), Type);
++  if (!Type->isVectorTy() && Type->getPrimitiveSizeInBits() == 64) {
++    auto *Halves = ir.CreateBitCast(Value, FixedVectorType::get(I32, 2));
++    llvm::Value *Result = UndefValue::get(Halves->getType());
++    for (uint64_t i = 0; i < 2; i++)
++      Result = ir.CreateInsertElement(
++          Result, air.CreateShuffle(ir.CreateExtractElement(Halves, i), Lane, true), i
++      );
++    return ir.CreateBitCast(Result, Type);
++  }
++  return air.CreateShuffle(Value, Lane, true);
++}
++
++// This lane's place in its quad.
++llvm::Value *
++Converter::QuadLane() {
++  return ir.CreateTrunc(ir.CreateAnd(air.CreateGetBuiltinID("get_thread_index_in_simdgroup"), 3), ir.getInt16Ty());
++}
++
++// Metal has derivatives in fragment functions only. A compute shader's are made across its quads: the coarse ones from
++// the quad's first lane, the fine ones along this lane's row or column.
++llvm::Value *
++Converter::QuadDerivative(llvm::Value *Value, bool Y, bool Fine) {
++  uint16_t Axis = Y ? 2 : 1;
++  llvm::Value *From = ir.getInt16(0), *To = ir.getInt16(Axis);
++  if (Fine) {
++    auto *Lane = QuadLane();
++    From = ir.CreateAnd(Lane, ~Axis & 3);
++    To = ir.CreateOr(Lane, Axis);
++  }
++  return ir.CreateFSub(QuadShuffle(Value, To), QuadShuffle(Value, From));
++}
++
++// Direct3D's isotropic level of detail (D3D11.3 7.18.11) of the coordinates of a quad: the longer coarse derivative in
++// texels of the view's first mip. A cube's directions are projected onto the face this lane's points at first.
++llvm::Value *
++Converter::QuadLOD(const Texture &Texture, llvm::Value *Handle, llvm::Value *Coord, bool Cube) {
++  auto *Float = ir.getFloatTy();
++  auto Size = [&](Texture::Query Query) -> llvm::Value * {
++    return air.CreateConvertToFloat(
++        air.CreateTextureQuery(Texture, Handle, Query, ir.getInt32(0)), Signedness::Unsigned
++    );
++  };
++  auto Part = [&](llvm::Value *V, uint64_t i) { return ir.CreateExtractElement(V, i); };
++  auto Abs = [&](llvm::Value *V) { return air.CreateFPUnOp(AIRBuilder::fabs, V); };
++  llvm::Value *IsX = nullptr, *IsY = nullptr, *IsZ = nullptr, *Scale = nullptr;
++  if (Cube) {
++    auto *X = Abs(Part(Coord, 0)), *Y = Abs(Part(Coord, 1)), *Z = Abs(Part(Coord, 2));
++    IsX = ir.CreateAnd(ir.CreateFCmpOGE(X, Y), ir.CreateFCmpOGE(X, Z));
++    IsY = ir.CreateAnd(ir.CreateNot(IsX), ir.CreateFCmpOGE(Y, Z));
++    IsZ = ir.CreateNot(ir.CreateOr(IsX, IsY));
++    Scale = ir.CreateFMul(ConstantFP::get(Float, 0.5), Size(Texture::width));
++  } else {
++    const Texture::Query Queries[] = {Texture::width, Texture::height, Texture::depth};
++    Scale = UndefValue::get(Coord->getType());
++    for (uint64_t i = 0; i < cast<FixedVectorType>(Coord->getType())->getNumElements(); i++)
++      Scale = ir.CreateInsertElement(Scale, Size(Queries[i]), i);
++  }
++  auto Texels = [&](llvm::Value *V) -> llvm::Value * {
++    if (!Cube)
++      return ir.CreateFMul(V, Scale);
++    auto *Major = Abs(ir.CreateSelect(IsX, Part(V, 0), ir.CreateSelect(IsY, Part(V, 1), Part(V, 2))));
++    llvm::Value *Face = UndefValue::get(FixedVectorType::get(Float, 2));
++    Face = ir.CreateInsertElement(Face, ir.CreateSelect(IsX, Part(V, 1), Part(V, 0)), 0ull);
++    Face = ir.CreateInsertElement(Face, ir.CreateSelect(IsZ, Part(V, 1), Part(V, 2)), 1ull);
++    return ir.CreateFMul(Face, ir.CreateVectorSplat(2, ir.CreateFDiv(Scale, Major)));
++  };
++  auto *Origin = Texels(QuadShuffle(Coord, ir.getInt16(0)));
++  auto *DX = ir.CreateFSub(Texels(QuadShuffle(Coord, ir.getInt16(1))), Origin);
++  auto *DY = ir.CreateFSub(Texels(QuadShuffle(Coord, ir.getInt16(2))), Origin);
++  auto *Longer = air.CreateFPBinOp(AIRBuilder::fmax, air.CreateDotProduct(DX, DX), air.CreateDotProduct(DY, DY));
++  return ir.CreateFMul(air.CreateFPUnOp(AIRBuilder::log2, Longer), ConstantFP::get(Float, 0.5));
++}
++
++// Shader Model 6.8's Barrier(MemoryTypeFlags, SemanticFlags) and Barrier(resource, SemanticFlags), as the mode bits of
++// the older barrier (1 sync, 2 UAVs across the device, 4 UAVs in the group, 8 groupshared). DirectX-Specs, Work Graphs,
++// "Barrier": UAV memory 1, groupshared 2, a node's records 4 and 8 (work graphs aren't offered); group sync 1, group
++// scope 2, device scope 4.
++llvm::Expected<llvm::Value *>
++Converter::EmitBarrierBy(const llvm::CallInst &Call, uint32_t OpId) {
++  constexpr uint32_t UAV = 1, GroupShared = 2, AllMemory = 0xf, GroupSync = 1, GroupScope = 2, DeviceScope = 4;
++  auto Memory = OpId == kOpBarrierByMemoryHandle ? std::optional<uint32_t>(UAV) : asU32(Call.getArgOperand(1));
++  auto Semantic = asU32(Call.getArgOperand(2));
++  if (!Memory || !Semantic)
++    return unsupported("dxil: non-constant barrier flags");
++  if (*Memory == AllMemory)
++    Memory = compute_ || ctx.resource.mesh_stage ? UAV | GroupShared : UAV;
++  if ((*Memory & ~(UAV | GroupShared)) || (*Semantic & ~(GroupSync | GroupScope | DeviceScope)))
++    return unsupported("dxil: a barrier for work graphs");
++  uint32_t Mode = *Semantic & GroupSync ? 1 : 0;
++  if (*Memory & GroupShared)
++    Mode |= 8;
++  if (*Memory & UAV)
++    Mode |= *Semantic & DeviceScope ? 2 : *Semantic & GroupScope ? 4 : 0;
++  if (Mode)
++    BuildBarrier(Mode);
++  return (llvm::Value *)nullptr;
++}
++
++} // namespace dxmt::dxil
+--- a/src/airconv/dxil_converter_mesh.cpp
++++ b/src/airconv/dxil_converter_mesh.cpp
+@@ -37,12 +37,15 @@
+  * thread writes all components of a given vertex's row, which holds for any shader that doesn't split one attribute
+  * of one vertex between threads.
+  *
+- * Not mapped: an output row or column that isn't a constant; 64-bit output components; derivatives in these stages
++ * A row chosen at run time (MGT) is stored behind a test for each row it may be; such rows have a slot per vertex.
++ *
++ * Not mapped: an output column that isn't a constant; 64-bit output components; derivatives in these stages
+  * (reported as not supported); a DispatchMesh whose grid has 2^20 or more threadgroups, or more than 65535 along one
+  * axis, which Metal draws nothing for.
+  */
+ #include "air_signature.hpp"
+ #include "airconv_error.hpp"
++#include <bit>
+ #include "dxbc_converter.hpp"
+ #include "dxil_converter.hpp"
+ #include "nt/air_builder.hpp"
+@@ -153,6 +156,12 @@
+         continue;
+       auto &call = llvm::cast<llvm::CallInst>(inst);
+       auto id = asU32(call.getArgOperand(1)), row = asU32(call.getArgOperand(2)), col = asU32(call.getArgOperand(3));
++      if (id && !row && col) { // MGT: any of the element's rows
++        for (uint32_t r = 0; auto *any = find_element(stage, primitive, *id, r); r++)
++          if (has_slot(*any))
++            partial.insert(slot_key(primitive, any->slot));
++        continue;
++      }
+       if (!id || !row || !col)
+         continue; // refused when it's translated
+       auto *element = find_element(stage, primitive, *id, *row);
+@@ -263,6 +272,7 @@
+           return err;
+         out.kind = clip ? MeshOutputElement::ClipDistance : MeshOutputElement::Data;
+         out.type = *type;
++        out.user = *user; // MGT
+         out.data_index = vertex_data++;
+         if (clip) {
+           out.clip_index = stage->clip_distances;
+@@ -310,6 +320,7 @@
+         out.kind = MeshOutputElement::Data;
+         out.start_col = (uint8_t)element.start_col;
+         out.type = *type;
++        out.user = *user; // MGT
+         out.data_index = primitive_data++;
+         out.slot = stage->primitive_slots++;
+         shader->func_signature.DefineMeshPrimitiveOutput(
+@@ -405,9 +416,35 @@
+   auto Id = asU32(Call.getArgOperand(1));
+   auto Row = asU32(Call.getArgOperand(2));
+   auto Col = asU32(Call.getArgOperand(3));
+-  if (!Id || !Row || !Col)
+-    return unsupported("dxil: mesh output row or column that isn't a constant");
+-  auto *Element = find_element(*io.mesh_stage, Primitive, *Id, *Row);
++  if (!Id || !Col)
++    return unsupported("dxil: mesh output element or column that isn't a constant");
++  if (!Row) { // MGT
++    auto Chosen = Get(Call.getArgOperand(2));
++    if (!Chosen)
++      return Chosen.takeError();
++    auto *Function = ir.GetInsertBlock()->getParent();
++    for (uint32_t r = 0; find_element(*io.mesh_stage, Primitive, *Id, r); r++) {
++      auto *Store = llvm::BasicBlock::Create(ir.getContext(), "mesh_row", Function);
++      auto *Next = llvm::BasicBlock::Create(ir.getContext(), "mesh_row_next", Function);
++      ir.CreateCondBr(ir.CreateICmpEQ(*Chosen, ir.getInt32(r)), Store, Next);
++      ir.SetInsertPoint(Store);
++      auto Done = EmitStoreMeshRow(Call, Primitive, *Id, r, *Col, true);
++      if (!Done)
++        return Done.takeError();
++      ir.CreateBr(Next);
++      ir.SetInsertPoint(Next);
++    }
++    return (llvm::Value *)nullptr;
++  }
++  return EmitStoreMeshRow(Call, Primitive, *Id, *Row, *Col, ends_run(Call));
++}
++
++llvm::Expected<llvm::Value *>
++Converter::EmitStoreMeshRow(
++    const CallInst &Call, bool Primitive, uint32_t Id, uint32_t Row, uint32_t Col, bool Last
++) {
++  auto &io = ctx.resource;
++  auto *Element = find_element(*io.mesh_stage, Primitive, Id, Row);
+   if (!Element || Element->kind == MeshOutputElement::Unused)
+     return unsupported("dxil: mesh output element out of range");
+   auto Value = Get(Call.getArgOperand(4));
+@@ -458,7 +495,7 @@
+     break;
+   }
+ 
+-  uint32_t Lane = Element->start_col + *Col;
++  uint32_t Lane = Element->start_col + Col;
+   if (Lane > 3)
+     return unsupported("dxil: mesh output component out of range");
+ 
+@@ -484,10 +521,10 @@
+ 
+   if (Element->kind == MeshOutputElement::ClipDistance)
+     air.CreateSetMeshClipDistance(
+-        *Index, ir.getInt32(Element->clip_index + *Col), ir.CreateBitCast(Bits, ir.getFloatTy())
++        *Index, ir.getInt32(Element->clip_index + Col), ir.CreateBitCast(Bits, ir.getFloatTy())
+     );
+ 
+-  if (!ends_run(Call))
++  if (!Last)
+     return (llvm::Value *)nullptr;
+ 
+   llvm::Value *Whole = ir.CreateLoad(TyVec, Slot);
+@@ -659,7 +696,16 @@
+ 
+   if (!pShaderInternal->dxil || !pShaderInternal->mesh_stage)
+     return llvm::make_error<UnsupportedFeature>("mesh and amplification shaders are DXIL only");
+-  const MeshStageInfo &stage = *pShaderInternal->mesh_stage;
++  MeshStageInfo stage = *pShaderInternal->mesh_stage; // copy
++  // MGT: each value goes where the pixel shader has it (see SM50_SHADER_MESH_VARYING_COLUMNS)
++  SM50_SHADER_VARYING_MASKS_DATA *columns = nullptr;
++  if (is_mesh && args_get_data<SM50_SHADER_MESH_VARYING_COLUMNS, SM50_SHADER_VARYING_MASKS_DATA>(pArgs, &columns))
++    for (auto *elements : {&stage.vertex_elements, &stage.primitive_elements})
++      for (auto &rows : *elements)
++        for (auto &out : rows)
++          if (uint32_t mask = out.kind == MeshOutputElement::Data ? find_varying_mask(columns, out.user) : 0;
++              mask && std::countr_zero(mask) + out.cols <= 4)
++            out.start_col = (uint8_t)std::countr_zero(mask);
+ 
+   auto func_signature = pShaderInternal->func_signature; // copy
+   auto shader_info = &(pShaderInternal->shader_info);
+--- a/src/airconv/dxil_metadata.cpp
++++ b/src/airconv/dxil_metadata.cpp
+@@ -317,6 +317,25 @@
+     property.as_state = ASState{*num_threads, (uint32_t)*payload_size};
+     break;
+   }
++  // MGT: a number, or a list that starts with it (DXIL 1.8); the ranged form is the least, the most (0: the least
++  // alone) and the preferred size, which is a hint
++  case EntryPropertyTag::WaveSize:
++  case EntryPropertyTag::RangedWaveSize: {
++    std::vector<uint32_t> sizes;
++    if (auto list = r.asType<std::vector<uint32_t>>()) {
++      sizes = std::move(*list);
++    } else {
++      consumeError(list.takeError());
++      auto one = r.asUint();
++      if (!one)
++        return one.takeError();
++      sizes.push_back(*one);
++    }
++    uint32_t least = sizes.empty() ? 0 : sizes[0];
++    uint32_t most = tag == EntryPropertyTag::RangedWaveSize && sizes.size() > 1 ? sizes[1] : 0;
++    property.wave_size = {least, std::max(least, most)};
++    break;
++  }
+   case EntryPropertyTag::RayPayloadSize:
+   case EntryPropertyTag::RayAttribSize:
+   case EntryPropertyTag::ShaderKind: {
+--- a/src/airconv/dxil_metadata.hpp
++++ b/src/airconv/dxil_metadata.hpp
+@@ -153,6 +153,7 @@
+   ASState = 10,
+   WaveSize = 11,
+   EntryRootSig = 12,
++  RangedWaveSize = 23, // MGT: Shader Model 6.8
+ };
+ 
+ constexpr uint64_t kShaderFlagDisableShaderOptimization = 1 << 0;
+@@ -203,6 +204,12 @@
+   uint32_t payload_size = 0;
+ };
+ 
++// MGT: the lanes a shader's waves may have
++struct WaveSizeRange {
++  uint32_t least;
++  uint32_t most;
++};
++
+ struct Property {
+   EntryPropertyTag tag = EntryPropertyTag::NumThreads;
+   union {
+@@ -213,6 +220,7 @@
+     DSState ds_state;
+     MSState ms_state;
+     ASState as_state;
++    WaveSizeRange wave_size; // MGT
+     uint32_t value; // MGT: RayPayloadSize, RayAttribSize, ShaderKind
+   };
+ };
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -13,6 +13,8 @@
+  'dxbc_signature.cpp',
+  'dxil_converter.cpp',
+  'dxil_converter_mesh.cpp',
++ 'dxil_converter_atomic64.cpp',
++ 'dxil_converter_lanes.cpp',
+  'dxil_converter_ray.cpp',
+  'dxil_converter_rayshader.cpp',
+  'dxil_metadata.cpp',
+--- a/src/airconv/nt/air_builder.cpp
++++ b/src/airconv/nt/air_builder.cpp
+@@ -587,7 +587,7 @@
+ std::pair<Value *, Value *>
+ AIRBuilder::CreateSampleGrad(
+     const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *DerivX,
+-    Value *DerivY, Value *MinLOD, const int32_t Offset[3]
++    Value *DerivY, Value *MinLOD, const int32_t Offset[3], Value *Reference
+ ) {
+   assert(Texture.kind <= Texture::last_resource_kind);
+   auto &TexInfo = TextureInfo[Texture.kind];
+@@ -633,6 +633,11 @@
+     Ops.push_back(ArrayIndex);
+   }
+ 
++  if (Reference) {
++    Tys.push_back(getFloatTy());
++    Ops.push_back(Reference);
++  }
++
+   Tys.push_back(getTextureSampleCoordType(Texture));
+   Tys.push_back(getTextureSampleCoordType(Texture));
+   if (options.sampleNaNToZero) {
+@@ -677,7 +682,7 @@
+   Tys.push_back(getIntTy());
+   Ops.push_back(getInt(0));
+ 
+-  std::string FnName = "air.sample_";
++  std::string FnName = Reference ? "air.sample_compare_" : "air.sample_";
+   FnName += TexInfo.air_symbol_suffix;
+   FnName += "_grad";
+   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
+@@ -1654,7 +1659,21 @@
+   return builder.CreateCall(Fn, {Val});
+ }
+ 
++// MGT: from Mullion (LGPL-2.1+), Converter::ConvertToHalfTowardZero. Metal rounds to the nearest: a result that rounded
++// away from zero goes back one step, which also makes an overflow's infinity the largest finite half.
+ Value *
++AIRBuilder::CreateConvertToHalfTowardZero(Value *Val) {
++  IRBuilderBase::FastMathFlagGuard Guard(builder);
++  builder.clearFastMathFlags();
++  auto *Half = CreateConvertToHalf(Val);
++  auto *Bits = builder.CreateBitCast(Half, Val->getType()->getWithNewType(builder.getInt16Ty()));
++  auto *Away =
++      builder.CreateFCmpOGT(CreateFPUnOp(AIRBuilder::fabs, CreateConvertToFloat(Half)), CreateFPUnOp(AIRBuilder::fabs, Val));
++  auto *Back = builder.CreateSub(Bits, ConstantInt::get(Bits->getType(), 1));
++  return builder.CreateBitCast(builder.CreateSelect(Away, Back, Bits), Half->getType());
++}
++
++Value *
+ AIRBuilder::CreateConvertToSigned(Value *Val) {
+   auto &Context = getContext();
+   auto Attrs = AttributeList::get(
+@@ -1747,7 +1766,7 @@
+ }
+ 
+ Value *
+-AIRBuilder::CreateInterpolateAtCenter(Value *Interpoant, bool Perspective) {
++AIRBuilder::CreateInterpolateAtCenter(Value *Interpoant, bool Perspective, bool Half) {
+   auto &Context = getContext();
+   auto Attrs = AttributeList::get(
+       Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+@@ -1759,15 +1778,16 @@
+   );
+ 
+   auto Fn = getModule()->getOrInsertFunction(
+-      Perspective ? "air.interpolate_center_perspective.v4f32" : "air.interpolate_center_no_perspective.v4f32",
+-      FunctionType::get(getFloatTy(4), {Interpoant->getType()}, false), Attrs
++      std::string(Perspective ? "air.interpolate_center_perspective" : "air.interpolate_center_no_perspective") +
++          (Half ? ".v4f16" : ".v4f32"),
++      FunctionType::get(Half ? getHalfTy(4) : getFloatTy(4), {Interpoant->getType()}, false), Attrs
+   );
+ 
+   return builder.CreateCall(Fn, {Interpoant});
+ }
+ 
+ Value *
+-AIRBuilder::CreateInterpolateAtCentroid(Value *Interpoant, bool Perspective) {
++AIRBuilder::CreateInterpolateAtCentroid(Value *Interpoant, bool Perspective, bool Half) {
+   auto &Context = getContext();
+   auto Attrs = AttributeList::get(
+       Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+@@ -1779,15 +1799,16 @@
+   );
+ 
+   auto Fn = getModule()->getOrInsertFunction(
+-      Perspective ? "air.interpolate_centroid_perspective.v4f32" : "air.interpolate_centroid_no_perspective.v4f32",
+-      FunctionType::get(getFloatTy(4), {Interpoant->getType()}, false), Attrs
++      std::string(Perspective ? "air.interpolate_centroid_perspective" : "air.interpolate_centroid_no_perspective") +
++          (Half ? ".v4f16" : ".v4f32"),
++      FunctionType::get(Half ? getHalfTy(4) : getFloatTy(4), {Interpoant->getType()}, false), Attrs
+   );
+ 
+   return builder.CreateCall(Fn, {Interpoant});
+ }
+ 
+ Value *
+-AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective) {
++AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective, bool Half) {
+   auto &Context = getContext();
+   auto Attrs = AttributeList::get(
+       Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+@@ -1798,15 +1819,16 @@
+   );
+ 
+   auto Fn = getModule()->getOrInsertFunction(
+-      Perspective ? "air.interpolate_sample_perspective.v4f32" : "air.interpolate_sample_no_perspective.v4f32",
+-      FunctionType::get(getFloatTy(4), {Interpoant->getType(), getIntTy()}, false), Attrs
++      std::string(Perspective ? "air.interpolate_sample_perspective" : "air.interpolate_sample_no_perspective") +
++          (Half ? ".v4f16" : ".v4f32"),
++      FunctionType::get(Half ? getHalfTy(4) : getFloatTy(4), {Interpoant->getType(), getIntTy()}, false), Attrs
+   );
+ 
+   return builder.CreateCall(Fn, {Interpoant, SampleIndex});
+ }
+ 
+ Value *
+-AIRBuilder::CreateInterpolateAtOffset(Value *Interpoant, Value *Offset, bool Perspective) {
++AIRBuilder::CreateInterpolateAtOffset(Value *Interpoant, Value *Offset, bool Perspective, bool Half) {
+   auto &Context = getContext();
+   auto Attrs = AttributeList::get(
+       Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+@@ -1818,8 +1840,9 @@
+   );
+ 
+   auto Fn = getModule()->getOrInsertFunction(
+-      Perspective ? "air.interpolate_offset_perspective.v4f32" : "air.interpolate_offset_no_perspective.v4f32",
+-      FunctionType::get(getFloatTy(4), {Interpoant->getType(), getFloatTy(2)}, false), Attrs
++      std::string(Perspective ? "air.interpolate_offset_perspective" : "air.interpolate_offset_no_perspective") +
++          (Half ? ".v4f16" : ".v4f32"),
++      FunctionType::get(Half ? getHalfTy(4) : getFloatTy(4), {Interpoant->getType(), getFloatTy(2)}, false), Attrs
+   );
+ 
+   return builder.CreateCall(Fn, {Interpoant, Offset});
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -196,7 +196,7 @@
+ 
+   std::pair<Value *, Value *> CreateSampleGrad(
+       const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *DerivX,
+-      Value *DerivY, Value *MinLOD, const int32_t Offset[3]
++      Value *DerivY, Value *MinLOD, const int32_t Offset[3], Value *Reference = nullptr /* MGT: compares */
+   );
+ 
+   Value *CreateAtomicRMW(
+@@ -323,6 +323,8 @@
+ 
+   Value *CreateConvertToFloat(Value *Val, Signedness SrcSign = Signedness::Signed);
+   Value *CreateConvertToHalf(Value *Val, Signedness SrcSign = Signedness::Signed);
++  // MGT: Direct3D's f32tof16: toward zero, too large a number to the largest finite half (D3D11.3 3.2.2)
++  Value *CreateConvertToHalfTowardZero(Value *Val);
+   Value *CreateConvertToSigned(Value *Val);
+   Value *CreateConvertToUnsigned(Value *Val);
+ 
+@@ -331,13 +333,13 @@
+ 
+   /* Pull-based Interpolation */
+ 
+-  Value *CreateInterpolateAtCenter(Value *Interpoant, bool Perspective);
++  Value *CreateInterpolateAtCenter(Value *Interpoant, bool Perspective, bool Half = false); // MGT: of a half input
+ 
+-  Value *CreateInterpolateAtCentroid(Value *Interpoant, bool Perspective);
++  Value *CreateInterpolateAtCentroid(Value *Interpoant, bool Perspective, bool Half = false);
+ 
+-  Value *CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective);
++  Value *CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective, bool Half = false);
+ 
+-  Value *CreateInterpolateAtOffset(Value *Interpoant, Value *Offset, bool Perspective);
++  Value *CreateInterpolateAtOffset(Value *Interpoant, Value *Offset, bool Perspective, bool Half = false);
+ 
+   /* Object Shader */
+ 
+--- a/src/airconv/nt/dxbc_binding_map.hpp
++++ b/src/airconv/nt/dxbc_binding_map.hpp
+@@ -26,7 +26,7 @@
+   llvm::air::Texture::ResourceKind ResourceKindLogical;
+   llvm::air::Texture::MemoryAccess MemoryAccess;
+   llvm::air::Texture::SampleType SampleType;
+-
++  llvm::Value *Fields = nullptr; // MGT: the descriptor's four qwords, where its map has them
+ };
+ 
+ struct BufferDescriptor {
+@@ -78,6 +78,16 @@
+   virtual llvm::Optional<SamplerDescriptor>
+   GetHeapSampler(llvm::air::AIRBuilder &Builder, llvm::Value *Index) {
+     return {};
++  }
++  // MGT
++  virtual llvm::Optional<CounterDescriptor>
++  GetHeapCounter(llvm::air::AIRBuilder &Builder, llvm::Value *Index) {
++    return {};
++  }
++  // MGT: the device's table of locks for 64-bit atomics (dxil_converter_atomic64.cpp), null where there is none
++  virtual llvm::Value *
++  GetAtomicLocks(llvm::air::AIRBuilder &Builder) {
++    return nullptr;
+   }
+ };
+ 
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -1107,7 +1107,7 @@
+     Value = air.CreateConvertToFloat(Value);
+     break;
+   case ConversionOp::FloatToHalf:
+-    Value = air.CreateConvertToHalf(Value);
++    Value = air.CreateConvertToHalfTowardZero(Value); // MGT
+     break;
+   case ConversionOp::FloatToSigned:
+     Value = air.CreateConvertToSigned(Value);
+@@ -2936,7 +2936,7 @@
+   auto ByteLength = DecodeRawBufferByteLength(Buffer.Metadata);
+ 
+   return ir.CreateSelect(
+-      ir.CreateICmpULT(Index, ir.CreateLShr(ByteLength, 2)), Addr, llvm::Constant::getNullValue(Addr->getType())
++      ir.CreateICmpULT(Index, ir.CreateLShr(ByteLength, 2)), Addr, out_of_range_write(Addr->getType()) // MGT
+   );
+ }
+ 
+--- a/src/airconv/nt/dxbc_io_helper.cpp
++++ b/src/airconv/nt/dxbc_io_helper.cpp
+@@ -186,34 +186,42 @@
+ 
+ llvm::Error
+ IOHelper::InitializeInterpolatedInput(
+-    uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, air::Interpolation interpolation, uint32_t sampleidx_at
++    uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, air::Interpolation interpolation, uint32_t sampleidx_at, bool half
+ ) {
+   llvm::Value *interpolant = function->getArg(with_fnarg_at);
+   llvm::Value *interpolated_val = nullptr;
+   switch (interpolation) {
+   case air::Interpolation::center_perspective:
+-    interpolated_val = air.CreateInterpolateAtCenter(interpolant, true);
++    interpolated_val = air.CreateInterpolateAtCenter(interpolant, true, half);
+     break;
+   case air::Interpolation::center_no_perspective:
+-    interpolated_val = air.CreateInterpolateAtCenter(interpolant, false);
++    interpolated_val = air.CreateInterpolateAtCenter(interpolant, false, half);
+     break;
+   case air::Interpolation::centroid_perspective:
+-    interpolated_val = air.CreateInterpolateAtCentroid(interpolant, true);
++    interpolated_val = air.CreateInterpolateAtCentroid(interpolant, true, half);
+     break;
+   case air::Interpolation::centroid_no_perspective:
+-    interpolated_val = air.CreateInterpolateAtCentroid(interpolant, false);
++    interpolated_val = air.CreateInterpolateAtCentroid(interpolant, false, half);
+     break;
+   case air::Interpolation::sample_perspective:
+     assert(~sampleidx_at);
+-    interpolated_val = air.CreateInterpolateAtSample(interpolant, function->getArg(sampleidx_at), true);
++    interpolated_val = air.CreateInterpolateAtSample(interpolant, function->getArg(sampleidx_at), true, half);
+     break;
+   case air::Interpolation::sample_no_perspective:
+     assert(~sampleidx_at);
+-    interpolated_val = air.CreateInterpolateAtSample(interpolant, function->getArg(sampleidx_at), false);
++    interpolated_val = air.CreateInterpolateAtSample(interpolant, function->getArg(sampleidx_at), false, half);
+     break;
+   case air::Interpolation::flat:
+     return llvm::make_error<UnsupportedFeature>("unexpected interpolant mode: flat");
+   }
++  if (half) // MGT: a register holds a half's 16 bits, as InitializeInput has them
++    return StoreAtVec4ArrayMasked(
++        io.input.ptr_int4, air.getInt(to_reg),
++        ir.CreateZExt(
++            ir.CreateBitCast(interpolated_val, llvm::FixedVectorType::get(ir.getInt16Ty(), 4)), air.getIntTy(4)
++        ),
++        mask
++    );
+   return StoreAtVec4ArrayMasked(io.input.ptr_float4, air.getInt(to_reg), interpolated_val, mask);
+ }
+ 
+--- a/src/airconv/nt/dxbc_io_helper.hpp
++++ b/src/airconv/nt/dxbc_io_helper.hpp
+@@ -28,7 +28,7 @@
+ 
+   llvm::Error InitializeInterpolatedInput(
+       uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask,
+-      air::Interpolation Interpolation, uint32_t AtSampleIndex
++      air::Interpolation Interpolation, uint32_t AtSampleIndex, bool half = false /* MGT */
+   );
+ 
+   llvm::Error PullVertexInput(
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -60,6 +60,8 @@
+       output_control_point_count_ = property.hs_state.output_control_point_count;
+     }
+   }
++  InitializeLanes(); // MGT
++  atomic64_ = scan_atomic64({entry.function, pcf_}, entry.resources);
+ }
+ 
+ // Alloy: a mutable global (an HLSL `static` variable, or a `static const` array filled from values known only at run
+@@ -1002,11 +1004,37 @@
+     auto Value = operand(1);
+     if (!Value)
+       return Value.takeError();
++    if ((*Value)->getType()->isIntegerTy(64)) // MGT
++      return EmitSharedAtomic64(*Ptr, OldAtomic->getOperation(), nullptr, *Value);
+     return ir.CreateAtomicRMW(
+         OldAtomic->getOperation(), *Ptr, *Value, OldAtomic->getAlign(), OldAtomic->getOrdering(),
+         OldAtomic->getSyncScopeID()
+     );
+   }
++  case llvm::Instruction::AtomicCmpXchg: { // MGT
++    auto *OldAtomic = llvm::cast<llvm::AtomicCmpXchgInst>(Inst);
++    auto Ptr = operand(0);
++    if (!Ptr)
++      return Ptr.takeError();
++    auto Compare = operand(1);
++    if (!Compare)
++      return Compare.takeError();
++    auto Value = operand(2);
++    if (!Value)
++      return Value.takeError();
++    if ((*Compare)->getType()->isIntegerTy(64)) {
++      auto Old = EmitSharedAtomic64(*Ptr, AtomicRMWInst::Xchg, *Compare, *Value);
++      if (!Old)
++        return Old.takeError();
++      return ir.CreateInsertValue(
++          ir.CreateInsertValue(UndefValue::get(MapType(OldAtomic->getType())), *Old, {0u}),
++          ir.CreateICmpEQ(*Old, *Compare), {1u}
++      );
++    }
++    return ir.CreateAtomicCmpXchg(
++        *Ptr, *Compare, *Value, OldAtomic->getAlign(), AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
++    );
++  }
+   default:
+     return unsupported(std::string("dxil: unsupported instruction: ") + Inst->getOpcodeName());
+   }
+@@ -1258,12 +1286,21 @@
+     return EmitDot4AddPacked(Call, OpId == kOpDot4AddI8Packed);
+   case kOpDot2AddHalf:
+     return EmitDot2AddHalf(Call);
+-  case kOpWaveMatch:
+-    return EmitWaveMatch(Call);
++  case kOpWaveMatch: // MGT: dxil_converter_lanes.cpp
+   case kOpWaveMultiPrefixOp:
+-    return EmitWaveMultiPrefixOp(Call);
+   case kOpWaveMultiPrefixBitCount:
+-    return EmitWaveMultiPrefixBitCount(Call);
++  case kOpWaveAllTrue:
++  case kOpWaveAnyTrue:
++  case kOpWaveIsFirstLane:
++  case kOpWaveActiveOp:
++  case kOpWavePrefixOp:
++  case kOpWaveAllBitCount:
++  case kOpWavePrefixBitCount:
++  case kOpWaveActiveBit:
++  case kOpWaveActiveBallot:
++  case kOpWaveReadLaneFirst:
++  case kOpWaveActiveAllEqual:
++    return EmitWaveOp(Call, OpId);
+   case kOpIsHelperLane:
+     return EmitIsHelperLane(Call);
+   case kOpAnnotateHandle:
+@@ -1305,6 +1342,16 @@
+     return EmitUnaryBits(Call, OpId);
+   case kOpBarrier:
+     return EmitBarrier(Call);
++  case kOpBarrierByMemoryType: // MGT
++  case kOpBarrierByMemoryHandle:
++    return EmitBarrierBy(Call, OpId);
++  case kOpStartVertexLocation: // MGT: what a draw adds to SV_VertexID and SV_InstanceID (dxil_converter.cpp)
++  case kOpStartInstanceLocation: {
++    auto *Start = OpId == kOpStartVertexLocation ? ctx.resource.base_vertex_id : ctx.resource.base_instance_id;
++    if (!Start)
++      return unsupported("dxil: a draw's start location outside a vertex shader");
++    return Start;
++  }
+   case kOpLoadInput:
+     return EmitLoadInput(Call);
+   case kOpStoreOutput:
+@@ -1315,6 +1362,8 @@
+   case kOpSampleCmp:
+   case kOpSampleCmpLevelZero:
+   case kOpSampleCmpLevel:
++  case kOpSampleCmpGrad:
++  case kOpSampleCmpBias:
+   case kOpSampleGrad:
+     return EmitSample(Call, OpId);
+   case kOpTextureGather:
+@@ -1516,74 +1565,6 @@
+   case kOpEvalSampleIndex:
+   case kOpEvalSnapped:
+     return EmitEval(Call, OpId);
+-  case kOpWaveAllTrue:
+-  case kOpWaveAnyTrue: {
+-    auto Expr = Get(Call.getOperand(1));
+-    if (!Expr)
+-      return Expr.takeError();
+-    return air.CreateSIMDAllAny(*Expr, OpId == kOpWaveAnyTrue);
+-  }
+-  case kOpWaveIsFirstLane:
+-    return air.CreateSIMDIsFirst();
+-  case kOpWaveActiveOp:
+-  case kOpWavePrefixOp: {
+-    auto Operand = Get(Call.getOperand(1));
+-    if (!Operand)
+-      return Operand.takeError();
+-    if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
+-      return unsupported("dxil: 64-bit wave ops not supported");
+-    auto Op = asU32(Call.getOperand(2));
+-    if (!Op || *Op > 4)
+-      return unsupported("dxil: invalid waveActiveOp op");
+-    auto Sign = asU32(Call.getOperand(3));
+-    if (!Sign || *Sign > 1)
+-      return unsupported("dxil: invalid waveActiveOp sign");
+-    return air.CreateSIMDOp(
+-        (AIRBuilder::SIMDOp)(AIRBuilder::simd_sum + *Op), *Operand, !*Sign, OpId == kOpWavePrefixOp
+-    );
+-  }
+-  case kOpWaveAllBitCount:
+-  case kOpWavePrefixBitCount: {
+-    auto Expr = Get(Call.getOperand(1));
+-    if (!Expr)
+-      return Expr.takeError();
+-    return air.CreateSIMDOp(
+-        AIRBuilder::simd_sum, ir.CreateZExt(*Expr, ir.getInt32Ty()), false, OpId == kOpWavePrefixBitCount
+-    );
+-  }
+-  case kOpWaveActiveBit: {
+-    auto Operand = Get(Call.getOperand(1));
+-    if (!Operand)
+-      return Operand.takeError();
+-    if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
+-      return unsupported("dxil: 64-bit wave ops not supported");
+-    auto Op = asU32(Call.getOperand(2));
+-    if (!Op || *Op > 2)
+-      return unsupported("dxil: invalid waveActiveBit op");
+-    return air.CreateSIMDOp((AIRBuilder::SIMDOp)(AIRBuilder::simd_and + *Op), *Operand, false);
+-  }
+-  case kOpWaveActiveBallot: {
+-    auto Cond = Get(Call.getOperand(1));
+-    if (!Cond)
+-      return Cond.takeError();
+-    auto Result = ir.CreateBitCast(air.CreateSIMDBallot(*Cond), air.getIntTy(2));
+-    return ir.CreateInsertValue(
+-        ir.CreateInsertValue(
+-            llvm::ConstantAggregateZero::get(MapType(Call.getType())), ir.CreateExtractElement(Result, 0ull), {0ull}
+-        ),
+-        ir.CreateExtractElement(Result, 1ull), {1ull}
+-    );
+-  }
+-  case kOpWaveReadLaneFirst: {
+-    auto Operand = Get(Call.getOperand(1));
+-    if (!Operand)
+-      return Operand.takeError();
+-    if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
+-      return unsupported("dxil: 64-bit wave ops not supported");
+-    return air.CreateSIMDBroadcastFirst(*Operand);
+-  }
+-  case kOpWaveActiveAllEqual:
+-    return EmitWaveActiveAllEqual(Call);
+   case kOpMsad:
+     return EmitMSAD(Call);
+   case kOpBfi:
+@@ -1677,116 +1658,6 @@
+   return air.CreateShuffle(Value, Lane);
+ }
+ 
+-// The four 32-bit words of a lane mask (the %dx.types.fouri32 of waveMatch, the mask operands of the multi-prefix
+-// ops) as the 64-bit mask of Apple's 32-wide SIMD groups: words 2 and 3 name lanes 64-127, which never exist.
+-static llvm::Value *
+-LaneMaskFromWords(llvm::IRBuilder<> &ir, llvm::Value *Word0, llvm::Value *Word1) {
+-  auto *I64 = ir.getInt64Ty();
+-  return ir.CreateOr(ir.CreateZExt(Word0, I64), ir.CreateShl(ir.CreateZExt(Word1, I64), 32));
+-}
+-
+-// Shader Model 6.5: WaveMatch(value) = the mask of active lanes whose value is the same as this lane's, compared bit
+-// for bit. Each lane looks at every lane of its SIMD group (32 on Apple GPUs) and keeps the active ones.
+-llvm::Expected<llvm::Value *>
+-Converter::EmitWaveMatch(CallInst &Call) {
+-  auto Value = Get(Call.getArgOperand(1));
+-  if (!Value)
+-    return Value.takeError();
+-  auto *Ty = (*Value)->getType();
+-  auto *TyBits = ir.getIntNTy(Ty->getPrimitiveSizeInBits() ? Ty->getPrimitiveSizeInBits() : 1);
+-  auto *Mine = Ty->isIntegerTy() ? *Value : ir.CreateBitCast(*Value, TyBits);
+-  auto *I64 = ir.getInt64Ty();
+-  llvm::Value *Mask = ir.getInt64(0);
+-  for (unsigned Lane = 0; Lane < 32; Lane++) {
+-    auto *Theirs = ShuffleScalar(*Value, ir.getInt16(Lane));
+-    if (!Ty->isIntegerTy())
+-      Theirs = ir.CreateBitCast(Theirs, TyBits);
+-    Mask = ir.CreateOr(Mask, ir.CreateSelect(ir.CreateICmpEQ(Theirs, Mine), ir.getInt64(1ull << Lane), ir.getInt64(0)));
+-  }
+-  Mask = ir.CreateAnd(Mask, air.CreateSIMDBallot(ir.getTrue()));
+-  auto *I32 = ir.getInt32Ty();
+-  llvm::Value *Result = llvm::ConstantAggregateZero::get(MapType(Call.getType()));
+-  Result = ir.CreateInsertValue(Result, ir.CreateTrunc(Mask, I32), {0u});
+-  Result = ir.CreateInsertValue(Result, ir.CreateTrunc(ir.CreateLShr(Mask, 32), I32), {1u});
+-  (void)I64;
+-  return Result;
+-}
+-
+-// Shader Model 6.5: WaveMultiPrefixOp(value, mask, op, sign) = the prefix (exclusive) of op over the active lanes below
+-// this one that are in mask. Ops: 0 sum, 1 and, 2 or, 3 xor, 4 product.
+-llvm::Expected<llvm::Value *>
+-Converter::EmitWaveMultiPrefixOp(CallInst &Call) {
+-  auto Value = Get(Call.getArgOperand(1));
+-  auto Word0 = Get(Call.getArgOperand(2));
+-  auto Word1 = Get(Call.getArgOperand(3));
+-  if (!Value)
+-    return Value.takeError();
+-  if (!Word0)
+-    return Word0.takeError();
+-  if (!Word1)
+-    return Word1.takeError();
+-  auto Op = asU32(Call.getArgOperand(6));
+-  if (!Op || *Op > 4)
+-    return unsupported("dxil: invalid waveMultiPrefixOp op");
+-  auto *Ty = (*Value)->getType();
+-  bool Float = Ty->isFloatingPointTy();
+-  if (Float && *Op != 0 && *Op != 4)
+-    return unsupported("dxil: bitwise waveMultiPrefixOp on floats");
+-  llvm::Value *Acc = Float ? llvm::ConstantFP::get(Ty, *Op == 4 ? 1.0 : 0.0)
+-                           : llvm::ConstantInt::get(Ty, *Op == 4 ? 1 : (*Op == 1 ? ~0ull : 0));
+-  auto *Self = ir.CreateZExt(air.CreateGetBuiltinID("get_thread_index_in_simdgroup"), ir.getInt64Ty());
+-  auto *Below = ir.CreateSub(ir.CreateShl(ir.getInt64(1), Self), ir.getInt64(1));
+-  auto *Lanes = ir.CreateAnd(
+-      ir.CreateAnd(LaneMaskFromWords(ir, *Word0, *Word1), air.CreateSIMDBallot(ir.getTrue())), Below
+-  );
+-  for (unsigned Lane = 0; Lane < 32; Lane++) {
+-    auto *Theirs = ShuffleScalar(*Value, ir.getInt16(Lane));
+-    llvm::Value *Next;
+-    switch (*Op) {
+-    case 0:
+-      Next = Float ? ir.CreateFAdd(Acc, Theirs) : ir.CreateAdd(Acc, Theirs);
+-      break;
+-    case 1:
+-      Next = ir.CreateAnd(Acc, Theirs);
+-      break;
+-    case 2:
+-      Next = ir.CreateOr(Acc, Theirs);
+-      break;
+-    case 3:
+-      Next = ir.CreateXor(Acc, Theirs);
+-      break;
+-    default:
+-      Next = Float ? ir.CreateFMul(Acc, Theirs) : ir.CreateMul(Acc, Theirs);
+-      break;
+-    }
+-    auto *In = ir.CreateICmpNE(ir.CreateAnd(Lanes, ir.getInt64(1ull << Lane)), ir.getInt64(0));
+-    Acc = ir.CreateSelect(In, Next, Acc);
+-  }
+-  return Acc;
+-}
+-
+-// Shader Model 6.5: WaveMultiPrefixCountBits(bool, mask) = how many active lanes below this one in mask have it set.
+-llvm::Expected<llvm::Value *>
+-Converter::EmitWaveMultiPrefixBitCount(CallInst &Call) {
+-  auto Bit = Get(Call.getArgOperand(1));
+-  auto Word0 = Get(Call.getArgOperand(2));
+-  auto Word1 = Get(Call.getArgOperand(3));
+-  if (!Bit)
+-    return Bit.takeError();
+-  if (!Word0)
+-    return Word0.takeError();
+-  if (!Word1)
+-    return Word1.takeError();
+-  auto *Self = ir.CreateZExt(air.CreateGetBuiltinID("get_thread_index_in_simdgroup"), ir.getInt64Ty());
+-  auto *Below = ir.CreateSub(ir.CreateShl(ir.getInt64(1), Self), ir.getInt64(1));
+-  auto *Lanes = ir.CreateAnd(ir.CreateAnd(LaneMaskFromWords(ir, *Word0, *Word1), air.CreateSIMDBallot(*Bit)), Below);
+-  // Counted as two 32-bit halves: the 32-bit popcount is the one the converter already uses (countbits).
+-  auto *I32 = ir.getInt32Ty();
+-  auto *Lo = air.CreateIntUnOp(AIRBuilder::popcount, ir.CreateTrunc(Lanes, I32));
+-  auto *Hi = air.CreateIntUnOp(AIRBuilder::popcount, ir.CreateTrunc(ir.CreateLShr(Lanes, 32), I32));
+-  return ir.CreateAdd(Lo, Hi);
+-}
+-
+ // Shader Model 6.6: IsHelperLane() = whether this pixel-shader lane only helps compute derivatives. Other stages have
+ // no helper lanes.
+ llvm::Expected<llvm::Value *>
+@@ -1933,10 +1804,12 @@
+   if (ctx.resource.mesh_stage)
+     return EmitMeshThreadId(Call, Kind); // mesh and object functions get their thread ids as arguments
+   if (Kind == ThreadBuiltin::kLocalLinearId)
+-    return air.CreateGetLocalLinearID();
++    return quads_2d_ ? QuadThreadId(Kind, 0) : air.CreateGetLocalLinearID();
+   auto component = asU32(Call.getArgOperand(1));
+   if (!component || *component > 2)
+     return unsupported("dxil: invalid thread id component");
++  if (quads_2d_)
++    return QuadThreadId(Kind, *component);
+   switch (Kind) {
+   case ThreadBuiltin::kGlobalId:
+     return air.CreateGetGlobalID(*component);
+@@ -1948,17 +1821,39 @@
+ }
+ 
+ llvm::Value *
+-Converter::CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index) {
++Converter::CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index, bool Write) {
+   auto Addr = ir.CreateGEP(ir.getInt32Ty(), Buffer.Pointer, {Index});
+   if (!Buffer.Metadata) {
+     return Addr;
+   }
+   auto ByteLength = ir.CreateTrunc(Buffer.Metadata, air.getIntTy());
+   return ir.CreateSelect(
+-      ir.CreateICmpULT(Index, ir.CreateLShr(ByteLength, 2)), Addr, llvm::Constant::getNullValue(Addr->getType())
++      ir.CreateICmpULT(Index, ir.CreateLShr(ByteLength, 2)), Addr,
++      Write ? dxmt::dxbc::out_of_range_write(Addr->getType()) : llvm::Constant::getNullValue(Addr->getType())
+   );
+ }
+ 
++// MGT: the byte a write to a structured buffer is at. An index so large that the 32-bit address wraps would come back
++// into the view: it gives an address past every view instead.
++llvm::Value *
++Converter::StructuredWriteOffset(llvm::Value *Index, uint32_t Stride, llvm::Value *Offset) {
++  auto *Address = ir.CreateAdd(ir.CreateMul(Index, ir.getInt32(Stride)), Offset);
++  return ir.CreateSelect(ir.CreateICmpULT(Index, ir.getInt32(UINT32_MAX / Stride)), Address, ir.getInt32(~15u));
++}
++
++// MGT: the word an atomic is on, in the view (a null view has no words)
++llvm::Value *
++Converter::AtomicPointer(dxbc::BufferDescriptor &Buffer, llvm::Value *ByteOffset, llvm::Type *Type) {
++  unsigned Bytes = Type->getPrimitiveSizeInBits() / 8;
++  auto *TyPointer = Type->getPointerTo(Buffer.Pointer->getType()->getPointerAddressSpace());
++  auto *Index = ir.CreateLShr(ByteOffset, llvm::Log2_32(Bytes));
++  auto *Pointer = ir.CreateGEP(Type, ir.CreatePointerCast(Buffer.Pointer, TyPointer), {Index});
++  if (!Buffer.Metadata)
++    return Pointer;
++  auto *Count = ir.CreateLShr(ir.CreateTrunc(Buffer.Metadata, air.getIntTy()), llvm::Log2_32(Bytes));
++  return ir.CreateSelect(ir.CreateICmpULT(Index, Count), Pointer, dxmt::dxbc::out_of_range_write(TyPointer));
++}
++
+ /**
+  * The pointer to word Base + Word of a buffer, null when that word lies outside the view (the per-word bounds check of
+  * buffer loads and stores; Base is the first word's index, at most 2^30 - 1, Word 0..3).
+@@ -1975,15 +1870,18 @@
+  * there gives 0, a write there is dropped), the D3D12 rule for every out-of-range 32-bit component kept.
+  */
+ llvm::Value *
+-Converter::CreateWordPointer(dxbc::BufferDescriptor &Buffer, llvm::Value *Base, unsigned Word) {
++Converter::CreateWordPointer(dxbc::BufferDescriptor &Buffer, llvm::Value *Base, unsigned Word, bool Write) {
+   if (!(ctx.shader_opt & SM50_SHADER_FLAG_OPT_BUFFER_CHECK_SHARED_BASE) || !Buffer.Pointer->getType()->isPointerTy())
+-    return CreateGEPInt32WithBoundCheck(Buffer, ir.CreateAdd(Base, ir.getInt32(Word)));
++    return CreateGEPInt32WithBoundCheck(Buffer, ir.CreateAdd(Base, ir.getInt32(Word)), Write);
+   auto *I32 = ir.getInt32Ty();
+   Value *Start = ir.CreateGEP(I32, Buffer.Pointer, {Base});
+   if (Buffer.Metadata) {
+     auto *Length = ir.CreateLShr(ir.CreateTrunc(Buffer.Metadata, air.getIntTy()), 2);
+     auto *InBounds = ir.CreateICmpULT(ir.CreateAdd(Base, ir.getInt32(Word)), Length);
+-    Start = ir.CreateSelect(InBounds, Start, llvm::Constant::getNullValue(Start->getType()));
++    Start = ir.CreateSelect(
++        InBounds, Start,
++        Write ? dxmt::dxbc::out_of_range_write(Start->getType()) : llvm::Constant::getNullValue(Start->getType()) // MGT
++    );
+   }
+   if (ctx.opt_stats2)
+     ctx.opt_stats2->buffer_words_shared_base++;
+@@ -2290,7 +2188,7 @@
+   for (unsigned k = 0; k < 4; k++) {
+     if (!(Mask & (1u << k)))
+       continue;
+-    ir.CreateStore(Words[k], CreateWordPointer(Buffer, Base, k));
++    ir.CreateStore(Words[k], CreateWordPointer(Buffer, Base, k, true));
+   }
+   ir.CreateBr(Done);
+ 
+@@ -2345,8 +2243,7 @@
+     auto ElementOffset = Get(Call.getArgOperand(3));
+     if (!ElementOffset)
+       return ElementOffset.takeError();
+-    ByteOffset = ir.CreateMul(ByteOffset, ir.getInt32(Buffer->StructureStride));
+-    ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
++    ByteOffset = StructuredWriteOffset(ByteOffset, Buffer->StructureStride, *ElementOffset); // MGT
+   }
+   auto Base = ir.CreateLShr(ByteOffset, ir.getInt32(2));
+   bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
+@@ -2376,7 +2273,7 @@
+     if (!Component)
+       return Component.takeError();
+     Value *Word = BitcastIfNeeded(*Component, ir.getInt32Ty());
+-    auto *Ptr = CreateWordPointer(*Buffer, Base, i);
++    auto *Ptr = CreateWordPointer(*Buffer, Base, i, true);
+     if (Coherent)
+       air.CreateDeviceCoherentStore(Word, Ptr);
+     else
+@@ -2401,6 +2298,8 @@
+     auto *OOB = ir.CreateICmpUGE(Address, ir.CreateTrunc(ir.CreateLShr(Texture->Metadata, 32uLL), air.getIntTy()));
+     Address = ir.CreateAdd(Address, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+     bool Coherent = Texture->GlobalCoherent && SupportsMemoryCoherency();
++    if (Texture->MemoryAccess == llvm::air::Texture::acesss_readwrite) // MGT: as EmitTextureLoad
++      air.CreateTextureFence(MakeTexture(*Texture), Texture->ResourceHandle);
+     auto [Value, Residency] = air.CreateRead(
+         MakeTexture(*Texture), Texture->ResourceHandle,
+         ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address), nullptr, nullptr,
+@@ -2549,6 +2448,8 @@
+     SampleIndex = ir.CreateSelect(ir.CreateICmpULT(SampleIndex, SampleCountMinus1), SampleIndex, SampleCountMinus1);
+   }
+   bool Coherent = Descriptor->GlobalCoherent && SupportsMemoryCoherency();
++  if (Texture.memory_access == llvm::air::Texture::acesss_readwrite) // MGT: a thread reads what it wrote only past one
++    air.CreateTextureFence(Texture, Descriptor->ResourceHandle);
+   auto [Value, Residency] =
+       air.CreateRead(Texture, Descriptor->ResourceHandle, Position, Slice, SampleIndex, Level, Coherent);
+   return BuildResRet(Call, Value, Residency);
+@@ -2559,9 +2460,8 @@
+   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
+   if (!Handle)
+     return Handle.takeError();
+-  if (Handle->heap)
+-    return unsupported("dxil: UAV counter of a descriptor heap resource");
+-  auto Descriptor = ctx.binding.GetUAVCounter(air, Handle->range_id, Handle->index);
++  auto Descriptor = Handle->heap ? ctx.binding.GetHeapCounter(air, Handle->index) // MGT
++                                 : ctx.binding.GetUAVCounter(air, Handle->range_id, Handle->index);
+   if (!Descriptor)
+     return unsupported("dxil: no counter descriptor for resource");
+   if (auto Increment = llvm::dyn_cast<llvm::ConstantInt>(Call.getArgOperand(2))) {
+@@ -2679,7 +2579,7 @@
+ llvm::Value *
+ Converter::CreateRawComponentPointer(
+     dxbc::BufferDescriptor &Buffer, llvm::Value *Base, llvm::Value *ByteOffset, llvm::Type *TyElement,
+-    unsigned Component
++    unsigned Component, bool Write
+ ) {
+   auto *Ptr = ir.CreateConstGEP1_32(TyElement, Base, Component);
+   if (!Buffer.Metadata)
+@@ -2688,7 +2588,10 @@
+   auto ElementBytes = TyElement->getPrimitiveSizeInBits() / 8;
+   auto *End = ir.CreateAdd(ir.CreateZExt(ByteOffset, I64), ir.getInt64((Component + 1) * (uint64_t)ElementBytes));
+   auto *Length = ir.CreateZExt(ir.CreateTrunc(Buffer.Metadata, ir.getInt32Ty()), I64);
+-  return ir.CreateSelect(ir.CreateICmpULE(End, Length), Ptr, llvm::Constant::getNullValue(Ptr->getType()));
++  return ir.CreateSelect(
++      ir.CreateICmpULE(End, Length), Ptr,
++      Write ? dxmt::dxbc::out_of_range_write(Ptr->getType()) : llvm::Constant::getNullValue(Ptr->getType()) // MGT
++  );
+ }
+ 
+ llvm::Expected<llvm::Value *>
+@@ -2717,8 +2620,7 @@
+     auto ElementOffset = Get(Call.getArgOperand(3));
+     if (!ElementOffset)
+       return ElementOffset.takeError();
+-    ByteOffset = ir.CreateMul(ByteOffset, ir.getInt32(Buffer->StructureStride));
+-    ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
++    ByteOffset = StructuredWriteOffset(ByteOffset, Buffer->StructureStride, *ElementOffset); // MGT
+   }
+   bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
+   auto BufferAddrSpace = Buffer->Pointer->getType()->getPointerAddressSpace();
+@@ -2736,7 +2638,7 @@
+     auto Component = Get(Call.getArgOperand(4 + i));
+     if (!Component)
+       return Component.takeError();
+-    auto *Ptr = CreateRawComponentPointer(*Buffer, Base, ByteOffset, TyElement, i);
++    auto *Ptr = CreateRawComponentPointer(*Buffer, Base, ByteOffset, TyElement, i, true);
+     if (Coherent)
+       air.CreateDeviceCoherentStore(*Component, Ptr);
+     else
+@@ -2808,7 +2710,7 @@
+   if (!Float)
+     return Float.takeError();
+ 
+-  return ir.CreateZExt(ir.CreateBitCast(air.CreateConvertToHalf(*Float), ir.getInt16Ty()), ir.getInt32Ty());
++  return ir.CreateZExt(ir.CreateBitCast(air.CreateConvertToHalfTowardZero(*Float), ir.getInt16Ty()), ir.getInt32Ty());
+ }
+ 
+ llvm::Expected<llvm::Value *>
+@@ -2850,20 +2752,25 @@
+   auto Mode = asU32(Call.getArgOperand(1));
+   if (!Mode)
+     return unsupported("dxil: non-constant barrier mode");
++  BuildBarrier(*Mode);
++  return (llvm::Value *)nullptr;
++}
++
++void
++Converter::BuildBarrier(uint32_t Mode) {
+   uint32_t Flags = 0;
+-  if (*Mode & (2 | 4))
++  if (Mode & (2 | 4))
+     Flags |= (uint32_t)MemFlags::Device | (uint32_t)MemFlags::Texture;
+-  if (*Mode & 8)
++  if (Mode & 8)
+     Flags |= (uint32_t)MemFlags::Threadgroup;
+   // UAVFenceGlobal = 2
+   // UAVFenceThreadGroup = 4
+   // TGSMFence = 8
+-  if ((*Mode & (2 | 4 | 8)) && SupportsNonExecutionBarrier())
+-    air.CreateAtomicFence((MemFlags)Flags, (*Mode & 2) ? ThreadScope::Device : ThreadScope::Threadgroup);
++  if ((Mode & (2 | 4 | 8)) && SupportsNonExecutionBarrier())
++    air.CreateAtomicFence((MemFlags)Flags, (Mode & 2) ? ThreadScope::Device : ThreadScope::Threadgroup);
+   // SyncThreadGroup = 1
+-  if ((*Mode & 1) || !(SupportsNonExecutionBarrier()))
++  if ((Mode & 1) || !(SupportsNonExecutionBarrier()))
+     air.CreateBarrier((MemFlags)Flags);
+-  return (llvm::Value *)nullptr;
+ }
+ 
+ llvm::Expected<llvm::Value *>
+@@ -3138,20 +3045,50 @@
+     );
+   }
+ 
++  // MGT: the sampler's LOD bias, and the least LOD that the view and the shader allow, as the converter of older
++  // shaders has them. A compute shader samples with its quads' gradients, and compares at their level of detail.
++  auto LODBias = ir.CreateBitCast(ir.CreateTrunc(SamplerDescriptor->Metadata, ir.getInt32Ty()), ir.getFloatTy());
++  auto LODClamp = [&](unsigned Operand) -> llvm::Expected<llvm::Value *> {
++    llvm::Value *Least =
++        ir.CreateBitCast(ir.CreateTrunc(TextureDescriptor->Metadata, ir.getInt32Ty()), ir.getFloatTy());
++    if (Operand < Call.arg_size() && !isa<UndefValue>(Call.getArgOperand(Operand))) {
++      auto Shader = Get(Call.getArgOperand(Operand));
++      if (!Shader)
++        return Shader.takeError();
++      Least = air.CreateFPBinOp(AIRBuilder::fmax, Least, *Shader);
++    }
++    return Least;
++  };
++  bool Cube = TextureDescriptor->ResourceKindLogical == Texture::texturecube ||
++              TextureDescriptor->ResourceKindLogical == Texture::texturecube_array ||
++              TextureDescriptor->ResourceKindLogical == Texture::depthcube ||
++              TextureDescriptor->ResourceKindLogical == Texture::depthcube_array;
++  if (Cube)
++    Sampler = SamplerDescriptor->CubeSamplerHandle;
++  // a bias of a gradient's level of detail: 2^bias times the gradient
++  auto Biased = [&](llvm::Value *Gradient, llvm::Value *Bias) {
++    return ir.CreateFMul(
++        Gradient, ir.CreateVectorSplat(
++                      cast<FixedVectorType>(Gradient->getType())->getNumElements(),
++                      air.CreateFPUnOp(AIRBuilder::exp2, Bias)
++                  )
++    );
++  };
++  auto QuadGradients = [&] {
++    auto Lane = [&](uint16_t i) { return QuadShuffle(Coord, ir.getInt16(i)); };
++    auto *First = Lane(0);
++    return std::make_pair(ir.CreateFSub(Lane(1), First), ir.CreateFSub(Lane(2), First));
++  };
++
+   llvm::Value *Value = nullptr, *Residency = nullptr;
+   if (OpId == kOpSampleLevel) {
+     auto Level = Get(Call.getArgOperand(10));
+     if (!Level)
+       return Level.takeError();
+     std::tie(Value, Residency) = air.CreateSample(
+-        Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_level{*Level}
++        Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset,
++        sample_level{ir.CreateFAdd(*Level, LODBias)}
+     );
+-  } else if (OpId == kOpSampleBias) {
+-    auto Bias = Get(Call.getArgOperand(10));
+-    if (!Bias)
+-      return Bias.takeError();
+-    std::tie(Value, Residency) =
+-        air.CreateSample(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_bias{*Bias});
+   } else if (OpId == kOpSampleCmpLevelZero || OpId == kOpSampleCmpLevel) {
+     // SampleCmpLevel (Shader Model 6.7) is SampleCmpLevelZero with the level given (operand 11).
+     auto Reference = Get(Call.getArgOperand(10));
+@@ -3162,75 +3099,99 @@
+       auto Level = Get(Call.getArgOperand(11));
+       if (!Level)
+         return Level.takeError();
+-      Lod = *Level;
++      Lod = ir.CreateFAdd(*Level, LODBias);
+     }
+     std::tie(Value, Residency) = air.CreateSampleCmp(
+         Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset,
+         sample_level{Lod}
+     );
+-  } else if (OpId == kOpSampleCmp) {
++  } else if (OpId == kOpSampleCmp || OpId == kOpSampleCmpBias) {
+     auto Reference = Get(Call.getArgOperand(10));
+     if (!Reference)
+       return Reference.takeError();
+-    auto Clamp = Get(Call.getArgOperand(11));
++    llvm::Value *Bias = LODBias;
++    if (OpId == kOpSampleCmpBias) { // Shader Model 6.8
++      auto ShaderBias = Get(Call.getArgOperand(11));
++      if (!ShaderBias)
++        return ShaderBias.takeError();
++      Bias = ir.CreateFAdd(Bias, *ShaderBias);
++    }
++    auto Clamp = LODClamp(OpId == kOpSampleCmpBias ? 12 : 11);
+     if (!Clamp)
+       return Clamp.takeError();
+-    std::tie(Value, Residency) = air.CreateSampleCmp(
+-        Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset,
+-        sample_bias{air.getFloat(0)}, sample_min_lod_clamp{*Clamp}
+-    );
+-  } else if (OpId == kOpSampleGrad) {
+-    auto DDX0 = Get(Call.getArgOperand(10));
+-    if (!DDX0)
+-      return DDX0.takeError();
+-    auto DDX1 = Get(Call.getArgOperand(11));
+-    if (!DDX1)
+-      return DDX1.takeError();
+-    auto DDX2 = Get(Call.getArgOperand(12));
+-    if (!DDX2)
+-      return DDX2.takeError();
+-    auto DDY0 = Get(Call.getArgOperand(13));
+-    if (!DDY0)
+-      return DDY0.takeError();
+-    auto DDY1 = Get(Call.getArgOperand(14));
+-    if (!DDY1)
+-      return DDY1.takeError();
+-    auto DDY2 = Get(Call.getArgOperand(15));
+-    if (!DDY2)
+-      return DDY2.takeError();
+-    switch (TextureDescriptor->ResourceKindLogical) {
+-    case Texture::texture1d:
+-    case Texture::texture1d_array:
+-      std::tie(Value, Residency) = air.CreateSampleGrad(
+-          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, *DDX0}),
+-          MakeVec({*DDY0, *DDY0}), Offset
++    if (compute_) {
++      auto *Level = air.CreateFPBinOp(
++          AIRBuilder::fmax, *Clamp, ir.CreateFAdd(QuadLOD(Texture, TextureDescriptor->ResourceHandle, Coord, Cube), Bias)
+       );
+-      break;
+-    case Texture::texture2d:
+-    case Texture::texture2d_array:
+-    case Texture::depth2d:
+-    case Texture::depth2d_array:
+-      std::tie(Value, Residency) = air.CreateSampleGrad(
+-          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, *DDX1}),
+-          MakeVec({*DDY0, *DDY1}), Offset
++      std::tie(Value, Residency) = air.CreateSampleCmp(
++          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset, sample_level{Level}
+       );
+-      break;
+-    case Texture::texture3d:
+-    case Texture::texturecube:
+-    case Texture::texturecube_array:
+-    case Texture::depthcube:
+-    case Texture::depthcube_array:
++    } else {
++      std::tie(Value, Residency) = air.CreateSampleCmp(
++          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset, sample_bias{Bias},
++          sample_min_lod_clamp{*Clamp}
++      );
++    }
++  } else if (OpId == kOpSampleGrad || OpId == kOpSampleCmpGrad) {
++    unsigned First = OpId == kOpSampleGrad ? 10 : 11; // SampleCmpGrad (Shader Model 6.8): after the reference
++    llvm::Value *Reference = nullptr;
++    if (OpId == kOpSampleCmpGrad) {
++      auto Compared = Get(Call.getArgOperand(10));
++      if (!Compared)
++        return Compared.takeError();
++      Reference = *Compared;
++    }
++    llvm::Value *Gradient[6];
++    for (unsigned i = 0; i < 6; i++) {
++      auto Part = Get(Call.getArgOperand(First + i));
++      if (!Part)
++        return Part.takeError();
++      Gradient[i] = *Part;
++    }
++    auto Clamp = LODClamp(First + 6);
++    if (!Clamp)
++      return Clamp.takeError();
++    auto Vector = [&](unsigned i) -> llvm::Value * {
++      switch (TextureDescriptor->ResourceKindLogical) {
++      case Texture::texture1d:
++      case Texture::texture1d_array:
++        return MakeVec({Gradient[i], Gradient[i]});
++      case Texture::texture2d:
++      case Texture::texture2d_array:
++      case Texture::depth2d:
++      case Texture::depth2d_array:
++        return MakeVec({Gradient[i], Gradient[i + 1]});
++      default:
++        return MakeVec({Gradient[i], Gradient[i + 1], Gradient[i + 2]});
++      }
++    };
++    std::tie(Value, Residency) = air.CreateSampleGrad(
++        Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Biased(Vector(0), LODBias),
++        Biased(Vector(3), LODBias), *Clamp, Offset, Reference
++    );
++  } else { // Sample, SampleBias
++    llvm::Value *Bias = LODBias;
++    if (OpId == kOpSampleBias) {
++      auto ShaderBias = Get(Call.getArgOperand(10));
++      if (!ShaderBias)
++        return ShaderBias.takeError();
++      Bias = ir.CreateFAdd(Bias, *ShaderBias);
++    }
++    auto Clamp = LODClamp(OpId == kOpSampleBias ? 11 : 10);
++    if (!Clamp)
++      return Clamp.takeError();
++    if (compute_) {
++      auto [DX, DY] = QuadGradients();
+       std::tie(Value, Residency) = air.CreateSampleGrad(
+-          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, *DDX1, *DDX2}),
+-          MakeVec({*DDY0, *DDY1, *DDY2}), Offset
++          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Biased(DX, Bias), Biased(DY, Bias), *Clamp,
++          Offset
+       );
+-      break;
+-    default:
+-      break;
++    } else {
++      std::tie(Value, Residency) = air.CreateSample(
++          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_bias{Bias},
++          sample_min_lod_clamp{*Clamp}
++      );
+     }
+-  } else {
+-    std::tie(Value, Residency) =
+-        air.CreateSample(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset);
+   }
+   if (!Value)
+     return unsupported("dxil: sampling operation failed");
+@@ -3317,6 +3278,27 @@
+     );
+   }
+ 
++  bool Cube = cast<FixedVectorType>(Coord->getType())->getNumElements() == 3; // MGT
++  if (Cube)
++    Sampler = SamplerDescriptor->CubeSamplerHandle;
++  // MGT: a gather's offset can be up to 32 texels and not known before it runs; Metal's is from -8 to 7. Any other moves
++  // the coordinate instead, in texels of the view's first mip.
++  auto Near = [](llvm::Value *V) {
++    auto *Number = dyn_cast<ConstantInt>(V);
++    return isa<UndefValue>(V) || (Number && Number->getSExtValue() >= -8 && Number->getSExtValue() <= 7);
++  };
++  if (!Cube && !(Near(*O0) && Near(*O1))) {
++    Offset = ir.CreateAShr(ir.CreateShl(Offset, 26), 26); // six bits: from -32 to 31
++    auto *Size = MakeVec(
++        {air.CreateTextureQuery(Texture, TextureDescriptor->ResourceHandle, Texture::width, ir.getInt32(0)),
++         air.CreateTextureQuery(Texture, TextureDescriptor->ResourceHandle, Texture::height, ir.getInt32(0))}
++    );
++    Coord = ir.CreateFAdd(
++        Coord, ir.CreateFDiv(air.CreateConvertToFloat(Offset, Signedness::Signed), air.CreateConvertToFloat(Size))
++    );
++    Offset = air.getInt2(0, 0);
++  }
++
+   llvm::Value *Value = nullptr, *Residency = nullptr;
+   if (OpId == kOpTextureGatherCmp) {
+     auto Reference = Get(Call.getArgOperand(10));
+@@ -3345,6 +3327,8 @@
+     return Operand.takeError();
+ 
+   AIRBuilder::FPUnOp FPUnOp;
++  // MGT: Metal's fast tanh is NaN for a large number (1 or -1 in Direct3D), and so is its fast tan
++  bool Precise = OpId == kOpHtan || OpId == kOpTan;
+   switch (OpId) {
+   case kOpBfrev:
+     if (!(*Operand)->getType()->isIntegerTy())
+@@ -3356,6 +3340,10 @@
+   case kOpDerivFineY:
+     if (!(*Operand)->getType()->isFloatingPointTy())
+       return unsupported("dxil: derivative on a non-float operand");
++    if (compute_) // MGT
++      return QuadDerivative(
++          *Operand, OpId == kOpDerivCoarseY || OpId == kOpDerivFineY, OpId == kOpDerivFineX || OpId == kOpDerivFineY
++      );
+     return air.CreateDerivative(*Operand, OpId == kOpDerivCoarseY || OpId == kOpDerivFineY);
+   case kOpFAbs:
+     FPUnOp = AIRBuilder::fabs;
+@@ -3370,7 +3358,7 @@
+     FPUnOp = AIRBuilder::sin;
+     break;
+   case kOpTan:
+-    FPUnOp = AIRBuilder::sin;
++    FPUnOp = AIRBuilder::tan; // MGT: was sin
+     break;
+   case kOpAcos:
+     FPUnOp = AIRBuilder::acos;
+@@ -3422,7 +3410,7 @@
+   }
+   if (!(*Operand)->getType()->isFloatingPointTy())
+     return unsupported("dxil: float unary operation on a non-float operand");
+-  return air.CreateFPUnOp(FPUnOp, *Operand);
++  return air.CreateFPUnOp(FPUnOp, *Operand, !Precise);
+ }
+ 
+ llvm::Expected<llvm::Value *>
+@@ -3626,13 +3614,24 @@
+       auto ElementOffset = Get(Call.getArgOperand(4));
+       if (!ElementOffset)
+         return ElementOffset.takeError();
+-      ByteOffset = ir.CreateMul(ByteOffset, ir.getInt32(Buffer->StructureStride));
+-      ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
++      ByteOffset = StructuredWriteOffset(ByteOffset, Buffer->StructureStride, *ElementOffset); // MGT
+     }
+-    if ((*NewValue)->getType()->isIntegerTy(64))
+-      return EmitBufferAtomicRMW64(BinOp, Buffer->Pointer, ByteOffset, *NewValue);
+-    auto Index = ir.CreateLShr(ByteOffset, ir.getInt32(2));
+-    auto *Ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {Index});
++    if ((*NewValue)->getType()->isIntegerTy(64)) {
++      if (!atomic64_.native) { // MGT
++        auto *I64 = ir.getInt64Ty();
++        auto *Pointer = AtomicPointer(*Buffer, ByteOffset, I64);
++        if (atomic64_.split_buffers) {
++          SplitAtomic64(Pointer, BinOp, *NewValue);
++          return (llvm::Value *)UndefValue::get(I64);
++        }
++        return EmitLockedAtomic(WordAt(Pointer), BinOp, nullptr, *NewValue);
++      }
++      air.CreateAtomicMinMax64(
++          BinOp == AtomicRMWInst::UMax, AtomicPointer(*Buffer, ByteOffset, ir.getInt64Ty()), *NewValue
++      );
++      return (llvm::Value *)UndefValue::get(ir.getInt64Ty()); // no shader that does this uses it
++    }
++    auto *Ptr = AtomicPointer(*Buffer, ByteOffset, ir.getInt32Ty()); // MGT
+     auto Value = air.CreateAtomicRMW(BinOp, Ptr, *NewValue);
+     if (!Value)
+       return unsupported("dxil: atomic operation failed");
+@@ -3662,6 +3661,15 @@
+     Position = ir.CreateAdd(Position, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+     Position = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Position->getType()), Position);
+   }
++  if ((*NewValue)->getType()->isIntegerTy(64) && !atomic64_.native) // MGT
++    return EmitLockedAtomic(TexelWord(*Texture, Position, Slice, false), BinOp, nullptr, *NewValue);
++  if (Texture->SampleType == Texture::sample_float) { // MGT: a float exchange, which DXIL gives as one of its bits
++    auto *Bits = ir.CreateZExt(ir.CreateBitCast(*NewValue, ir.getInt32Ty()), ir.getInt64Ty());
++    auto Old = EmitLockedAtomic(TexelWord(*Texture, Position, Slice, true), BinOp, nullptr, Bits);
++    if (!Old)
++      return Old.takeError();
++    return ir.CreateBitCast(ir.CreateTrunc(*Old, ir.getInt32Ty()), (*NewValue)->getType());
++  }
+   if ((*NewValue)->getType()->isIntegerTy(64))
+     return EmitTextureAtomicRMW64(Call, BinOp, *Texture, Position, Slice, *NewValue);
+   auto *TyVector = FixedVectorType::get(GetTextureSampleType(Texture->SampleType), 4);
+@@ -3707,54 +3715,7 @@
+   return Before;
+ }
+ 
+-// Shader Model 6.6 64-bit atomics on a buffer. Metal's only 64-bit atomics are unsigned min and max on device memory,
+-// used as they are. Add, and, or and xor are made from 32-bit atomics on the two halves, which leaves the exact sum or
+-// bits in memory once every lane is done: and/or/xor work bit by bit, and an add carries into the high half when the
+-// low half wrapped. The value returned is the two halves as each atomic saw them. Signed min/max and exchange have no
+-// such form and are refused.
+ llvm::Expected<llvm::Value *>
+-Converter::EmitBufferAtomicRMW64(llvm::AtomicRMWInst::BinOp BinOp, llvm::Value *Pointer, llvm::Value *ByteOffset,
+-                                 llvm::Value *NewValue) {
+-  auto *I32 = ir.getInt32Ty();
+-  auto *I64 = ir.getInt64Ty();
+-  switch (BinOp) {
+-  case AtomicRMWInst::UMax:
+-  case AtomicRMWInst::UMin: {
+-    // Metal's 64-bit max and min return nothing (MSL atomic_max_explicit on atomic_ulong is void). A shader that uses
+-    // the old value gets the location as read just before: right unless another lane changed it in between.
+-    auto *Ptr = ir.CreateGEP(I64, ir.CreateBitCast(Pointer, I64->getPointerTo(1)), {ir.CreateLShr(ByteOffset, 3)});
+-    auto *Before = ir.CreateLoad(I64, Ptr, true);
+-    air.CreateAtomicMinMax64(BinOp == AtomicRMWInst::UMax, Ptr, NewValue);
+-    return Before;
+-  }
+-  case AtomicRMWInst::Add:
+-  case AtomicRMWInst::And:
+-  case AtomicRMWInst::Or:
+-  case AtomicRMWInst::Xor: {
+-    auto *Index = ir.CreateLShr(ByteOffset, 2);
+-    auto *LoPtr = ir.CreateGEP(I32, Pointer, {Index});
+-    auto *HiPtr = ir.CreateGEP(I32, Pointer, {ir.CreateAdd(Index, ir.getInt32(1))});
+-    auto *Lo = ir.CreateTrunc(NewValue, I32);
+-    llvm::Value *Hi = ir.CreateTrunc(ir.CreateLShr(NewValue, 32), I32);
+-    auto *OldLo = air.CreateAtomicRMW(BinOp, LoPtr, Lo);
+-    if (!OldLo)
+-      return unsupported("dxil: atomic operation failed");
+-    if (BinOp == AtomicRMWInst::Add) {
+-      // The low half wrapped when old + added is below what was added.
+-      auto *Carry = ir.CreateZExt(ir.CreateICmpULT(ir.CreateAdd(OldLo, Lo), Lo), I32);
+-      Hi = ir.CreateAdd(Hi, Carry);
+-    }
+-    auto *OldHi = air.CreateAtomicRMW(BinOp, HiPtr, Hi);
+-    if (!OldHi)
+-      return unsupported("dxil: atomic operation failed");
+-    return ir.CreateOr(ir.CreateZExt(OldLo, I64), ir.CreateShl(ir.CreateZExt(OldHi, I64), 32));
+-  }
+-  default:
+-    return unsupported("dxil: 64-bit atomic signed min/max or exchange (Metal has only unsigned 64-bit min and max)");
+-  }
+-}
+-
+-llvm::Expected<llvm::Value *>
+ Converter::EmitAtomicCmpXchg(const CallInst &Call) {
+   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
+   if (!Handle)
+@@ -3777,14 +3738,14 @@
+       auto ElementOffset = Get(Call.getArgOperand(3));
+       if (!ElementOffset)
+         return ElementOffset.takeError();
+-      ByteOffset = ir.CreateMul(ByteOffset, ir.getInt32(Buffer->StructureStride));
+-      ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
++      ByteOffset = StructuredWriteOffset(ByteOffset, Buffer->StructureStride, *ElementOffset); // MGT
+     }
+-    // Metal has no 64-bit compare-and-swap.
+-    if ((*NewValue)->getType()->isIntegerTy(64))
+-      return unsupported("dxil: 64-bit atomic compare-exchange (Metal has no 64-bit compare-and-swap)");
+-    auto Index = ir.CreateLShr(ByteOffset, ir.getInt32(2));
+-    auto *Ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {Index});
++    if ((*NewValue)->getType()->isIntegerTy(64)) { // MGT
++      auto *I64 = ir.getInt64Ty();
++      auto *Pointer = AtomicPointer(*Buffer, ByteOffset, I64);
++      return EmitLockedAtomic(WordAt(Pointer), AtomicRMWInst::Xchg, *Compare, *NewValue);
++    }
++    auto *Ptr = AtomicPointer(*Buffer, ByteOffset, ir.getInt32Ty()); // MGT
+     auto Result = ir.CreateAtomicCmpXchg(
+         Ptr, *Compare, *NewValue, MaybeAlign(), AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
+     );
+@@ -3814,9 +3775,17 @@
+     Position = ir.CreateAdd(Position, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+     Position = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Position->getType()), Position);
+   }
+-  // Metal has no 64-bit compare-and-swap on textures either.
+-  if ((*NewValue)->getType()->isIntegerTy(64))
+-    return unsupported("dxil: 64-bit atomic compare-exchange on a typed resource (Metal has no 64-bit compare-and-swap)");
++  if ((*NewValue)->getType()->isIntegerTy(64)) // MGT
++    return EmitLockedAtomic(TexelWord(*Texture, Position, Slice, false), AtomicRMWInst::Xchg, *Compare, *NewValue);
++  if (Texture->SampleType == Texture::sample_float) { // MGT: a float's compare is of its bits
++    auto Bits = [&](llvm::Value *V) { return ir.CreateZExt(ir.CreateBitCast(V, ir.getInt32Ty()), ir.getInt64Ty()); };
++    auto Old = EmitLockedAtomic(
++        TexelWord(*Texture, Position, Slice, true), AtomicRMWInst::Xchg, Bits(*Compare), Bits(*NewValue)
++    );
++    if (!Old)
++      return Old.takeError();
++    return ir.CreateBitCast(ir.CreateTrunc(*Old, ir.getInt32Ty()), (*NewValue)->getType());
++  }
+   auto *TyElement = GetTextureSampleType(Texture->SampleType);
+   auto *TyVector = FixedVectorType::get(TyElement, 4);
+   auto *Cmp = ir.CreateInsertElement(PoisonValue::get(TyVector), *Compare, 0ull);
+@@ -3904,6 +3873,22 @@
+     );
+   }
+ 
++  if (compute_) { // MGT
++    bool Cube = TextureDescriptor->ResourceKindLogical == Texture::texturecube ||
++                TextureDescriptor->ResourceKindLogical == Texture::texturecube_array ||
++                TextureDescriptor->ResourceKindLogical == Texture::depthcube ||
++                TextureDescriptor->ResourceKindLogical == Texture::depthcube_array;
++    auto *LOD = QuadLOD(Texture, TextureDescriptor->ResourceHandle, Coord, Cube);
++    if (!*Clamped)
++      return LOD;
++    auto *Mips = air.CreateTextureQuery(
++        Texture, TextureDescriptor->ResourceHandle, Texture::num_mip_levels, ir.getInt32(0)
++    );
++    auto *Last = air.CreateConvertToFloat(ir.CreateSub(Mips, ir.getInt32(1)), Signedness::Unsigned);
++    return air.CreateFPBinOp(
++        AIRBuilder::fmin, air.CreateFPBinOp(AIRBuilder::fmax, LOD, ConstantFP::get(ir.getFloatTy(), 0.0)), Last
++    );
++  }
+   return air.CreateCalculateLOD(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, *Clamped);
+ }
+ 
+@@ -3941,7 +3926,8 @@
+   if (!LaneId)
+     return LaneId.takeError();
+ 
+-  return air.CreateShuffle(*Value, ir.CreateTrunc(*LaneId, ir.getInt16Ty()), Quad);
++  auto *Lane = ir.CreateTrunc(*LaneId, ir.getInt16Ty());
++  return Quad ? QuadShuffle(*Value, Lane) : ShuffleScalar(*Value, Lane); // MGT: of any type
+ }
+ 
+ llvm::Expected<llvm::Value *>
+@@ -3954,6 +3940,10 @@
+   if (!Kind)
+     return unsupported("dxil: non-constant quadOp kind");
+ 
++  // MGT: a quad's values of any type; Metal's own exchange takes neither one-bit nor 64-bit ones
++  auto Width = (*Value)->getType()->getPrimitiveSizeInBits();
++  if (Width == 1 || Width == 64)
++    return QuadShuffle(*Value, ir.CreateXor(QuadLane(), ir.getInt16(*Kind + 1)));
+   return air.CreateQuadShuffleXor(*Value, *Kind + 1);
+ }
+ 
+@@ -4248,14 +4238,14 @@
+     return unsupported("dxil: no eval interpolant");
+ 
+   if (Type->isFloatTy() || Type->isHalfTy()) {
+-    auto &[ArgIndex, Perspective] = iter->second;
++    auto &[ArgIndex, Perspective, Half] = iter->second;
+ 
+     if (OpId == kOpEvalSampleIndex) {
+       auto SampleIndex = Get(Call.getArgOperand(4));
+       if (!SampleIndex)
+         return SampleIndex.takeError();
+       return ir.CreateExtractElement(
+-          air.CreateInterpolateAtSample(ctx.function->getArg(ArgIndex), *SampleIndex, Perspective), Lane
++          air.CreateInterpolateAtSample(ctx.function->getArg(ArgIndex), *SampleIndex, Perspective, Half), Lane
+       );
+     } else if (OpId == kOpEvalSnapped) {
+       auto X = Get(Call.getArgOperand(4));
+@@ -4273,58 +4263,15 @@
+       );
+       auto OffsetFloat = ir.CreateFMul(air.CreateConvertToFloat(Truncated), air.getFloat2(1.0f / 16.0f, 1.0f / 16.0f));
+       return ir.CreateExtractElement(
+-          air.CreateInterpolateAtOffset(ctx.function->getArg(ArgIndex), OffsetFloat, Perspective), Lane
++          air.CreateInterpolateAtOffset(ctx.function->getArg(ArgIndex), OffsetFloat, Perspective, Half), Lane
+       );
+     } else {
+       return ir.CreateExtractElement(
+-          air.CreateInterpolateAtCentroid(ctx.function->getArg(ArgIndex), Perspective), Lane
++          air.CreateInterpolateAtCentroid(ctx.function->getArg(ArgIndex), Perspective, Half), Lane
+       );
+     }
+   }
+   return unsupported("dxil: unsupported eval type");
+-}
+-
+-llvm::Expected<llvm::Value *>
+-Converter::EmitWaveActiveAllEqual(const CallInst &Call) {
+-  auto Operand = Get(Call.getArgOperand(1));
+-  if (!Operand)
+-    return Operand.takeError();
+-
+-  if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
+-    return unsupported("dxil: 64-bit wave ops not supported");
+-
+-  auto *Value = *Operand;
+-
+-  if (Value->getType()->isFPOrFPVectorTy()) {
+-    if (auto TyVec = dyn_cast<FixedVectorType>(Value->getType())) {
+-      if (TyVec->getElementType()->isFloatTy()) {
+-        Value = ir.CreateBitCast(Value, FixedVectorType::get(ir.getInt32Ty(), TyVec->getNumElements()));
+-      } else if (TyVec->getElementType()->isHalfTy()) {
+-        Value = ir.CreateBitCast(Value, FixedVectorType::get(ir.getInt16Ty(), TyVec->getNumElements()));
+-      } else {
+-        return unsupported("dxil: unhandled floating point type");
+-      }
+-    } else if (Value->getType()->isFloatTy()) {
+-      Value = ir.CreateBitCast(Value, ir.getInt32Ty());
+-    } else if (Value->getType()->isHalfTy()) {
+-      Value = ir.CreateBitCast(Value, ir.getInt16Ty());
+-    } else {
+-      return unsupported("dxil: unhandled floating point type");
+-    }
+-  }
+-
+-  llvm::Value *ValueFirst = air.CreateSIMDBroadcastFirst(Value);
+-
+-  auto *Result = ir.CreateICmpEQ(Value, ValueFirst);
+-  if (auto TyVec = dyn_cast<FixedVectorType>(Result->getType())) {
+-    llvm::Value *Ret = Constant::getNullValue(Result->getType());
+-    for (unsigned i = 0; i < TyVec->getNumElements(); i++) {
+-      Ret = ir.CreateInsertElement(Ret, air.CreateSIMDAllAny(ir.CreateExtractElement(Result, i), false), i);
+-    }
+-    return Ret;
+-  } else {
+-    return air.CreateSIMDAllAny(Result, false);
+-  }
+ }
+ 
+ llvm::Expected<llvm::Value *>
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -2,13 +2,17 @@
+ 
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/STLFunctionalExtras.h"
+ #include "llvm/ADT/StringRef.h"
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/Support/Error.h"
+ 
++#include "../dxil_atomic64.hpp"
+ #include "../dxil_metadata.hpp"
+ #include "air_builder.hpp"
+ #include "dxbc_binding_map.hpp"
++#include <functional>
++#include <optional>
+ 
+ namespace dxmt::dxbc {
+ struct context;
+@@ -95,8 +99,10 @@
+   );
+   llvm::Type *GetTextureSampleType(llvm::air::Texture::SampleType SampleType);
+   llvm::Value *GetSamplePos(llvm::Value *SampleCount, llvm::Value *Index);
+-  llvm::Value *CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index);
+-  llvm::Value *CreateWordPointer(dxbc::BufferDescriptor &Buffer, llvm::Value *Base, unsigned Word);
++  llvm::Value *CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index, bool Write = false);
++  llvm::Value *CreateWordPointer(dxbc::BufferDescriptor &Buffer, llvm::Value *Base, unsigned Word, bool Write = false);
++  llvm::Value *StructuredWriteOffset(llvm::Value *Index, uint32_t Stride, llvm::Value *Offset); // MGT
++  llvm::Value *AtomicPointer(dxbc::BufferDescriptor &Buffer, llvm::Value *ByteOffset, llvm::Type *Type); // MGT
+   llvm::Value *TryEmitStructuredLoadVector(
+       const llvm::CallInst &Call, dxbc::BufferDescriptor &Buffer, llvm::Value *Index, bool Coherent
+   );
+@@ -118,16 +124,12 @@
+   llvm::Expected<llvm::Value *> EmitCreateHandleFromHeap(llvm::CallInst &Call);
+   llvm::Optional<dxmt::dxbc::ConstantBufferDescriptor> GetConstantBufferDescriptor(const HandleInfo &Handle);
+   llvm::Expected<llvm::Value *> EmitDot2AddHalf(llvm::CallInst &Call);
+-  llvm::Expected<llvm::Value *> EmitWaveMatch(llvm::CallInst &Call);
+-  llvm::Expected<llvm::Value *> EmitWaveMultiPrefixOp(llvm::CallInst &Call);
+-  llvm::Expected<llvm::Value *> EmitWaveMultiPrefixBitCount(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitIsHelperLane(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitTextureAtomicRMW64(const llvm::CallInst &Call, llvm::AtomicRMWInst::BinOp BinOp, const dxmt::dxbc::TextureDescirptor &Descriptor, llvm::Value *Position, llvm::Value *Slice, llvm::Value *NewValue);
+-  llvm::Expected<llvm::Value *> EmitBufferAtomicRMW64(llvm::AtomicRMWInst::BinOp BinOp, llvm::Value *Pointer, llvm::Value *ByteOffset, llvm::Value *NewValue);
+   llvm::Value *ShuffleScalar(llvm::Value *Value, llvm::Value *Lane);
+   llvm::Value *CreateRawComponentPointer(
+       dxmt::dxbc::BufferDescriptor &Buffer, llvm::Value *Base, llvm::Value *ByteOffset, llvm::Type *TyElement,
+-      unsigned Component
++      unsigned Component, bool Write = false
+   );
+   llvm::Expected<llvm::Value *> EmitAnnotateHandle(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitCbufferLoadLegacy(llvm::CallInst &Call);
+@@ -144,6 +146,7 @@
+   llvm::Expected<llvm::Value *> EmitLegacyF32ToF16(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitUnaryBits(const llvm::CallInst &Call, uint32_t OpId);
+   llvm::Expected<llvm::Value *> EmitBarrier(llvm::CallInst &Call);
++  void BuildBarrier(uint32_t Mode);
+   llvm::Expected<llvm::Value *> EmitLoadInput(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitStoreOutput(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitSample(const llvm::CallInst &Call, uint32_t OpId);
+@@ -166,7 +169,6 @@
+   llvm::Expected<llvm::Value *> EmitLoadOutputControlPoint(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitLoadPatchConstant(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitEval(const llvm::CallInst &Call, uint32_t OpId);
+-  llvm::Expected<llvm::Value *> EmitWaveActiveAllEqual(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitMSAD(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitBitfieldInsert(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitCbufferLoad(const llvm::CallInst &Call);
+@@ -180,10 +182,66 @@
+   llvm::Expected<llvm::Value *> EmitRayQueryOp(llvm::CallInst &Call, uint32_t OpId);
+   // MGT: ray tracing shaders (dxil_converter_rayshader.cpp)
+   llvm::Expected<llvm::Value *> EmitRayShaderOp(llvm::CallInst &Call, uint32_t OpId);
++  // MGT: wave operations, and quads and derivatives in compute shaders (dxil_converter_lanes.cpp)
++  using Combine = llvm::function_ref<llvm::Value *(llvm::Value *, llvm::Value *)>;
++  bool helper_waves_ = true; // helper lanes take part in wave operations
++  bool compute_ = false;
++  bool quads_2d_ = false; // this compute shader's quads are 2x2 blocks of thread IDs
++  uint32_t threads_[3] = {1, 1, 1};
++  llvm::Value *quad_thread_[3] = {};
++  void InitializeLanes();
++  llvm::Value *QuadGroupThread(unsigned Component);
++  llvm::Value *QuadThreadId(ThreadBuiltin Kind, unsigned Component);
++  llvm::Value *WithoutHelpers(llvm::Value *Condition);
++  llvm::Value *LanesWhere(llvm::Value *Condition);
++  llvm::Value *LowestLane(llvm::Value *Lanes);
++  llvm::Value *LaneMaskWords(llvm::Value *Mask, llvm::Type *Type);
++  llvm::Value *OverLanes(
++      llvm::Value *Value, llvm::Value *Identity,
++      llvm::function_ref<llvm::Value *(llvm::Value *Lane, llvm::Value *Theirs)> Count, const Combine &Combine
++  );
++  llvm::Value *WaveReduce(
++      llvm::air::AIRBuilder::SIMDOp Op, llvm::Value *Value, bool Signed, bool Prefix, llvm::Value *Group = nullptr
++  );
++  llvm::Expected<llvm::Value *> EmitWaveOp(const llvm::CallInst &Call, uint32_t OpId);
++  llvm::Value *QuadShuffle(llvm::Value *Value, llvm::Value *Lane);
++  llvm::Value *QuadLane();
++  llvm::Value *QuadDerivative(llvm::Value *Value, bool Y, bool Fine);
++  llvm::Value *QuadLOD(const llvm::air::Texture &Texture, llvm::Value *Handle, llvm::Value *Coord, bool Cube);
++  llvm::Expected<llvm::Value *> EmitBarrierBy(const llvm::CallInst &Call, uint32_t OpId);
++  // MGT: 64-bit atomics (dxil_converter_atomic64.cpp)
++  struct Word64 {
++    llvm::Value *key; // what identifies the word, for its lock
++    llvm::air::MemFlags memory;
++    llvm::Value *pointer; // to a buffer's word, whose halves have atomics; null for others
++    std::function<llvm::Value *()> read;
++    std::function<void(llvm::Value *)> write;
++  };
++  Atomic64Use atomic64_;
++  void RequireMetal32();
++  llvm::Value *AtomicLocks();
++  Word64 WordAt(llvm::Value *Pointer);
++  Word64 TexelWord(
++      const dxmt::dxbc::TextureDescirptor &Descriptor, llvm::Value *Position, llvm::Value *Slice, bool Floats
++  );
++  void SplitAtomic64(llvm::Value *Pointer, llvm::AtomicRMWInst::BinOp Op, llvm::Value *Value);
++  llvm::Value *Locked(
++      const Word64 &Word, llvm::Value *Locks, llvm::function_ref<llvm::Value *(llvm::Value *)> Update,
++      std::optional<llvm::AtomicRMWInst::BinOp> Op, llvm::Value *Operand
++  );
++  llvm::Expected<llvm::Value *> EmitLockedAtomic(
++      const Word64 &Word, llvm::AtomicRMWInst::BinOp Op, llvm::Value *Compare, llvm::Value *Value
++  );
++  llvm::Expected<llvm::Value *> EmitSharedAtomic64(
++      llvm::Value *Pointer, llvm::AtomicRMWInst::BinOp Op, llvm::Value *Compare, llvm::Value *Value
++  );
+   // DirectX 12 mesh and amplification shaders (dxil_converter_mesh.cpp)
+   llvm::Expected<llvm::Value *> EmitMeshOp(llvm::CallInst &Call, uint32_t OpId);
+   llvm::Expected<llvm::Value *> EmitMeshThreadId(llvm::CallInst &Call, ThreadBuiltin Kind);
+   llvm::Expected<llvm::Value *> EmitStoreMeshOutput(const llvm::CallInst &Call, bool Primitive);
++  llvm::Expected<llvm::Value *> EmitStoreMeshRow(
++      const llvm::CallInst &Call, bool Primitive, uint32_t Id, uint32_t Row, uint32_t Col, bool Last
++  ); // MGT
+   llvm::Value *MeshSlotPointer(const dxmt::dxbc::MeshOutputElement &Element, bool Primitive, llvm::Value *Index);
+ };
+ 
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1389,7 +1389,7 @@
+ 
+   GPUHeapSlice
+   EncodeStaticSamplers(MTLD3D12RootSignature *pRootSig) {
+-    auto static_sampler_encode_size = sizeof(uint64_t) * pRootSig->NumStaticSamplers * 4;
++    auto static_sampler_encode_size = sizeof(uint64_t) * pRootSig->EncodedStaticSamplerQwords; // MGT
+     auto Samplers = allocator_->AllocateGPUHeap(static_sampler_encode_size, 64);
+     memcpy(Samplers.ptr, pRootSig->EncodedStaticSamplers, static_sampler_encode_size);
+     return Samplers;
+@@ -1404,7 +1404,7 @@
+     size_t bytes = std::max(sizeof(IndirectRenderCommandData), sizeof(IndirectComputeCommandData)) + 16;
+     if (pRootSig)
+       bytes += sizeof(uint64_t) * pRootSig->UploadQwords * Count + 64 +
+-               sizeof(uint64_t) * pRootSig->NumStaticSamplers * 4 + 64;
++               sizeof(uint64_t) * pRootSig->EncodedStaticSamplerQwords + 64;
+     if (Graphics) {
+       auto slot_mask = pso_graphics_ ? pso_graphics_->slot_mask : 0;
+       if (slot_mask)
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -2224,6 +2224,7 @@
+   DXMT_HOTPATCHABLE
+   void STDMETHODCALLTYPE
+   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
++    device_->CheckAtomicLocks(); // MGT
+     debug_hitch::NoteExecute();
+     std::vector<ExecutedList> lists(Count);
+     for (unsigned i = 0; i < Count; i++) {
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -230,6 +230,9 @@
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.UAVTexture.resource_id = texture_view.gpuResourceID;
+       gpu_storage.UAVTexture.metadata = TextureMetadata(Texture->arrayLength(View), 0);
++      // MGT: which texels these are, whatever view they are seen through (dxil_converter_atomic64.cpp)
++      gpu_storage.UAVTexture.padding[0] = (uint64_t)Texture;
++      gpu_storage.UAVTexture.padding[1] = (uint64_t)View.mip_start << 32 | (uint64_t)View.array_start;
+     }
+     return S_OK;
+   }
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -51,17 +51,22 @@
+ 
+ namespace dxmt {
+ 
+-// d3d12.shaderModel (default 6.0): the newest shader model reported. 6.6 is converted (dynamic resources through the
+-// descriptor heaps, 6.4-6.6 operations, unsigned 64-bit buffer atomics, unsigned 64-bit max and min on typed
+-// textures; not signed 64-bit atomics, exchange or compare-exchange), but a game told 6.6 may pick other shaders than
+-// it runs today, so it is asked for per game.
++// d3d12.shaderModel (MGT: default 6.8): the newest shader model reported. 6.8 is converted whole but for its optional
++// parts, which are answered "not there": work graphs, advanced texture operations (OPTIONS14) and 64-bit waves. A game
++// that picks worse shaders for a newer model is told an older one: 6.0, 6.5, 6.6 or 6.7.
++constexpr const char *kDefaultShaderModel = "6.8";
++constexpr auto kShaderModel68 = (D3D_SHADER_MODEL)0x68; // D3D_SHADER_MODEL_6_8
++
+ static D3D_SHADER_MODEL
+ ReportedShaderModel() {
+   static const D3D_SHADER_MODEL model = [] {
+-    auto text = Config::getInstance().getOption<std::string>("d3d12.shaderModel", "6.0");
+-    // 6.7 only for games that ask for it (Microsoft Flight Simulator 2024 won't start below it). Its optional parts
+-    // (advanced texture operations, writable MSAA textures) are answered "not there" (OPTIONS14 is all zero), so a
+-    // 6.7 shader may only add QuadAny/QuadAll and IsHelperLane, which the converter handles.
++    auto text = Config::getInstance().getOption<std::string>("d3d12.shaderModel");
++    if (text.empty()) // text options don't fall back to a default: one that isn't set is empty
++      text = kDefaultShaderModel;
++    if (text == "6.8") // MGT
++      return kShaderModel68;
++    // Microsoft Flight Simulator 2024 won't start below 6.7. Its optional parts (advanced texture operations, writable
++    // MSAA textures) are answered "not there" (OPTIONS14 is all zero).
+     if (text == "6.7")
+       return D3D_SHADER_MODEL_6_7;
+     if (text == "6.6")
+@@ -126,6 +131,9 @@
+ 
+   dxmt::mutex residency_lock_;
+   WMT::Reference<WMT::ResidencySet> residency_set_;
++  WMT::Reference<WMT::Buffer> atomic_locks_; // MGT
++  uint32_t *atomic_locks_words_ = nullptr;
++  uint64_t atomic_locks_address_ = 0;
+   std::map<uint64_t, BufferAllocation *> interval_map_;
+   // Allocations the game has evicted (by Metal handle, with their size): out of residency_set_ until MakeResident.
+   // What the game has evicted. `released`: it has left the residency set (macOS may page it); until then it is only
+@@ -205,6 +213,21 @@
+     mesh_icb_supported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+     mesh_shaders_supported = GetMTLDevice().supportsFamily(WMTGPUFamilyMetal3);
+ 
++    WMTBufferInfo locks{}; // MGT
++    locks.length = sizeof(uint32_t) * (kAtomicLocks + 2);
++    locks.options = WMTResourceOptions(WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked);
++    locks.memory.set(nullptr);
++    atomic_locks_ = GetMTLDevice().newBuffer(locks);
++    if (!atomic_locks_) {
++      ERR("Failed to create the table of locks of 64-bit atomics");
++      return E_OUTOFMEMORY;
++    }
++    atomic_locks_words_ = (uint32_t *)locks.memory.get();
++    std::memset(atomic_locks_words_, 0, locks.length);
++    atomic_locks_words_[0] = kAtomicLocks - 1;
++    atomic_locks_address_ = locks.gpu_address;
++    RegisterResidency(atomic_locks_);
++
+     return S_OK;
+   };
+ 
+@@ -213,12 +236,35 @@
+     return adapter_->GetMTLDevice();
+   };
+ 
++  // MGT: 6.6 brings 64-bit atomics on buffers to every shader. Nanite's are Metal's own, on Apple8 GPUs (M2) and later;
++  // with every pixel's under a lock it would be too slow to play, so older ones say 6.5.
++  D3D_SHADER_MODEL
++  ShaderModel() {
++    return GetMTLDevice().supportsFamily(WMTGPUFamilyApple8) ? ReportedShaderModel()
++                                                             : std::min(ReportedShaderModel(), D3D_SHADER_MODEL_6_5);
++  }
++
++  // MGT: the locks of 64-bit atomics, laid out as dxil_converter_atomic64.cpp says: more than run at once on any Apple
++  // GPU (its largest has 80 cores of 4 SIMD groups of 32 lanes)
++  static constexpr uint32_t kAtomicLocks = 1u << 14;
++
++  uint64_t
++  GetAtomicLocks() {
++    return atomic_locks_address_;
++  }
++
++  void
++  CheckAtomicLocks() {
++    if (__atomic_load_n(&atomic_locks_words_[kAtomicLocks + 1], __ATOMIC_RELAXED) &&
++        __atomic_exchange_n(&atomic_locks_words_[kAtomicLocks + 1], 0u, __ATOMIC_RELAXED))
++      ERR("A 64-bit atomic gave up waiting for its lock: its shader's result is wrong");
++  }
++
+   // Shader Model 6.6 64-bit atomics on typed resources (RWTexture2D<uint64_t> over R32G32_UINT, as Unreal Engine 5's
+   // Nanite writes its visibility buffer). Metal has them as atomic_max / atomic_min on RG32Uint textures made with
+   // MTLTextureUsageShaderAtomic, on Apple8 GPUs (M2) and later; textures get that usage on those GPUs only (see
+-  // PopulateWMTTextureInfo). Only unsigned InterlockedMax and InterlockedMin exist: the converter refuses a shader
+-  // that uses another 64-bit atomic on a typed resource. Answered only where Shader Model 6.6 is reported, since no
+-  // older shader has them.
++  // PopulateWMTTextureInfo). Only unsigned InterlockedMax and InterlockedMin exist: a shader with others does them
++  // under locks (MGT). Answered only where Shader Model 6.6 is reported, since no older shader has them.
+   bool
+   TypedAtomicInt64Supported() {
+     return ReportedShaderModel() >= D3D_SHADER_MODEL_6_6 && GetMTLDevice().supportsFamily(WMTGPUFamilyApple8);
+@@ -233,7 +279,7 @@
+   MeshShadersReported() {
+     static const bool enabled = Config::getInstance().getOption<bool>("d3d12.meshShaders", true);
+     // MGT: ray tracing alone brings 6.5, to games that asked for no mesh shaders
+-    static const bool asked = Config::getInstance().getOption<std::string>("d3d12.shaderModel", "6.0") != "6.0";
++    static const bool asked = Config::getInstance().getOption<std::string>("d3d12.shaderModel") != "6.0";
+     return enabled && (asked || !RaytracingReported()) && mesh_shaders_supported && ReportedShaderModel() >= D3D_SHADER_MODEL_6_5;
+   }
+ 
+@@ -454,7 +500,7 @@
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData);
+       // Asked about a newer model than this has, the answer is the newest it has, as on Windows: failing made games
+       // that ask once with 6_5 or 6_6 stop with "graphics card not supported".
+-      out->HighestShaderModel = std::min(ReportedShaderModel(), out->HighestShaderModel);
++      out->HighestShaderModel = std::min(ShaderModel(), out->HighestShaderModel);
+       return S_OK;
+     }
+     case D3D12_FEATURE_D3D12_OPTIONS: {
+@@ -483,6 +529,19 @@
+       out->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
+       return S_OK;
+     }
++    case (D3D12_FEATURE)53: { // MGT: D3D12_FEATURE_D3D12_OPTIONS21
++      struct Options21 { // D3D12_FEATURE_DATA_D3D12_OPTIONS21
++        UINT WorkGraphsTier;
++        UINT ExecuteIndirectTier; // 1.0 = 10
++        BOOL SampleCmpGradientAndBiasSupported;
++        BOOL ExtendedCommandInfoSupported;
++      };
++      if (DataSize != sizeof(Options21))
++        return E_INVALIDARG;
++      BOOL supported = ShaderModel() >= kShaderModel68 ? TRUE : FALSE;
++      *reinterpret_cast<Options21 *>(pFeatureData) = {0, 10, supported, supported};
++      return S_OK;
++    }
+     case D3D12_FEATURE_D3D12_OPTIONS16: {
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS16))
+         return E_INVALIDARG;
+@@ -526,7 +585,7 @@
+       // D3DMetal, which reports wave ops).
+       // Shader Model 6.6 has wave ops (they came with 6.0); reporting it reports them too.
+       static const bool wave_ops = Config::getInstance().getOption<bool>("d3d12.waveOps", false) ||
+-                                   ReportedShaderModel() >= D3D_SHADER_MODEL_6_6;
++                                   ShaderModel() >= D3D_SHADER_MODEL_6_6;
+       out->WaveOps = wave_ops ? TRUE : FALSE;
+       out->WaveLaneCountMin = wave_ops ? 32 : 0;
+       out->WaveLaneCountMax = wave_ops ? 32 : 0;
+@@ -585,7 +644,7 @@
+       out->MeshShaderPipelineStatsSupported = FALSE;
+       out->MeshShaderSupportsFullRangeRenderTargetArrayIndex = FALSE;
+       out->AtomicInt64OnTypedResourceSupported = TypedAtomicInt64Supported() ? TRUE : FALSE;
+-      out->AtomicInt64OnGroupSharedSupported = FALSE; // Metal has no 64-bit atomics on threadgroup memory
++      out->AtomicInt64OnGroupSharedSupported = ShaderModel() >= D3D_SHADER_MODEL_6_6 ? TRUE : FALSE; // MGT: under locks
+       out->DerivativesInMeshAndAmplificationShadersSupported = FALSE;
+       out->WaveMMATier = D3D12_WAVE_MMA_TIER_NOT_SUPPORTED;
+       return S_OK;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -174,6 +174,7 @@
+ 
+   size_t NumStaticSamplers;
+   uint64_t const *EncodedStaticSamplers;
++  size_t EncodedStaticSamplerQwords; // MGT: the samplers and what follows them
+ 
+   /**
+    * The root parameters through which a draw may read a constant buffer, for versions of small buffers (see
+@@ -337,6 +338,10 @@
+   virtual HRESULT UnregisterResidency(WMT::Allocation allocation) = 0;
+ 
+   virtual HRESULT RegisterResidencyAndVA(BufferAllocation *allocation) = 0;
++
++  // MGT: the address of the table of locks of 64-bit atomics, and whether one gave up waiting since the last call
++  virtual uint64_t GetAtomicLocks() = 0;
++  virtual void CheckAtomicLocks() = 0;
+ 
+   // MGT: ray tracing (d3d12_raytracing.hpp)
+   virtual void ChangeResidency(
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -66,6 +66,31 @@
+   return h.final();
+ }
+ 
++// MGT: whether a shader's waves can have 32 lanes, a SIMD group's: the least and the most it takes are in its
++// container's pipeline state validation part (PSVRuntimeInfo0). A game asks by making the pipeline, which must fail at
++// once and not when it is compiled.
++bool
++WavesFit(const D3D12_SHADER_BYTECODE &shader) {
++  auto *bytes = static_cast<const uint8_t *>(shader.pShaderBytecode);
++  auto word = [&](size_t at) {
++    uint32_t value = 0;
++    if (at + 4 <= shader.BytecodeLength)
++      memcpy(&value, bytes + at, 4);
++    return value;
++  };
++  constexpr uint32_t kPSV0 = 'P' | 'S' << 8 | 'V' << 16 | uint32_t('0') << 24;
++  uint32_t parts = bytes ? word(28) : 0;
++  for (uint32_t i = 0; i < parts && 32 + 4 * size_t(i) < shader.BytecodeLength; i++) {
++    size_t part = word(32 + 4 * size_t(i));
++    // the part's name and size, its first structure's size, then that: 16 bytes of the stage's, the least, the most
++    if (word(part) != kPSV0 || word(part + 4) < 28 || word(part + 8) < 24)
++      continue;
++    uint32_t least = word(part + 12 + 16), most = word(part + 12 + 20);
++    return least <= 32 && (!most || most >= 32);
++  }
++  return true;
++}
++
+ } // namespace
+ 
+ class MTLD3D12ComputePipelineStateImpl : public MTLD3D12Pageable<MTLD3D12ComputePipelineState> {
+@@ -93,6 +118,10 @@
+    */
+   HRESULT
+   Create(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc) {
++    if (!WavesFit(pDesc->CS)) {
++      WARN("CreatePipelineState: a compute shader for waves of another size than 32 lanes");
++      return E_INVALIDARG;
++    }
+     if (DeferPipelineCompilation()) {
+       deferred_ = std::make_unique<DeferredComputeDesc>(*pDesc);
+       pipeline_key_ = HashComputePipeline(deferred_->desc);
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -516,6 +516,29 @@
+   return true;
+ }
+ 
++// MGT: where a pixel shader has its user inputs, for the mesh shader of its pipeline (SM50_SHADER_MESH_VARYING_COLUMNS)
++static bool
++MakeMeshColumns(const D3D12_SHADER_BYTECODE &ps, VaryingList &list) {
++  using namespace microsoft;
++  CSignatureParser parser;
++  if (!ps.pShaderBytecode || FAILED(DXBCGetInputSignature(ps.pShaderBytecode, &parser)))
++    return false;
++  const D3D11_SIGNATURE_PARAMETER *params;
++  auto count = parser.GetParameters(&params);
++  for (UINT i = 0; i < count; i++) {
++    if (params[i].SystemValue != D3D10_SB_NAME_UNDEFINED || !params[i].Mask)
++      continue;
++    list.names.push_back(str::format(params[i].SemanticName, params[i].SemanticIndex));
++    list.entries.push_back({nullptr, params[i].Mask});
++  }
++  for (size_t i = 0; i < list.entries.size(); i++)
++    list.entries[i].name = list.names[i].c_str();
++  list.data.type = SM50_SHADER_MESH_VARYING_COLUMNS;
++  list.data.count = (uint32_t)list.entries.size();
++  list.data.entries = list.entries.data();
++  return true;
++}
++
+ static void
+ HashVaryingList(Sha1HashState &state, const VaryingList *list) {
+   if (!list)
+@@ -2248,7 +2271,7 @@
+  */
+ class MTLD3D12MeshGraphicsPipelineStateImpl : public MTLD3D12GraphicsPipelineStateImpl {
+   // Raise when the converter's output for mesh or amplification shaders changes: converted ones are kept on disk.
+-  static constexpr uint32_t kMeshConverterRevision = 1;
++  static constexpr uint32_t kMeshConverterRevision = 2;
+ 
+ public:
+   MTLD3D12MeshGraphicsPipelineStateImpl(MTLD3D12Device *pDevice) : MTLD3D12GraphicsPipelineStateImpl(pDevice) {
+@@ -2283,6 +2306,9 @@
+ 
+     auto &cache = D3D12ShaderCache::instance();
+ 
++    VaryingList columns; // MGT
++    const bool has_columns = MakeMeshColumns(pDesc->PS, columns);
++
+     // One of the two stages before the rasterizer: converted, or found among the shaders converted before.
+     auto compile_stage = [&](const D3D12_SHADER_BYTECODE &bytecode, char kind, const char *name,
+                              MTL_SHADER_REFLECTION &reflection, WMT::Reference<WMT::Function> &function) -> HRESULT {
+@@ -2304,6 +2330,11 @@
+       variant_state.update(shader_key);
+       variant_state.update(uint32_t(kind));
+       variant_state.update(kMeshConverterRevision);
++      if (kind == 'm' && has_columns) {
++        HashVaryingList(variant_state, &columns);
++        columns.data.next = rootsig.next;
++        rootsig.next = &columns.data;
++      }
+       if (pDesc->pRootSignature)
+         variant_state.update(rootsig.bytecode, rootsig.bytecode_length);
+       Sha1Digest variant_key = variant_state.final();
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -523,8 +523,11 @@
+ 
+         static_samplers_.emplace_back(std::move(sampler));
+       }
+-      EncodedStaticSamplers = static_samplers_encoded_.data();
+     }
++    // MGT: then the table of locks of 64-bit atomics, for the shaders that have them (dxil_converter_atomic64.cpp)
++    static_samplers_encoded_.push_back(device_->GetAtomicLocks());
++    EncodedStaticSamplers = static_samplers_encoded_.data();
++    EncodedStaticSamplerQwords = static_samplers_encoded_.size();
+ 
+     auto [offsets, total_qwords] = CalculateRootSignatureQwordOffsets(desc);
+     qword_offsets_ = offsets;
+--- a/src/d3d12/d3d12_shader_cache.cpp
++++ b/src/d3d12/d3d12_shader_cache.cpp
+@@ -36,7 +36,8 @@
+ // Alloy: raised whenever the shader converter's output changes for a shader that converted before (2: shader
+ // globals without a starting value are zero, 13 December 2026). Shaders saved by an older converter were otherwise
+ // used for good, so a converter fix never reached a game that had been run before.
+-constexpr uint64_t kD3D12ShaderCacheRevision = 5;
++// MGT: 6: the sampler's LOD bias and clamp, compute quads, helper lanes, 64-bit atomics (Shader Model 6.8).
++constexpr uint64_t kD3D12ShaderCacheRevision = 6;
+ 
+ /** Disk keys: a kind, then the digest. */
+ struct DiskKey {
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -42,7 +42,7 @@
+ namespace {
+ 
+ // Part of every stored shader's key: raised when dxil_converter_rayshader.cpp or MGTRayContext changes.
+-constexpr uint32_t kRayShaderRevision = 1;
++constexpr uint32_t kRayShaderRevision = 2;
+ 
+ // the name a library's function exports under: "name" of the C++ mangling "\x01?name@@..."
+ std::wstring

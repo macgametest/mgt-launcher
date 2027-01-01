@@ -1,0 +1,320 @@
+Subject: mgt: a translation gives the code lock back before the program's handlers run; diagnosis
+
+A translation holds the code lock as a reader. When an exception arrives in the middle of one and is passed on to the
+program, its handlers run on the same thread: they translate code themselves (a reader again, which waits for good
+behind a waiting writer) or never return to the translation (the reader stays behind). Either way every thread that
+translates stops. Seen as a protected game that waits idle at its start: one reader inside the lock that belongs to no
+thread, a memory hook waiting as a writer, two threads waiting behind it.
+
+- The thread carries a mark while it holds the lock for a translation. The exception path gives the lock back before
+  an exception is passed on; the translation's guard unlocks only what it still holds. A translation that starts while
+  the thread's last one never ended gives that one's lock back too.
+- An access violation or guard page violation raised by reading the instruction the thread is about to run (a page that
+  is no-access or a guard page until its first use) is raised to the program at that instruction, as an execute
+  access, as on Windows. Before, the program's handlers got it with the emulator's own state and the thread did not
+  go on.
+- Diagnosis (MGT_FEX_DIAG): a line for each exception that arrives during a translation (code, where, values), a line
+  when a writer waits over a second for the code lock with the translations in progress, four counters.
+
+---
+diff -ruN a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 21:08:57
++++ b/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 21:08:57
+@@ -1152,6 +1152,54 @@
+   };
+ }
+ 
++// MGT (trial): the code lock of a translation, as a reader, marked on the thread. An exception can arrive while the
++// translation runs; when it is passed on to the program, its handlers run on this thread and translate code themselves,
++// or leave for good. A reader that stayed behind, or one that asks again behind a waiting writer, stopped every thread
++// that translates (a protected game waited idle at its start). So the exception path gives the lock back first
++// (Thread->MGTCodeLockToken = 0), and this guard unlocks only what it still holds. A translation that starts while
++// the thread's last one still holds the lock (left behind with no exception seen) gives that one back too.
++class MGTCompileLock final {
++public:
++  MGTCompileLock(FEXCore::Utils::WritePriorityMutex::Mutex& Mutex, FEXCore::Core::InternalThreadState* Thread, uint64_t RIP)
++    : Mutex {Mutex}
++    , Thread {Thread} {
++    if (Thread->MGTCodeLockToken) {
++      FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::CompilesLeftBehind);
++      static std::atomic<uint32_t> Lines {};
++      if (FEXCore::MGTDiag::On() && Lines.fetch_add(1, std::memory_order_relaxed) < 40) {
++        FEXCore::MGTDiag::Event(fextl::fmt::format("thread {} starts a translation at {:x} while its translation at {:x} never ended: "
++                                                   "that one's code lock is given back",
++                                                   FEXCore::MGTDiag::ThisThreadID(), RIP, Thread->MGTCompileRIP));
++      }
++      FEXCore::MGTDiag::LeaveCompile(Thread->MGTCompileSlot);
++      Thread->MGTCodeLockToken = 0;
++      Mutex.unlock_shared();
++    }
++    Mutex.lock_shared();
++    Token = ++Thread->MGTCodeLockSeq;
++    if (!Token) {
++      Token = ++Thread->MGTCodeLockSeq;
++    }
++    Thread->MGTCodeLockToken = Token;
++    Thread->MGTCompileRIP = RIP;
++    Thread->MGTCompileSlot = FEXCore::MGTDiag::EnterCompile(RIP);
++  }
++  ~MGTCompileLock() {
++    if (Thread->MGTCodeLockToken == Token) {
++      FEXCore::MGTDiag::LeaveCompile(Thread->MGTCompileSlot);
++      Thread->MGTCodeLockToken = 0;
++      Mutex.unlock_shared();
++    }
++  }
++  MGTCompileLock(const MGTCompileLock&) = delete;
++  MGTCompileLock& operator=(const MGTCompileLock&) = delete;
++
++private:
++  FEXCore::Utils::WritePriorityMutex::Mutex& Mutex;
++  FEXCore::Core::InternalThreadState* Thread;
++  uint32_t Token {};
++};
++
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+   if constexpr (BLOCK_DEBUGGING) {
+     // Block debugging logic is hand-written and needs to be handled with care.
+@@ -1178,7 +1226,7 @@
+ 
+   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+   const uint64_t LockBegin = Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
+-  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
++  MGTCompileLock lk(CodeInvalidationMutex, Thread, GuestRIP);
+   if (Thread->ThreadStats) {
+     Thread->ThreadStats->AccumulatedJITLockWaitTime += FEXCore::SHMStats::GetCycleCounter() - LockBegin;
+   }
+@@ -1654,7 +1702,7 @@
+   static_cast<ContextImpl*>(Thread->CTX)->SyscallHandler->PreCompile();
+ 
+   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+-  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
++  MGTCompileLock lk(CodeInvalidationMutex, Thread, GuestRIP);
+ 
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1);
+   auto [CompiledCode, DebugData, StartAddr, Length, _] = CompileCode(Thread, GuestRIP, 1);
+diff -ruN a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h	2026-12-06 21:08:57
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h	2026-12-06 21:08:57
+@@ -110,6 +110,14 @@
+   // The breakpoints compiled into this thread's code, from its DR0-DR3 and DR7 (ContextImpl::SetDebugRegisters)
+   FEXCore::X86State::DebugBreakpoints DebugBreakpoints {};
+ 
++  // MGT (trial): the code lock this thread holds as a reader for a translation: a token (0: none), the address being
++  // translated and the slot in MGTDiag's table. The exception path gives the lock back before the program's handlers
++  // run on this thread, as they may never return to the translation.
++  uint32_t MGTCodeLockToken {};
++  uint32_t MGTCodeLockSeq {};
++  uint32_t MGTCompileSlot {};
++  uint64_t MGTCompileRIP {};
++
+   ///< Data pointer for exclusive use by the frontend
+   void* FrontendPtr;
+ 
+diff -ruN a/FEXCore/include/FEXCore/Utils/MGTDiag.h b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+--- a/FEXCore/include/FEXCore/Utils/MGTDiag.h	2026-12-06 21:08:57
++++ b/FEXCore/include/FEXCore/Utils/MGTDiag.h	2026-12-06 21:15:19
+@@ -98,6 +98,12 @@
+   OtherFaults,         // access violations that are no write: passed on without the thread list lock
+   FaultsInFEX,         // access violations raised by FEX's own code (a compile reading the program's code)
+   Unaligned,           // unaligned locked operations done by the exception path
++  CompileExceptions,   // exceptions that arrived on a thread in the middle of a translation (it holds the code lock)
++  CodeLockGivenBack,   // of those, handed to the program: the code lock was given back first
++  FetchFaults,         // of those, raised by reading the instruction the thread was about to run: raised to the
++                       // program at that instruction, as an execute access
++  CompilesLeftBehind,  // a translation started while the thread's last one never ended: its code lock given back
++  LongWriteWaits,      // a writer waited over a second for the code lock
+   Number
+ };
+ inline constexpr uint32_t CounterNumber = static_cast<uint32_t>(Counter::Number);
+@@ -135,12 +141,14 @@
+   const auto Text = fextl::fmt::format(
+     "counters, {:.0f} s: translated {}; thrown away after: failed check {}, write fault {}, shared-view write {}, protection change {} "
+     "(stays code) + {} (code or not changed), flush {}, dirty {}, free {}, unmap {}, file read {}; whole store dropped {}; shared views "
+-    "{} ({} MB), pages watched +{}, moved to checking +{}; faults: no write {}, in FEX's own code {}, unaligned {}\n",
++    "{} ({} MB), pages watched +{}, moved to checking +{}; faults: no write {}, in FEX's own code {}, unaligned {}; during a translation: "
++    "exceptions {}, lock given back {}, raised at the instruction {}, left behind {}; long waits of a writer {}\n",
+     Seconds, At(Counter::Translations), At(Counter::CheckFailed), At(Counter::WriteFaults), At(Counter::SharedWriteFaults),
+     At(Counter::ProtectKeptExec), At(Counter::ProtectExecChanged), At(Counter::Flushes), At(Counter::Dirty), At(Counter::Frees),
+     At(Counter::Unmaps), At(Counter::FileReads), At(Counter::CacheClears), SharedViewCount.load(std::memory_order_relaxed),
+     SharedViewBytes.load(std::memory_order_relaxed) >> 20, At(Counter::SharedChunksArmed), At(Counter::SharedChunksToCheck),
+-    At(Counter::OtherFaults), At(Counter::FaultsInFEX), At(Counter::Unaligned));
++    At(Counter::OtherFaults), At(Counter::FaultsInFEX), At(Counter::Unaligned), At(Counter::CompileExceptions),
++    At(Counter::CodeLockGivenBack), At(Counter::FetchFaults), At(Counter::CompilesLeftBehind), At(Counter::LongWriteWaits));
+   [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
+ }
+ 
+@@ -172,5 +180,71 @@
+   if (On() && CounterStartMs.load(std::memory_order_relaxed)) {
+     WriteCounterLine(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+   }
++}
++
++// Translations in progress, each holding the code lock as a reader: a slot a thread, written by that thread only and
++// read without a lock by a writer that waits long. Kept only while the diagnosis is on.
++struct CompileSlot {
++  std::atomic<uint64_t> Thread {}; // 0: free
++  std::atomic<uint64_t> RIP {};
++  std::atomic<int64_t> SinceMs {};
++};
++inline constexpr uint32_t CompileSlotNumber = 64;
++inline CompileSlot CompileSlots[CompileSlotNumber];
++inline uint64_t (*ThreadIDFn)() = nullptr;   // the frontend's way to name the running thread
++inline std::atomic<const void*> CodeLock {}; // the code lock's address
++
++inline uint64_t ThisThreadID() {
++  return ThreadIDFn ? ThreadIDFn() : 0;
++}
++inline int64_t NowMs() {
++  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++// Returns the slot + 1, or 0 (diagnosis off, or every slot taken)
++inline uint32_t EnterCompile(uint64_t RIP) {
++  if (!On()) {
++    return 0;
++  }
++  const uint64_t TID = ThisThreadID() | (1ULL << 63);
++  for (uint32_t n = 0; n < CompileSlotNumber; n++) {
++    const uint32_t i = (TID + n) % CompileSlotNumber;
++    uint64_t Free = 0;
++    if (CompileSlots[i].Thread.compare_exchange_strong(Free, TID, std::memory_order_relaxed)) {
++      CompileSlots[i].RIP.store(RIP, std::memory_order_relaxed);
++      CompileSlots[i].SinceMs.store(NowMs(), std::memory_order_relaxed);
++      return i + 1;
++    }
++  }
++  return 0;
++}
++inline void LeaveCompile(uint32_t Slot) {
++  if (Slot) {
++    CompileSlots[Slot - 1].Thread.store(0, std::memory_order_relaxed);
++  }
++}
++
++// A writer has waited over a second for a write-priority lock: for the code lock, one line with who is inside
++inline void LongWriteWait(const void* Mutex, uint32_t Word) {
++  if (!On() || Mutex != CodeLock.load(std::memory_order_relaxed)) {
++    return;
++  }
++  Count(Counter::LongWriteWaits);
++  static std::atomic<uint32_t> Lines {};
++  if (Lines.fetch_add(1, std::memory_order_relaxed) >= 20) {
++    return;
++  }
++  fextl::string Who;
++  const int64_t Now = NowMs();
++  for (auto& Slot : CompileSlots) {
++    if (const uint64_t T = Slot.Thread.load(std::memory_order_relaxed)) {
++      Who += fextl::fmt::format(" thread {} at {:x} for {} ms;", T & ~(1ULL << 63), Slot.RIP.load(std::memory_order_relaxed),
++                                Now - Slot.SinceMs.load(std::memory_order_relaxed));
++    }
++  }
++  Event(fextl::fmt::format("thread {} waits over 1 s to write to the code lock (lock word {:x}: {} reader(s) inside, {} writer(s) "
++                           "waiting). Translations in progress:{}",
++                           ThisThreadID(), Word, Word & 0xffff, (Word >> 16) & 0x3fff,
++                           Who.empty() ? " none (a reader left without giving the lock back)" : Who));
+ }
+ } // namespace FEXCore::MGTDiag
+diff -ruN a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
+--- a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h	2026-12-06 21:08:57
++++ b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h	2026-12-06 21:08:57
+@@ -21,6 +21,9 @@
+ #include <FEXCore/Utils/SpinWaitLock.h>
+ 
+ namespace FEXCore::Utils::WritePriorityMutex {
++// MGT (trial, diagnosis): called once when a writer has waited a second for a lock (MGTDiag::LongWriteWait); unset,
++// writers wait as before
++inline void (*MGTLongWriteWait)(const void* Mutex, uint32_t Word) = nullptr;
+ #ifdef ARCHITECTURE_arm64
+ // Highball (2026-10-19): how long a waiter spins on WFE before it sleeps: HB_FEX_WFE_US microseconds (default 10)
+ FEX_DEFAULT_VISIBILITY extern uint64_t HbSpinCycles;
+@@ -309,6 +312,14 @@
+ #else
+   // Writers wait for the full 32-bit futex.
+   void FutexWaitForWriteAvailable(uint32_t Expected) {
++    if (MGTLongWriteWait && !WaitOnAddress(&Futex, &Expected, sizeof(Futex), 1000)) {
++      if (std::atomic_ref<uint32_t>(Futex).load(std::memory_order_relaxed) != Expected) {
++        return;
++      }
++      MGTLongWriteWait(this, Expected);
++    } else if (MGTLongWriteWait) {
++      return;
++    }
+     WaitOnAddress(&Futex, &Expected, sizeof(Futex), INFINITE);
+   }
+ 
+diff -ruN a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp	2026-12-06 21:08:57
++++ b/Source/Windows/ARM64EC/Module.cpp	2026-12-06 21:15:19
+@@ -978,6 +978,12 @@
+   Exception::HandlerConfig.emplace(*CTX);
+   InvalidationTracker.emplace(*CTX, Threads);
+   InvalidationTracker->HbThreadsMutex = &ThreadCreationMutex;
++  // MGT (trial, diagnosis): a writer that waits long for the code lock names the translations in progress
++  if (FEXCore::MGTDiag::On()) {
++    FEXCore::MGTDiag::ThreadIDFn = [] { return static_cast<uint64_t>(GetCurrentThreadId()); };
++    FEXCore::MGTDiag::CodeLock.store(&CTX->GetCodeInvalidationMutex(), std::memory_order_relaxed);
++    FEXCore::Utils::WritePriorityMutex::MGTLongWriteWait = &FEXCore::MGTDiag::LongWriteWait;
++  }
+   ImageTracker.emplace(*CTX, false);
+ 
+   auto MainModule = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ImageBaseAddress;
+@@ -1083,6 +1089,23 @@
+     S->AccumulatedSMCStoresOnCode = Exception->ExceptionCode;
+   }
+ 
++  // MGT (trial, diagnosis): an exception on a thread that is in the middle of a translation and holds the code lock
++  if (Thread->MGTCodeLockToken) {
++    FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::CompileExceptions);
++    static std::atomic<uint32_t> Lines {};
++    if (FEXCore::MGTDiag::On() && Lines.fetch_add(1, std::memory_order_relaxed) < 40) {
++      const uint64_t Image = reinterpret_cast<uint64_t>(&__ImageBase);
++      const uint64_t ImageSize = reinterpret_cast<const IMAGE_NT_HEADERS*>(Image + __ImageBase.e_lfanew)->OptionalHeader.SizeOfImage;
++      const bool InFEX = NativeContext->Pc - Image < ImageSize;
++      FEXCore::MGTDiag::Event(fextl::fmt::format(
++        "exception {:x} during a translation: thread {}, translating {:x} (the thread is at {:x}), at {}{:x}, {} values {:x} {:x}",
++        Exception->ExceptionCode, GetCurrentThreadId(), Thread->MGTCompileRIP, Thread->CurrentFrame->State.rip, InFEX ? "FEX+" : "",
++        InFEX ? NativeContext->Pc - Image : NativeContext->Pc,
++        Exception->NumberParameters, Exception->NumberParameters > 0 ? Exception->ExceptionInformation[0] : 0,
++        Exception->NumberParameters > 1 ? Exception->ExceptionInformation[1] : 0));
++    }
++  }
++
+   if (NativeContext->Pc == reinterpret_cast<uint64_t>(&ExitFunctionSuspendPoint)) {
+     // A suspend interrupt can occur in ExitFunctionEC before InSimulation is unset and set SuspendDoorbell. If this
+     // occurs then it is still our duty to cooperatively suspend with an appropriate context. To support this, after
+@@ -1239,6 +1262,33 @@
+   }
+ 
+   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
++    // MGT (trial): the program's handlers run next, on this thread. If it was in the middle of a translation it gives
++    // the code lock back first: a handler translates code itself (as a reader again, which waits for good behind a
++    // waiting writer) or never returns here. The translation's guard then finds nothing left to unlock.
++    if (Thread->MGTCodeLockToken) {
++      const uint64_t RIP = Thread->MGTCompileRIP;
++      FEXCore::MGTDiag::LeaveCompile(Thread->MGTCompileSlot);
++      Thread->MGTCodeLockToken = 0;
++      CTX->GetCodeInvalidationMutex().unlock_shared();
++      FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::CodeLockGivenBack);
++
++      // Reading the instruction the thread is about to run raised it (a page that is no-access or a guard page until
++      // its first use). On Windows the program gets this exception at that instruction, as an execute access, and
++      // not with the emulator's own state. The translation is dropped; the thread's state is the one the dispatcher
++      // stored before it asked for the block.
++      const bool MemoryFault = (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Exception->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION ||
++                                Exception->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
++                               Exception->NumberParameters >= 2;
++      if (MemoryFault && Exception->ExceptionInformation[1] - RIP < 15 && Thread->CurrentFrame->State.rip == RIP &&
++          IsEmulatorStackAddress(CPUArea, reinterpret_cast<uint64_t>(__builtin_frame_address(0)))) {
++        FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::FetchFaults);
++        Exception->ExceptionInformation[0] = 8;
++        Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException = false;
++        auto GuestContext = Exception::StoreStateToPackedECContext(Thread, NativeContext->Fpcr, NativeContext->Fpsr);
++        Exception::RaiseException(Thread, *Exception, GuestContext);
++        return true;
++      }
++    }
+     LogMan::Msg::DFmt("Passing through exception");
+     return false;
+   }

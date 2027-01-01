@@ -1,0 +1,81 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: d3d12: ID3D12GraphicsCommandList10, the newest command list
+
+A game built with a newer Agility SDK can ask a command list for ID3D12GraphicsCommandList10 and use what it gets
+without a look at the answer: refused, 007 First Light reads address 0 and ends. The interface is
+ID3D12GraphicsCommandList9 with two methods more, SetProgram and DispatchGraph.
+
+Lists now give it out. The two methods stay unsupported, as before: OPTIONS21 reports no work graphs, and nothing gives
+a program's identifier out, so a program has nothing to call them with. One that does all the same is named in the log,
+and its list fails at Close, as with IASetIndexBufferStripCutValue.
+
+No converted shader changes.
+
+---
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 950f0892..7e3dcbaf 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1009,7 +1009,7 @@ public:
+         riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4) ||
+         riid == __uuidof(ID3D12GraphicsCommandList5) || riid == __uuidof(ID3D12GraphicsCommandList6) ||
+         riid == __uuidof(ID3D12GraphicsCommandList7) || riid == __uuidof(ID3D12GraphicsCommandList8) ||
+-        riid == __uuidof(ID3D12GraphicsCommandList9)) {
++        riid == __uuidof(ID3D12GraphicsCommandList9) || riid == __uuidof(ID3D12GraphicsCommandList10)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -3606,6 +3606,20 @@ public:
+     recording_error_ = E_INVALIDARG;
+   }
+ 
++  // OPTIONS21 reports no work graphs, and no state object gives a program's identifier out
++  // (ID3D12StateObjectProperties1)
++  void STDMETHODCALLTYPE
++  SetProgram(const D3D12_SET_PROGRAM_DESC *pDesc) {
++    ERR("SetProgram: programs of state objects are not supported");
++    recording_error_ = E_INVALIDARG;
++  }
++
++  void STDMETHODCALLTYPE
++  DispatchGraph(const D3D12_DISPATCH_GRAPH_DESC *pDesc) {
++    ERR("DispatchGraph: work graphs are not supported");
++    recording_error_ = E_INVALIDARG;
++  }
++
+   void STDMETHODCALLTYPE
+   SetPipelineState(ID3D12PipelineState *pPSO) {
+     if (Bundled() && Record([pso = Com<ID3D12PipelineState>(pPSO)](auto *l) { l->SetPipelineState(pso.ptr()); }))
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index bad1d874..e997f3e1 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -111,6 +111,19 @@ ID3D12GraphicsCommandList9 : public ID3D12GraphicsCommandList8 {
+ __CRT_UUID_DECL(ID3D12GraphicsCommandList9, 0x34ed2808, 0xffe6, 0x4c2b, 0xb1, 0x1a, 0xca, 0xbd, 0x2b, 0x0c, 0x59, 0xe1)
+ #endif
+ 
++#ifndef __ID3D12GraphicsCommandList10_INTERFACE_DEFINED__
++#define __ID3D12GraphicsCommandList10_INTERFACE_DEFINED__
++struct D3D12_SET_PROGRAM_DESC;
++struct D3D12_DISPATCH_GRAPH_DESC;
++/** ID3D12GraphicsCommandList10 as the D3D12 headers declare it: programs of state objects and work graphs. */
++MIDL_INTERFACE("7013c015-d161-4b63-a08c-238552dd8acc")
++ID3D12GraphicsCommandList10 : public ID3D12GraphicsCommandList9 {
++  virtual void STDMETHODCALLTYPE SetProgram(const D3D12_SET_PROGRAM_DESC *pDesc) = 0;
++  virtual void STDMETHODCALLTYPE DispatchGraph(const D3D12_DISPATCH_GRAPH_DESC *pDesc) = 0;
++};
++__CRT_UUID_DECL(ID3D12GraphicsCommandList10, 0x7013c015, 0xd161, 0x4b63, 0xa0, 0x8c, 0x23, 0x85, 0x52, 0xdd, 0x8a, 0xcc)
++#endif
++
+ namespace mullion {
+ 
+ class SpatialScaler;
+@@ -148,7 +161,7 @@ class MTLD3D12Device;
+ // an address shared by several placements can name a different one from the one the application keeps alive
+ using BufferAliases = std::vector<Rc<BufferAllocation>>;
+ 
+-class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList9 {
++class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList10 {
+ public:
+   EncoderData *entry;
+   size_t encoder_count;

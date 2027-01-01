@@ -1,0 +1,35 @@
+{
+  "id": "godofwar",
+  "name": "God of War",
+  "order": 45,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1074905459",
+      "catalogId": "1074905459"
+    }
+  ],
+  "exeNames": [
+    "GoW.exe"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 11, with DLSS, on D3DMetal; MGT DXMT is the alternative. MGT_DLL_LAYERS is against light specks on the characters, on MGT DXMT and D3DMetal.",
+  "shortNote": "Direct3D 11, with DLSS. MGT DXMT is the alternative.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "MGT_DLL_LAYERS",
+      "value": "d3d11.dll=equal-depth"
+    }
+  ],
+  "folderNames": [
+    "God of War"
+  ]
+}

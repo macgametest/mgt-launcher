@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt xgameruntime: a function in a closed page of a module is code
+
+A callback was refused when its address lay in memory that is no image. A protected program can replace its own image with
+a mapping and open each page when it is first run. What lies inside a loaded module is code.
+---
+--- a/dlls/xgameruntime/xthreading.c
++++ b/dlls/xgameruntime/xthreading.c
+@@ -1285,9 +1285,15 @@ static void capture_completion_route( const XAsyncBlock *async, struct x_complet
+ static BOOL completion_routine_is_code( const void *routine )
+ {
+     MEMORY_BASIC_INFORMATION mbi;
++    HMODULE module;
+ 
+     if ((ULONG_PTR)routine < 0x10000 || !VirtualQuery( routine, &mbi, sizeof(mbi) ) || mbi.State != MEM_COMMIT) return FALSE;
+     if (mbi.Type == MEM_IMAGE) return TRUE;
++    /* A protected title (ARC Raiders) replaces its own image with a mapping and
++     * opens each page the first time it is run: PAGE_NOACCESS until then. What
++     * lies inside a loaded module is code all the same; a freed block's
++     * remains are not. */
++    if (GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, routine, &module )) return TRUE;
+     return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+ }
+ 

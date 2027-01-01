@@ -1,0 +1,37 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: winemetal: frame interpolation reads all of depth and motion when no part is given
+
+Where the content fills the whole depth and motion textures (every game without dynamic resolution) Mullion set the
+interpolator's contentWidth and contentHeight to 0, as "all of them". MetalFX of macOS 27.2.1 does not take it so: with a
+0 in either, on Metal 3 and on Metal 4, the motion has no effect and each generated frame is the real frame before it.
+The frame rate doubles and nothing is smoother. The size the interpolator was made for, which it also starts with, gives
+frames in between. A part that a game gives (dynamic resolution) is set as before. Seen without Wine too.
+Upstream's main of 2026-12-01 (434debd2) and the MetalSharp fork (a5469d53) set 0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 4d0628fcad7991fd103ac4a874268ee78f52ba89..639ac5b583d18afaff8b203ed07b16863f08edfb 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -6819,8 +6819,18 @@ static void
+ frame_interpolator_content(id interpolator, const struct WMTFXFrameInterpolateArgs *args) {
+   static const char *names[] = {"setContentWidth:",       "setContentHeight:",      "setDepthContentOffsetX:",
+                                 "setDepthContentOffsetY:", "setMotionContentOffsetX:", "setMotionContentOffsetY:"};
+-  const NSUInteger values[] = {args->content_width,  args->content_height,  args->depth_offset_x,
+-                               args->depth_offset_y, args->motion_offset_x, args->motion_offset_y};
++  // MGT: "all of them" is the size the interpolator was made for, which is also what it starts with: with a 0 in
++  // either, MetalFX of macOS 27.2.1 takes none of the motion and gives the previous frame back
++  NSUInteger (*get)(id, SEL) = (NSUInteger (*)(id, SEL))objc_msgSend;
++  const NSUInteger width = args->content_width ? args->content_width : get(interpolator, sel_registerName("inputWidth")),
++                   height =
++                       args->content_height ? args->content_height : get(interpolator, sel_registerName("inputHeight"));
++  const NSUInteger values[] = {width,
++                               height,
++                               args->depth_offset_x,
++                               args->depth_offset_y,
++                               args->motion_offset_x,
++                               args->motion_offset_y};
+   for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+     SEL set = sel_registerName(names[i]);
+     if ([interpolator respondsToSelector:set])

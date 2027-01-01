@@ -1,0 +1,73 @@
+ntdll: MGT_NO_HOME=1: nothing is in the Mac's /home
+
+macOS keeps /home for the home folders of a network (autofs). Every look for a name in it goes through two services of
+the system, about 12 ms, and that a name is not there is not remembered. Wine looks several times for one question of a
+program. Assassin's Creed Mirage asks for /home/deck, a Steam Deck's home folder, all the time while it runs, and stood
+still for about 0.1 s each time. With the variable, set for one game, such a name is not there without a look.
+
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -3470,6 +3470,37 @@
+ 
+ 
+ /******************************************************************************
++ *           is_ignored_home
++ *
++ * MGT: MGT_NO_HOME=1 (set for one game): nothing is in the Mac's /home. macOS keeps that folder for the home folders of
++ * a network (autofs) and asks two services for every name in it, about 12 ms each time, and never remembers that a name is
++ * not there. Assassin's Creed Mirage looks for /home/deck (a Steam Deck) all the time and stood still for 0.1 s at each look.
++ * name is what follows the folder base_len characters of unix_name lead to, without its slash.
++ */
++static BOOL is_ignored_home( const char *unix_name, int base_len, const char *name )
++{
++    static int ignored = -1;
++    struct stat st, root;
++    char *base;
++    BOOL ret;
++
++    if (ignored == -1)
++    {
++        const char *env = getenv( "MGT_NO_HOME" );
++        ignored = env && !strcmp( env, "1" );
++    }
++    if (!ignored || strncasecmp( name, "home/", 5 ) || !name[5]) return FALSE;
++    if (!base_len) return TRUE;
++    if (!(base = malloc( base_len + 1 ))) return FALSE;
++    memcpy( base, unix_name, base_len );
++    base[base_len] = 0;
++    ret = !stat( base, &st ) && !stat( "/", &root ) && st.st_dev == root.st_dev && st.st_ino == root.st_ino;
++    free( base );
++    return ret;
++}
++
++
++/******************************************************************************
+  *           lookup_unix_name
+  *
+  * Helper for nt_to_unix_file_name
+@@ -3520,6 +3551,12 @@
+         char *p;
+         unix_name[pos + 1 + ret] = 0;
+         for (p = unix_name + pos ; *p; p++) if (*p == '\\') *p = '/';
++        if (root_fd == AT_FDCWD && (disposition == FILE_OPEN || disposition == FILE_OVERWRITE) &&
++            is_ignored_home( unix_name, pos, unix_name + pos + 1 ))
++        {
++            p = strchr( unix_name + pos + 6, '/' );
++            return p && p[1] ? STATUS_OBJECT_PATH_NOT_FOUND : STATUS_OBJECT_NAME_NOT_FOUND;
++        }
+         if (!fstatat( root_fd, unix_name, &st, 0 ))
+         {
+             if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
+@@ -4157,6 +4194,10 @@
+     /* strip off trailing slashes */
+     while (len > 1 && unix_name[len - 1] == '/') len--;
+     unix_name[len] = 0;
++
++    if (unix_name[0] == '/' && (disposition == FILE_OPEN || disposition == FILE_OVERWRITE) &&
++        is_ignored_home( unix_name, 0, unix_name + 1 ))
++        return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+     for (pos = len; pos; pos = remove_last_component( unix_name, pos ))
+     {

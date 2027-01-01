@@ -1,0 +1,26 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] kernelbase: Battle.net composites its pages without the GPU
+
+As MetalSharp-Wine 0190 (Battle.net.exe gets --in-process-gpu --disable-gpu-compositing), only the
+launcher table's part: Battle.net.exe started by another program (its own launcher, or itself after an
+update). Without it the sign-in page stays black. Blocked by --disable-gpu-compositing, not by
+--in-process-gpu, which the launcher's own start may already pass on (as 1090 for Ubisoft Connect).
+LGPL-2.1-or-later.
+---
+ dlls/kernelbase/launchers.c | 3 ++-
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/kernelbase/launchers.c b/dlls/kernelbase/launchers.c
+--- a/dlls/kernelbase/launchers.c
++++ b/dlls/kernelbase/launchers.c
+@@ -73,7 +73,8 @@
+         L"/Program Files (x86)/Battle.net/",
+         NULL,
+         NULL,
+-        {L"--type=", L"--in-process-gpu", NULL},
+-        L" --in-process-gpu",
++        {L"--type=", L"--disable-gpu-compositing", NULL},
++        L" --in-process-gpu"
++        L" --disable-gpu-compositing",
+     },
+     /* MetalSharp-Internal: launcher-compat/ubisoft-connect-in-process-gpu-v1.

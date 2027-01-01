@@ -1,0 +1,318 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: ntdll: x64 events and flushes as on Windows with CrossArchitecture
+
+Our FEX brings these itself; with Apple's CrossArchitecture as the translator they differed from x64 Windows. Only when
+the translator has no GuestProtection (debug registers: no KeepX64DebugRegisters), so nothing changes with our FEX:
+- a touched guard page is STATUS_GUARD_PAGE_VIOLATION again, not an access violation;
+- an exception of x64 code has CS 33, SS 2b and the resume flag;
+- a div or idiv whose quotient does not fit is an integer overflow, not a divide by zero (the instruction is read);
+- int1 is a single step behind it, not an illegal instruction;
+- FlushInstructionCache on an executable view of a section reports the range as a change of protection: the translator
+  kept running its old translation when the code was rewritten through another view (49 of 50 times, now none);
+- the debug registers a program sets are kept and read back, in contexts and in its exceptions. Their breakpoints never
+  fire and the trap flag's single step never comes: that is the translator's side.
+Without a game: 4 threads that rewrite code and touch guard pages crashed before and end right now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -709,30 +709,51 @@
+ /* The x64 debug registers of an emulated thread are the emulator's while it runs x64 code: it takes them from the
+  * context it is entered with and reports them in the contexts it builds, and the Unix side keeps them while the
+  * thread is elsewhere. A context that sets them carries what x86-64 Windows keeps of them, as the emulator says;
+- * with an emulator that does not implement them they are ignored and read 0, as on Windows on Arm. */
++ * MGT: an emulator that does not implement them (Apple's CrossArchitecture) never raises their events, but the thread
++ * keeps them here all the same: they read back and are in the contexts of its exceptions, as on x64 Windows. */
++static void keep_x64_debug_registers( CONTEXT *context )
++{
++    if (pKeepX64DebugRegisters)
++    {
++        pKeepX64DebugRegisters( context );
++        return;
++    }
++    context->Dr6 = 0;
++    if (context->Dr7 & 0xff) context->Dr7 &= 0xffff0355;  /* what x64 Windows keeps with a breakpoint enabled */
++    else context->Dr0 = context->Dr1 = context->Dr2 = context->Dr3 = context->Dr7 = 0;
++}
++
+ static void x64_debug_registers_to_arm( ARM64_NT_CONTEXT *arm_ctx, const CONTEXT *context )
+ {
+     CONTEXT kept;
+ 
+     if ((arm_ctx->ContextFlags & CONTEXT_ARM64_DEBUG_REGISTERS) != CONTEXT_ARM64_DEBUG_REGISTERS) return;
+-    if (!pKeepX64DebugRegisters)
+-    {
+-        arm_ctx->ContextFlags &= ~(CONTEXT_ARM64_DEBUG_REGISTERS & ~CONTEXT_ARM64);
+-        return;
+-    }
+     kept.Dr0 = context->Dr0;
+     kept.Dr1 = context->Dr1;
+     kept.Dr2 = context->Dr2;
+     kept.Dr3 = context->Dr3;
+     kept.Dr6 = context->Dr6;
+     kept.Dr7 = context->Dr7;
+-    pKeepX64DebugRegisters( &kept );
++    keep_x64_debug_registers( &kept );
+     arm_ctx->Bvr[0] = kept.Dr0;
+     arm_ctx->Bvr[1] = kept.Dr1;
+     arm_ctx->Bvr[2] = kept.Dr2;
+     arm_ctx->Bvr[3] = kept.Dr3;
+     arm_ctx->Bvr[4] = kept.Dr6;
+     arm_ctx->Bvr[5] = kept.Dr7;
++}
++
++/* MGT: the Unix side takes the registers of a context to continue with only when the emulator has got the ones set
++ * before. One that does not implement them never asks for those, so here they are handed over on their own first. */
++static void set_kept_x64_debug_registers( const ARM64_NT_CONTEXT *arm_ctx )
++{
++    ARM64_NT_CONTEXT debug = { .ContextFlags = CONTEXT_ARM64_DEBUG_REGISTERS };
++
++    if (pKeepX64DebugRegisters) return;
++    if ((arm_ctx->ContextFlags & CONTEXT_ARM64_DEBUG_REGISTERS) != CONTEXT_ARM64_DEBUG_REGISTERS) return;
++    memcpy( debug.Bcr, arm_ctx->Bcr, sizeof(debug.Bcr) );
++    memcpy( debug.Bvr, arm_ctx->Bvr, sizeof(debug.Bvr) );
++    syscall_NtSetContextThread( GetCurrentThread(), &debug );
+ }
+ 
+ NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
+@@ -742,6 +763,7 @@
+ 
+     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
+     x64_debug_registers_to_arm( &arm_ctx, context );
++    set_kept_x64_debug_registers( &arm_ctx );
+     return syscall_NtContinue( &arm_ctx, alertable );
+ }
+ 
+@@ -752,6 +774,7 @@
+ 
+     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
+     x64_debug_registers_to_arm( &arm_ctx, context );
++    set_kept_x64_debug_registers( &arm_ctx );
+     return syscall_NtContinueEx( &arm_ctx, args );
+ }
+ 
+@@ -768,6 +791,32 @@
+         leave_syscall_callback();
+     }
+     return status;
++}
++
++/* MGT: an emulator other than our FEX (Apple's CrossArchitecture) keeps running its old translation when code was
++ * rewritten through another view of a section and only a flush says so. A change of protection does reach it, so the
++ * flushed part of an executable view is reported as one, with the protection it has. */
++static void forget_mapped_x64_code( const void *addr, SIZE_T size )
++{
++    char *cursor = (char *)addr, *end = cursor + size;
++
++    if (!pNotifyMemoryProtect || end < cursor) return;
++    while (cursor < end)
++    {
++        MEMORY_BASIC_INFORMATION mbi;
++        SIZE_T length;
++
++        if (NtQueryVirtualMemory( GetCurrentProcess(), cursor, MemoryBasicInformation, &mbi, sizeof(mbi), NULL )) break;
++        length = min( end - cursor, (char *)mbi.BaseAddress + mbi.RegionSize - cursor );
++        if (!length) break;
++        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_MAPPED &&
++            (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
++        {
++            pNotifyMemoryProtect( cursor, length, mbi.Protect, FALSE, 0 );
++            pNotifyMemoryProtect( cursor, length, mbi.Protect, TRUE, STATUS_SUCCESS );
++        }
++        cursor += length;
++    }
+ }
+ 
+ NTSTATUS SYSCALL_API NtFlushInstructionCache( HANDLE process, const void *addr, SIZE_T size )
+@@ -778,8 +827,11 @@
+     {
+         if (!RtlIsCurrentProcess( process ))
+             send_cross_process_notification( process, CrossProcessFlushCache, addr, size, 0 );
+-        else if (pBTCpu64FlushInstructionCache)
+-            pBTCpu64FlushInstructionCache( addr, size );
++        else
++        {
++            if (pBTCpu64FlushInstructionCache) pBTCpu64FlushInstructionCache( addr, size );
++            if (!pGuestProtection) forget_mapped_x64_code( addr, size );
++        }
+         leave_syscall_callback();
+     }
+     return status;
+@@ -834,11 +886,10 @@
+             return STATUS_BUFFER_OVERFLOW;
+     }
+ 
+-    if (pKeepX64DebugRegisters && (flags & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS)
++    if ((flags & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS)
+         arm_ctx.ContextFlags |= CONTEXT_ARM64_DEBUG_REGISTERS;
+     if ((status = syscall_NtGetContextThread( handle, &arm_ctx ))) return status;
+     init_xcontext_flags( &full, &arm_ctx, ctx_flags_arm_to_x64( arm_ctx.ContextFlags ) | CONTEXT_AMD64_XSTATE );
+-    /* without the emulator's they read 0 */
+     x64->ContextFlags |= flags & CONTEXT_AMD64_DEBUG_REGISTERS;
+     /* the current thread is in native code here: its x87 state is the emulator's */
+     if (handle == GetCurrentThread() && pGetX87State) pGetX87State( &x64->AMD64_Context.FltSave );
+@@ -1040,7 +1091,7 @@
+     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
+     /* a debugger reads and sets the thread's debug registers at the event through the context the server keeps for
+      * it, which only brings back what it carries; one captured by native code (RtlRaiseException) has none yet */
+-    if (pKeepX64DebugRegisters && NtCurrentTeb()->Peb->BeingDebugged &&
++    if (NtCurrentTeb()->Peb->BeingDebugged &&
+         (arm_ctx.ContextFlags & CONTEXT_ARM64_DEBUG_REGISTERS) != CONTEXT_ARM64_DEBUG_REGISTERS)
+     {
+         ARM64_NT_CONTEXT debug = { .ContextFlags = CONTEXT_ARM64_DEBUG_REGISTERS };
+@@ -1924,14 +1975,153 @@
+     /* return to x64 code so that the syscall entry thunk is invoked properly */
+     get_arm64ec_cpu_area()->InSimulation = 1;
+     dispatch_emulation( context );
++}
++
++
++/* MGT: reads what an instruction that just faulted read, without faulting itself */
++static BOOL read_x64_memory( const void *addr, void *buffer, SIZE_T size )
++{
++    SIZE_T done = 0;
++    return !NtReadVirtualMemory( GetCurrentProcess(), addr, buffer, size, &done ) && done == size;
++}
++
++/* MGT: whether the div or idiv at Rip has a divisor other than zero, so the fault is a quotient that does not fit.
++ * x64 Windows looks at the instruction the same way. FALSE when that cannot be told. */
++static BOOL is_x64_divide_overflow( const CONTEXT *ctx )
++{
++    static const BYTE sib_none = 4;
++    const ULONG64 *regs = &ctx->Rax;  /* Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8 - R15 */
++    BYTE code[15] = { 0 }, rex = 0, modrm, mod, rm;
++    BOOL word = FALSE, addr32 = FALSE, wide;
++    ULONG64 ea = 0, value = 0;
++    unsigned int pos = 0, size;
++    SIZE_T len;
++
++    /* the instruction may end at the last mapped page */
++    for (len = sizeof(code); len && !read_x64_memory( (void *)ctx->Rip, code, len ); len--) ;
++    for ( ; pos < len; pos++)
++    {
++        if (code[pos] == 0x66) word = TRUE;
++        else if (code[pos] == 0x67) addr32 = TRUE;
++        else if (code[pos] == 0x64 || code[pos] == 0x65) return FALSE;  /* fs, gs: not followed */
++        else if (code[pos] != 0x2e && code[pos] != 0x36 && code[pos] != 0x3e && code[pos] != 0x26 &&
++                 code[pos] != 0xf2 && code[pos] != 0xf3) break;
++    }
++    if (pos < len && (code[pos] & 0xf0) == 0x40) rex = code[pos++];
++    if (pos + 2 > len || (code[pos] & 0xfe) != 0xf6) return FALSE;
++    wide = code[pos++] & 1;
++    modrm = code[pos++];
++    if (((modrm >> 3) & 7) < 6) return FALSE;  /* not div, idiv */
++    mod = modrm >> 6;
++    rm = modrm & 7;
++    size = !wide ? 1 : (rex & 8) ? 8 : word ? 2 : 4;
++
++    if (mod == 3)
++    {
++        if (!wide && !rex && rm >= 4) value = regs[rm - 4] >> 8;  /* ah, ch, dh, bh */
++        else value = regs[rm | ((rex & 1) << 3)];
++    }
++    else
++    {
++        unsigned int disp = mod == 1 ? 1 : mod == 2 ? 4 : 0;
++        BOOL rip_relative = FALSE;
++
++        if (rm == 4)
++        {
++            BYTE sib, index, base;
++            if (pos >= len) return FALSE;
++            sib = code[pos++];
++            index = ((sib >> 3) & 7) | ((rex & 2) << 2);
++            base = sib & 7;
++            if (index != sib_none) ea += regs[index] << (sib >> 6);
++            if (base == 5 && !mod) disp = 4;
++            else ea += regs[base | ((rex & 1) << 3)];
++        }
++        else if (rm == 5 && !mod)
++        {
++            disp = 4;
++            rip_relative = TRUE;
++        }
++        else ea = regs[rm | ((rex & 1) << 3)];
++
++        if (pos + disp > len) return FALSE;
++        if (disp == 1) ea += (signed char)code[pos];
++        else if (disp == 4) ea += *(const LONG UNALIGNED *)(code + pos);
++        pos += disp;
++        if (rip_relative) ea += ctx->Rip + pos;
++        if (addr32) ea = (ULONG)ea;
++        if (!read_x64_memory( (void *)ea, &value, size )) return FALSE;
++    }
++    if (size < 8) value &= (1ull << (size * 8)) - 1;
++    return value != 0;
+ }
+ 
++/* MGT: an emulator other than our FEX (seen by its GuestProtection), Apple's CrossArchitecture, leaves these different
++ * from x64 Windows in an exception of x64 code. code is the exception before the emulator looked at it. */
++static void fix_x64_exception( EXCEPTION_RECORD *rec, CONTEXT *context, NTSTATUS code )
++{
++    ARM64_NT_CONTEXT debug;
++    BOOL fault = TRUE;
++    BYTE op;
+ 
++    /* a guard page is reported as any other page without access */
++    if (code == STATUS_GUARD_PAGE_VIOLATION && rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
++        rec->ExceptionCode = STATUS_GUARD_PAGE_VIOLATION;
++
++    if (RtlIsEcCode( context->Rip )) return;  /* native code: the context is Wine's own */
++
++    context->SegCs = 0x33;
++    context->SegSs = 0x2b;
++
++    /* the thread's debug registers, see x64_debug_registers_to_arm */
++    debug.ContextFlags = CONTEXT_ARM64_DEBUG_REGISTERS;
++    if (!syscall_NtGetContextThread( GetCurrentThread(), &debug ))
++    {
++        context->Dr0 = debug.Bvr[0];
++        context->Dr1 = debug.Bvr[1];
++        context->Dr2 = debug.Bvr[2];
++        context->Dr3 = debug.Bvr[3];
++        context->Dr6 = debug.Bvr[4];
++        context->Dr7 = debug.Bvr[5];
++        context->ContextFlags |= CONTEXT_AMD64_DEBUG_REGISTERS;
++    }
++
++    switch (rec->ExceptionCode)
++    {
++    case STATUS_INTEGER_DIVIDE_BY_ZERO:
++        if (is_x64_divide_overflow( context )) rec->ExceptionCode = STATUS_INTEGER_OVERFLOW;
++        break;
++    case STATUS_ILLEGAL_INSTRUCTION:
++        if (!read_x64_memory( (void *)context->Rip, &op, 1 ) || op != 0xf1) break;
++        /* int1 is a trap: the event comes behind it */
++        rec->ExceptionCode = STATUS_SINGLE_STEP;
++        rec->ExceptionAddress = (void *)++context->Rip;
++        fault = FALSE;
++        break;
++    case STATUS_ACCESS_VIOLATION:
++    case STATUS_GUARD_PAGE_VIOLATION:
++    case STATUS_IN_PAGE_ERROR:
++    case STATUS_STACK_OVERFLOW:
++    case STATUS_DATATYPE_MISALIGNMENT:
++    case STATUS_PRIVILEGED_INSTRUCTION:
++        break;
++    default:
++        fault = FALSE;
++        break;
++    }
++    if (fault) context->EFlags |= 0x10000;  /* the resume flag, as the processor sets it for a fault */
++}
++
+ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, struct xcontext *context, ARM64_NT_CONTEXT *arm_ctx )
+ {
+     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+     init_xcontext( context, arm_ctx );
+-    if (pResetToConsistentState) pResetToConsistentState( rec, &context->c.AMD64_Context, arm_ctx );
++    if (pResetToConsistentState)
++    {
++        NTSTATUS code = rec->ExceptionCode;
++        pResetToConsistentState( rec, &context->c.AMD64_Context, arm_ctx );
++        if (!pGuestProtection) fix_x64_exception( rec, &context->c.AMD64_Context, code );
++    }
+     /* call x64 dispatcher if the thunk or the function pointer was modified */
+     if (pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
+                                              sizeof(KiUserExceptionDispatcher_orig) ))

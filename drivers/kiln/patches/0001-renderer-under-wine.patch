@@ -1,0 +1,111 @@
+DOOM Eternal Recomp's renderer (NightSightProductions/DOOM-Eternal-Recomp, MIT) as a Vulkan driver under Wine.
+
+- rn_device.m: Metal 3 (the driver records Metal 3 command buffers); the instance offers VK_EXT_metal_surface (Wine's
+  Win32 surface becomes one) and the three external capabilities extensions Wine enables; no engine address written at
+  device creation; ray tracing not offered.
+- rn_resource.m: a fence reset and not submitted again is unsignaled.
+- rn_query.m: occlusion query values are readable.
+- rn_image.m: an image a transfer writes can also be a render target (clears are render passes).
+
+diff --git a/src/render/rn_device.m b/src/render/rn_device.m
+index e305eac..20a695c 100644
+--- a/src/render/rn_device.m
++++ b/src/render/rn_device.m
+@@ -21,7 +21,7 @@ static void gpu_init(void) {
+     rn_gpu.mtl = RN_RETAIN(d);
+     snprintf(rn_gpu.name, sizeof rn_gpu.name, "%s", d.name.UTF8String);
+     rn_gpu.working_set = d.recommendedMaxWorkingSetSize;
+-    rn_m4 = [d supportsFamily:MTLGPUFamilyMetal4] && !getenv("RT_RN_METAL3");   // decided here: the device's names show it
++    rn_m4 = false;   // idtech-metal: Metal 3 (its command recording is written for Metal 3 only)
+     RN_LOG("Metal device %s, working set %.1f GiB, BC %d; ray tracing %s, sampler LOD bias %s\n", rn_gpu.name, rn_gpu.working_set / 1073741824.0,
+            d.supportsBCTextureCompression, rn_rt_enabled() ? "offered" : "not offered (needs an M3 or later)", rn_lod_bias() ? "on" : "off (needs an M5 or later and macOS 26)");
+ }
+@@ -36,8 +36,11 @@ static void gpu_init(void) {
+ 
+ // ---------------- extensions ----------------
+ static const char *const inst_exts[] = {
+-    "VK_KHR_surface", "VK_KHR_win32_surface", "VK_KHR_get_surface_capabilities2", "VK_KHR_get_physical_device_properties2",
++    "VK_KHR_surface", "VK_EXT_metal_surface", "VK_KHR_get_surface_capabilities2", "VK_KHR_get_physical_device_properties2",
+     "VK_EXT_swapchain_colorspace",   // HDR10 (rn_frame.m): the engine wants it before it offers HDR
++    // idtech-metal: Wine's win32u enables these on every instance it makes; nothing external is supported (the
++    // property queries say so)
++    "VK_KHR_external_memory_capabilities", "VK_KHR_external_semaphore_capabilities", "VK_KHR_external_fence_capabilities",
+ };
+ // The engine's list minus what the renderer does not provide: AMD shader extensions and NVX (vendor paths),
+ // ray tracing / acceleration structures / deferred host operations / buffer device address (a later milestone on Metal
+@@ -85,7 +88,7 @@ bool rn_family(int n) {
+ // Ray tracing is offered to the engine from the M3 on (Apple9), unless RT_RN_NO_RT: the build inputs are the engine's
+ // row-major transforms and, on Metal 4, buffer addresses, which the M1 and M2 do not take (Metal Feature Set Tables).
+ // Without it the engine's own "ray tracing supported" flag stays off and its menu does not offer it.
+-bool rn_rt_enabled(void) { static int on = -1; if (on < 0) on = getenv("RT_RN_NO_RT") == NULL && rn_family(9); return on; }
++bool rn_rt_enabled(void) { return false; }   // idtech-metal: no ray tracing yet
+ void I_vulkan_1_dll_vkEnumerateDeviceExtensionProperties(CPU *c) {
+     if (A1) { RET(VK_ERROR_LAYER_NOT_PRESENT); return; }
+     static const char *all[64]; static uint32_t n;
+@@ -467,11 +470,6 @@ void I_vulkan_1_dll_vkCreateDevice(CPU *c) {
+         rn_gpu.queues[i].mtl = RN_RETAIN(q); rn_gpu.queues[i].index = i;
+     }
+     rn_mtl_init();
+-    {   // the performance overlay's API line, "Vulkan %s" (the version): "Metal 4" or "Metal 3" (%.0s prints nothing;
+-        // the string has 16 bytes before the next)
+-        char *f = PTR(GA(0x142e4cc18, 0x142e561a8));
+-        if (!memcmp(f, "Vulkan %s", 10)) memcpy(f, rn_m4 ? "Metal 4%.0s" : "Metal 3%.0s", 12);
+-    }
+     RN_LOG("vkCreateDevice: %u queues, %u extensions\n", nq, ci->enabledExtensionCount);
+     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) RN_LOG("  device extension %s\n", ci->ppEnabledExtensionNames[i]);
+     rn_gpu.device_created = true;
+diff --git a/src/render/rn_image.m b/src/render/rn_image.m
+index 5e04ab2..7624a42 100644
+--- a/src/render/rn_image.m
++++ b/src/render/rn_image.m
+@@ -9,6 +9,9 @@ static MTLTextureUsage usage_of(VkImageUsageFlags u, VkImageCreateFlags f, MTLPi
+     MTLTextureUsage m = MTLTextureUsageShaderRead;   // sampled, copied from, or read in a shader: always readable
+     if (u & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+         m |= MTLTextureUsageRenderTarget;
++    // idtech-metal: an image the game may clear (vkCmdClearColorImage / DepthStencilImage) is cleared by a render pass
++    if ((u & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && !(pf >= MTLPixelFormatBC1_RGBA && pf <= MTLPixelFormatBC7_RGBAUnorm_sRGB))
++        m |= MTLTextureUsageRenderTarget;
+     if (u & VK_IMAGE_USAGE_STORAGE_BIT) {
+         m |= MTLTextureUsageShaderWrite;
+         // texture atomics: Metal allows them on single-channel 32-bit integer formats only (Vulkan's atomic storage images)
+diff --git a/src/render/rn_query.m b/src/render/rn_query.m
+index 66618c2..0258f63 100644
+--- a/src/render/rn_query.m
++++ b/src/render/rn_query.m
+@@ -72,7 +72,7 @@ void I_vulkan_1_dll_vkGetQueryPoolResults(CPU *c) {
+             for (int k = 0; k < 1000 && p->avail[q] == 2; k++) { struct timespec ts = {0, 100000}; nanosleep(&ts, NULL); }
+             ok = p->avail[q] == 1;
+         }
+-        uint64_t v = ok && (p->type == VK_QUERY_TYPE_TIMESTAMP || (uint32_t)p->type == 1000150000u || (uint32_t)p->type == 1000150001u) ? p->val[q] : 0;   // (acceleration structure sizes: rn_query_set)
++        uint64_t v = ok && (p->type == VK_QUERY_TYPE_TIMESTAMP || p->type == VK_QUERY_TYPE_OCCLUSION || (uint32_t)p->type == 1000150000u || (uint32_t)p->type == 1000150001u) ? p->val[q] : 0;   // (acceleration structure sizes: rn_query_set)
+         if (ok || partial) { if (b64) wr64(at, v); else wr32(at, (uint32_t)v); }
+         if (with_avail) { if (b64) wr64(at + 8, ok); else wr32(at + 4, ok); }
+         if (!ok) r = VK_NOT_READY;
+@@ -97,7 +97,7 @@ void I_vulkan_1_dll_vkCmdCopyQueryPoolResults(CPU *c) {
+         bool b64 = flags & VK_QUERY_RESULT_64_BIT, with_avail = flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+         for (uint32_t i = 0; i < count && first + i < p->n; i++) {
+             uint32_t q = first + i; bool ok = p->avail[q] == 1;
+-            uint64_t v = ok && (p->type == VK_QUERY_TYPE_TIMESTAMP || (uint32_t)p->type == 1000150000u || (uint32_t)p->type == 1000150001u) ? p->val[q] : 0;   // (acceleration structure sizes: rn_query_set)
++            uint64_t v = ok && (p->type == VK_QUERY_TYPE_TIMESTAMP || p->type == VK_QUERY_TYPE_OCCLUSION || (uint32_t)p->type == 1000150000u || (uint32_t)p->type == 1000150001u) ? p->val[q] : 0;   // (acceleration structure sizes: rn_query_set)
+             uint8_t *at = base + stride * i;
+             if (ok || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) { if (b64) memcpy(at, &v, 8); else { uint32_t v32 = (uint32_t)v; memcpy(at, &v32, 4); } }
+             if (with_avail) { if (b64) { uint64_t a = ok; memcpy(at + 8, &a, 8); } else { uint32_t a = ok; memcpy(at + 4, &a, 4); } }
+diff --git a/src/render/rn_resource.m b/src/render/rn_resource.m
+index 240b0c8..58fcc52 100644
+--- a/src/render/rn_resource.m
++++ b/src/render/rn_resource.m
+@@ -373,13 +373,7 @@ void I_vulkan_1_dll_vkCreateFence(CPU *c) {
+ 
+ static bool fence_done(RnSync *f) {
+     uint64_t t = f->target;
+-    if (t == UINT64_MAX) {
+-        // reset and never submitted: only possible while vkQueueSubmit is still a trap. Treated as signaled so the
+-        // engine's frame loop can run on; logged once.
+-        static int said;
+-        if (!said++) RN_LOG("fence waited on with no submission behind it (vkQueueSubmit not rewritten yet): treated as signaled\n");
+-        return true;
+-    }
++    if (t == UINT64_MAX) return false;   // idtech-metal: reset, nothing submitted behind it yet
+     return RN_OBJ(id<MTLSharedEvent>, f->event).signaledValue >= t;
+ }
+ // vkGetFenceStatus(device, fence)

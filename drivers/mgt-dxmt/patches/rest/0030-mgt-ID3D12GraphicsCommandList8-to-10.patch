@@ -1,0 +1,243 @@
+ID3D12GraphicsCommandList8 to 10: front and back stencil references, RSSetDepthBias (OPTIONS16 says yes) and the strip cut value for pipelines with the dynamic flags. SetProgram and DispatchGraph are named in the log only: work graphs are not supported. 007 First Light uses the newest one without a look at the answer. For every game.
+
+--- a/src/d3d12/d3d12_buffer_versions.hpp
++++ b/src/d3d12/d3d12_buffer_versions.hpp
+@@ -377,6 +377,7 @@
+   case WMTRenderCommandSetBlendFactor:
+     return sizeof(wmtcmd_render_setblendcolor);
+   case WMTRenderCommandSetStencilRef:
++  case WMTRenderCommandSetStencilRefs:
+     return sizeof(wmtcmd_render_setstencilref);
+   case WMTRenderCommandSetVisibilityMode:
+     return sizeof(wmtcmd_render_setvisibilitymode);
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -458,6 +458,11 @@
+ 
+   FLOAT blend_factor_[4];
+   UINT8 stencil_ref_;
++  UINT8 stencil_ref_back_ = 0; // MGT: OMSetFrontAndBackStencilRef
++  // MGT: RSSetDepthBias's values, until another pipeline is set, and IASetIndexBufferStripCutValue's
++  bool bias_set_ = false;
++  FLOAT bias_[3] = {}; // constant, clamp, slope
++  bool strip_cut_ = false, strip_cut_set_ = false;
+ 
+   bool cmdlist_valid_ = true;
+ 
+@@ -498,6 +503,9 @@
+     blend_factor_[2] = 1.0f;
+     blend_factor_[3] = 1.0f;
+     stencil_ref_ = 0;
++    stencil_ref_back_ = 0;
++    bias_set_ = false;
++    strip_cut_ = strip_cut_set_ = false;
+ 
+     rootsig_graphics_ = nullptr;
+     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
+@@ -552,7 +560,8 @@
+         riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2) ||
+         riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4) ||
+         riid == __uuidof(ID3D12GraphicsCommandList5) || riid == __uuidof(ID3D12GraphicsCommandList6) ||
+-        riid == __uuidof(ID3D12GraphicsCommandList7)) {
++        riid == __uuidof(ID3D12GraphicsCommandList7) || riid == MGT_ID3D12GraphicsCommandList8::iid ||
++        riid == MGT_ID3D12GraphicsCommandList9::iid || riid == MGT_ID3D12GraphicsCommandList10::iid) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -864,6 +873,11 @@
+       cmd_setrs.depth_bias = pso_graphics_->depth_bias;
+       cmd_setrs.depth_bias_clamp = pso_graphics_->depth_bias_clamp;
+       cmd_setrs.scole_scale = pso_graphics_->scole_scale;
++      if (bias_set_ && pso_graphics_->dynamic_depth_bias) {
++        cmd_setrs.depth_bias = bias_[0];
++        cmd_setrs.depth_bias_clamp = bias_[1];
++        cmd_setrs.scole_scale = bias_[2];
++      }
+       cmd_setrs.winding = pso_graphics_->winding;
+ 
+       dirty_state_.clr(DirtyState::GraphicsPipelineState);
+@@ -1011,9 +1025,16 @@
+     }
+ 
+     if (dirty_state_.test(DirtyState::StencilRef)) {
+-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setstencilref>();
+-      cmd.type = WMTRenderCommandSetStencilRef;
+-      cmd.stencil_ref = stencil_ref_;
++      if (stencil_ref_back_ != stencil_ref_) {
++        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setstencilrefs>();
++        cmd.type = WMTRenderCommandSetStencilRefs;
++        cmd.front = stencil_ref_;
++        cmd.back = stencil_ref_back_;
++      } else {
++        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setstencilref>();
++        cmd.type = WMTRenderCommandSetStencilRef;
++        cmd.stencil_ref = stencil_ref_;
++      }
+       dirty_state_.clr(DirtyState::StencilRef);
+     }
+ 
+@@ -1296,7 +1317,7 @@
+       return;
+     }
+     }
+-    if (Indexed && strip && pso_graphics_->so_strip_cut) {
++    if (Indexed && strip && (pso_graphics_->dynamic_strip_cut && strip_cut_set_ ? strip_cut_ : pso_graphics_->so_strip_cut)) {
+       static std::atomic<int> logged{0};
+       if (logged.fetch_add(1, std::memory_order_relaxed) < 3)
+         ERR("Stream output: an indexed strip in a pipeline with a strip cut value is skipped");
+@@ -2267,13 +2288,42 @@
+ 
+   void STDMETHODCALLTYPE
+   OMSetStencilRef(UINT StencilRef) {
+-    if (stencil_ref_ == (UINT8)StencilRef)
++    OMSetFrontAndBackStencilRef(StencilRef, StencilRef);
++  };
++
++  // MGT: ID3D12GraphicsCommandList8 to 10
++  void STDMETHODCALLTYPE
++  OMSetFrontAndBackStencilRef(UINT FrontStencilRef, UINT BackStencilRef) {
++    if (stencil_ref_ == (UINT8)FrontStencilRef && stencil_ref_back_ == (UINT8)BackStencilRef)
+       return;
+-    stencil_ref_ = (UINT8)StencilRef;
++    stencil_ref_ = (UINT8)FrontStencilRef;
++    stencil_ref_back_ = (UINT8)BackStencilRef;
+     dirty_state_.set(DirtyState::StencilRef);
+   };
+ 
++  // For a pipeline made with the dynamic flag: until another pipeline is set, which takes its own values again (the one
++  // that is set already keeps them, as on Windows). Another pipeline without the flag has its own whatever was set.
+   void STDMETHODCALLTYPE
++  RSSetDepthBias(FLOAT DepthBias, FLOAT DepthBiasClamp, FLOAT SlopeScaledDepthBias) {
++    bias_set_ = true;
++    bias_[0] = DepthBias;
++    bias_[1] = DepthBiasClamp;
++    bias_[2] = SlopeScaledDepthBias;
++    dirty_state_.set(DirtyState::GraphicsPipelineState); // the bias goes with the pipeline's own state
++  };
++
++  // Metal cuts every strip at an index of all ones, whatever the pipeline says; only stream output asks.
++  void STDMETHODCALLTYPE
++  IASetIndexBufferStripCutValue(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE IBStripCutValue) {
++    strip_cut_set_ = true;
++    strip_cut_ = IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
++  };
++
++  // Work graphs and programs of state objects: reported as not supported (OPTIONS21), and nothing gives a program out.
++  void STDMETHODCALLTYPE SetProgram(const void *pDesc) { IMPLEMENT_ME };
++  void STDMETHODCALLTYPE DispatchGraph(const void *pDesc) { IMPLEMENT_ME };
++
++  void STDMETHODCALLTYPE
+   SetPipelineState(ID3D12PipelineState *pPSO) {
+     if (!pPSO) {
+       pso_graphics_ = nullptr;
+@@ -2299,6 +2349,7 @@
+       return;
+     pso_graphics_ = graphics_pso;
+     pso_compute_ = nullptr;
++    bias_set_ = strip_cut_set_ = false; // MGT
+     dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState, DirtyState::VertexBuffer);
+   };
+ 
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -607,7 +607,7 @@
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS16 *>(pFeatureData);
+       out->GPUUploadHeapSupported = FALSE;    // TODO(d3d12): gpu upload heap
+-      out->DynamicDepthBiasSupported = FALSE; // TODO(d3d12): ID3D12GraphicsCommandList9::RSSetDepthBias
++      out->DynamicDepthBiasSupported = TRUE;  // MGT: ID3D12GraphicsCommandList9::RSSetDepthBias
+       return S_OK;
+     }
+     case D3D12_FEATURE_D3D12_OPTIONS2: {
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -45,7 +45,27 @@
+ 
+ namespace dxmt {
+ 
+-class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList7 {
++// MGT: the three interfaces after ID3D12GraphicsCommandList7, which the mingw header ends with. Written from Microsoft's
++// documents: each adds its functions at the end of the one before. 007 First Light asks for the last one and uses it
++// without a look at whether it was given.
++struct MGT_ID3D12GraphicsCommandList8 : public ID3D12GraphicsCommandList7 {
++  static constexpr GUID iid = {0xee936ef9, 0x599d, 0x4d28, {0x93, 0x8e, 0x23, 0xc4, 0xad, 0x05, 0xce, 0x51}};
++  virtual void STDMETHODCALLTYPE OMSetFrontAndBackStencilRef(UINT FrontStencilRef, UINT BackStencilRef) = 0;
++};
++
++struct MGT_ID3D12GraphicsCommandList9 : public MGT_ID3D12GraphicsCommandList8 {
++  static constexpr GUID iid = {0x34ed2808, 0xffe6, 0x4c2b, {0xb1, 0x1a, 0xca, 0xbd, 0x2b, 0x0c, 0x59, 0xe1}};
++  virtual void STDMETHODCALLTYPE RSSetDepthBias(FLOAT DepthBias, FLOAT DepthBiasClamp, FLOAT SlopeScaledDepthBias) = 0;
++  virtual void STDMETHODCALLTYPE IASetIndexBufferStripCutValue(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE IBStripCutValue) = 0;
++};
++
++struct MGT_ID3D12GraphicsCommandList10 : public MGT_ID3D12GraphicsCommandList9 {
++  static constexpr GUID iid = {0x7013c015, 0xd161, 0x4b63, {0xa0, 0x8c, 0x23, 0x85, 0x52, 0xdd, 0x8a, 0xcc}};
++  virtual void STDMETHODCALLTYPE SetProgram(const void *pDesc) = 0;    // D3D12_SET_PROGRAM_DESC
++  virtual void STDMETHODCALLTYPE DispatchGraph(const void *pDesc) = 0; // D3D12_DISPATCH_GRAPH_DESC
++};
++
++class MTLD3D12GraphicsCommandList : public MGT_ID3D12GraphicsCommandList10 {
+ public:
+   EncoderData *entry;
+   size_t encoder_count;
+@@ -295,6 +317,9 @@
+   bool stream_output = false;
+   bool so_rasterize = false;
+   bool so_strip_cut = false;
++  // MGT: D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS (4) and ..._DYNAMIC_INDEX_BUFFER_STRIP_CUT (8)
++  bool dynamic_depth_bias = false;
++  bool dynamic_strip_cut = false;
+   uint8_t so_slot_mask = 0;
+   uint32_t so_strides[4] = {};
+   WMT::Reference<WMT::ComputePipelineState> so_counter_kernel;
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1358,6 +1358,8 @@
+     depth_bias = pDesc->RasterizerState.DepthBias;
+     scole_scale = pDesc->RasterizerState.SlopeScaledDepthBias;
+     depth_bias_clamp = pDesc->RasterizerState.DepthBiasClamp;
++    dynamic_depth_bias = UINT(pDesc->Flags) & 4;
++    dynamic_strip_cut = UINT(pDesc->Flags) & 8;
+     winding = pDesc->RasterizerState.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
+     forced_sample_count = SupportedSampleCount(device_->GetMTLDevice(), pDesc->RasterizerState.ForcedSampleCount);
+   }
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1006,6 +1006,11 @@
+       [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+       break;
+     }
++    case WMTRenderCommandSetStencilRefs: {
++      struct wmtcmd_render_setstencilrefs *body = (struct wmtcmd_render_setstencilrefs *)next;
++      [encoder setStencilFrontReferenceValue:body->front backReferenceValue:body->back];
++      break;
++    }
+     case WMTRenderCommandSetStencilRef: {
+       struct wmtcmd_render_setstencilref *body = (struct wmtcmd_render_setstencilref *)next;
+       [encoder setStencilReferenceValue:body->stencil_ref];
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1239,6 +1239,7 @@
+   WMTRenderCommandSetBlendFactor,
+   WMTRenderCommandSetStencilRef,
+   WMTRenderCommandSetDepthStencilState,
++  WMTRenderCommandSetStencilRefs, // MGT: of its own at the end, so d3d11.dll's commands stay as they are
+ };
+ 
+ struct wmtcmd_render_nop {
+@@ -1512,6 +1513,15 @@
+   uint16_t reserved[3];
+   struct WMTMemoryPointer next;
+   uint8_t stencil_ref;
++};
++
++// MGT: front and back faces with references of their own
++struct wmtcmd_render_setstencilrefs {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  uint8_t front;
++  uint8_t back;
+ };
+ 
+ struct wmtcmd_render_dxmt_geometry_draw {

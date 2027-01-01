@@ -1,0 +1,126 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: d3d12: OpenSharedHandle opens a Direct3D 11 shared texture with MULLION_SHARED_TEXTURES=1
+
+ID3D12Device::OpenSharedHandle opens the NT handle of a Direct3D 11 shared texture (IDXGIResource1::CreateSharedHandle).
+A Direct3D 12 program whose pictures are made in Direct3D 11 needs it, most often films decoded by Media Foundation.
+
+Made smaller 2026-12-01 on dttdrv/mullion main e43029f: upstream opens them itself since 39f77321, but only with
+MULLION_METALVR, which turns on more than this, and not a planar texture (NV12, what films decode to). With
+MULLION_SHARED_TEXTURES=1 (unset: exactly as upstream) upstream's code opens them without the rest of MULLION_METALVR,
+the second plane under "<name>.uv" too, and the texture is one that two devices use at once. The limits stay ours:
+single-sample 2D textures; a keyed mutex, depth, a cube and other layouts get E_NOTIMPL. NV12 follows MetalFlight's fork
+(github.com/AndreaCodinLife/metalflight-mullion 1d31d48, LGPL-2.1).
+Tested without a game, with the variable.
+
+Refit 2026-12-09 to upstream main 203cd3f, whose PopulateWMTTextureInfo takes the castable formats: the second
+plane passes none, as the first plane's call does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Refitted 2026-12-26 to upstream main 71baf66: context only.
+---
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 78aaf0b241286e1d84872d0c08889dfb905c5310..eb4f2a978af2da9edd337987744ba2bf2fa77e90 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -1411,6 +1411,8 @@ HRESULT CreateCommittedTexture(
+     const MullionMetalResource *pTexture = nullptr, std::span<const DXGI_FORMAT> Castable = {}
+ );
+ 
++// MGT: MULLION_SHARED_TEXTURES=1 opens Direct3D 11 shared textures in Direct3D 12 without the rest of MULLION_METALVR
++bool SharedTexturesEnabled();
+ // the texture a shared handle names, from Direct3D 12, Direct3D 11 or another process (OpenSharedHandle): S_FALSE when
+ // the handle is not a shared texture's, for the caller to try it as a fence's
+ HRESULT OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **ppResource);
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 820ad50690789064c9ee05f88388bd929a045b85..202561a379210400853aa792e92d82608d5acbfa 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -969,12 +969,16 @@ public:
+   HRESULT
+   InitializeShared(const SharedTextureData &data, HANDLE carried) {
+     desc_ = SharedDesc12(data.desc.desc2d);
+-    // a planar texture D3D11 shares names its chroma plane apart (<name>.uv), which this opens no texture for; D3D12
+-    // shares none (Initialize), so it opens none
++    // a planar texture D3D11 shares names its chroma plane apart (<name>.uv)
++    // MGT: it is opened with MULLION_SHARED_TEXTURES=1 (films decoded to NV12 in Direct3D 11), two planes at most
+     MTL_DXGI_FORMAT_DESC format;
+-    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, format)) ||
+-        (format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR))
++    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, format)))
++      return FAIL(E_INVALIDARG);
++    const bool planar = format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR;
++    if (planar && (!SharedTexturesEnabled() || format.PlanarCount > 2))
+       return FAIL(E_INVALIDARG);
++    if (SharedTexturesEnabled()) // two devices use it at once
++      desc_.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+     heap_props_ = {D3D12_HEAP_TYPE_DEFAULT};
+     heap_flags_ = D3D12_HEAP_FLAG_SHARED;
+     WMTTextureInfo texture_info{};
+@@ -1001,6 +1005,25 @@ public:
+     storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
+     texture = std::move(storage);
+ 
++    if (planar && format.PlanarCount == 2) { // MGT: the second plane
++      WMTTextureInfo chroma_info{};
++      if (FAILED(PopulateWMTTextureInfo(device_, chroma_info, desc_, 1, {})))
++        return FAIL(E_INVALIDARG);
++      const std::string chroma_name = std::string(data.mach_port_name) + ".uv";
++      mach_port_t chroma_port = 0;
++      if (!WMTBootstrapLookUp(chroma_name.c_str(), &chroma_port))
++        return FAIL(E_INVALIDARG);
++      WMT::SharedNameHold chroma_hold(chroma_name);
++      Rc<Texture> chroma = new Texture(chroma_info, device_->GetMTLDevice());
++      auto chroma_allocation = chroma->import(chroma_port);
++      if (!chroma_allocation || !chroma_allocation->texture())
++        return FAIL(E_FAIL);
++      chroma_hold.keep(chroma_allocation->texture().handle);
++      chroma->rename(std::move(chroma_allocation));
++      device_->RegisterResidency(chroma->current()->texture());
++      texture->chroma = std::move(chroma);
++    }
++
+     auto share = std::make_unique<D3D12TextureShare>();
+     share->data = data;
+     // the share's object, by its name, or the caller's handle where no name resolves it
+@@ -2252,9 +2275,18 @@ MTLD3D12Device::AgeTexturePool(uint64_t age) {
+     UnregisterResidency(entry.allocation->texture());
+ }
+ 
++// MGT: ID3D12Device::OpenSharedHandle opens a Direct3D 11 shared texture. Off unless set: no game has shown the path
++// yet. The opening is upstream's; NV12 follows MetalFlight's
++// (github.com/AndreaCodinLife/metalflight-mullion 1d31d48, ImportSharedD3D11Texture, LGPL-2.1)
++bool
++SharedTexturesEnabled() {
++  static const bool enabled = env::getEnvVar("MULLION_SHARED_TEXTURES") == "1";
++  return enabled;
++}
++
+ HRESULT
+ OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **ppResource) {
+-  if (!env::metalVR())
++  if (!env::metalVR() && !SharedTexturesEnabled())
+     return S_FALSE;
+   SharedTextureData data{};
+   void *view = handle ? MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData)) : nullptr;
+@@ -2266,6 +2298,20 @@ OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **pp
+     return S_FALSE;
+   if (data.mach_port_name[sizeof(data.mach_port_name) - 1] || data.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+     return E_INVALIDARG;
++  if (SharedTexturesEnabled()) {
++    // MGT: single-sample 2D textures; a keyed mutex, depth, a cube and other layouts are not opened with the variable
++    const auto &desc = data.desc.desc2d;
++    if (desc.SampleDesc.Count != 1 || desc.TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED ||
++        (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) || data.mutex_name[0] ||
++        (desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_TEXTURECUBE))) {
++      WARN("OpenSharedHandle: a shared texture of a kind that is not opened in Direct3D 12");
++      return E_NOTIMPL;
++    }
++    if (!desc.Width || !desc.Height || !desc.ArraySize || desc.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
++        desc.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
++        desc.ArraySize > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION || desc.MipLevels > D3D12_REQ_MIP_LEVELS)
++      return E_INVALIDARG;
++  }
+   auto texture = Com(new MTLD3D12Texture(pDevice));
+   HRESULT hr = texture->InitializeShared(data, handle);
+   if (FAILED(hr))

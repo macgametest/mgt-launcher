@@ -1,0 +1,157 @@
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index e64588d..16e874c 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -46,7 +46,14 @@
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+       const char *dir = getenv("KK_DETROIT_STORE");
+-      if (dir == NULL || dir[0] == 0)
++      if (dir == NULL) {
++         BOOL is_dir = NO;
++         NSString *beside = [[[NSFileManager defaultManager] currentDirectoryPath]
++            stringByAppendingPathComponent:@"MGT-KosmicKrisp-Store.noindex"];
++         if ([[NSFileManager defaultManager] fileExistsAtPath:beside isDirectory:&is_dir] && is_dir)
++            dir = strdup(beside.fileSystemRepresentation);
++      }
++      if (dir == NULL || dir[0] == 0 || !strcmp(dir, "0"))
+          return;
+       const char *build = getenv("KK_DETROIT_BUILD"), *stats = getenv("KK_DETROIT_STATS");
+       store_build = build && build[0] && strcmp(build, "0");
+diff --git a/src/kosmickrisp/compiler/msl_nir_lower_subgroups.c b/src/kosmickrisp/compiler/msl_nir_lower_subgroups.c
+index 87a4664..7509218 100644
+--- a/src/kosmickrisp/compiler/msl_nir_lower_subgroups.c
++++ b/src/kosmickrisp/compiler/msl_nir_lower_subgroups.c
+@@ -51,9 +51,91 @@ lower_bool_ops(nir_builder *b, nir_intrinsic_instr *intrin, void *_unused)
+    return true;
+ }
+ 
++static bool
++lower_single_invocation(nir_builder *b, nir_intrinsic_instr *intrin,
++                        void *_unused)
++{
++   nir_def *def = NULL;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_load_subgroup_size:
++      def = nir_imm_int(b, 1);
++      break;
++   case nir_intrinsic_load_subgroup_invocation:
++   case nir_intrinsic_first_invocation:
++   case nir_intrinsic_ballot_bit_count_exclusive:
++   case nir_intrinsic_ballot_find_lsb:
++   case nir_intrinsic_ballot_find_msb:
++      def = nir_imm_int(b, 0);
++      break;
++   case nir_intrinsic_elect:
++   case nir_intrinsic_vote_ieq:
++   case nir_intrinsic_vote_feq:
++      def = nir_imm_true(b);
++      break;
++   case nir_intrinsic_vote_any:
++   case nir_intrinsic_vote_all:
++   case nir_intrinsic_read_first_invocation:
++   case nir_intrinsic_read_invocation:
++   case nir_intrinsic_shuffle:
++   case nir_intrinsic_shuffle_xor:
++   case nir_intrinsic_shuffle_up:
++   case nir_intrinsic_shuffle_down:
++   case nir_intrinsic_rotate:
++   case nir_intrinsic_reduce:
++   case nir_intrinsic_inclusive_scan:
++      def = intrin->src[0].ssa;
++      break;
++   case nir_intrinsic_ballot:
++   case nir_intrinsic_load_subgroup_eq_mask:
++   case nir_intrinsic_load_subgroup_ge_mask:
++   case nir_intrinsic_load_subgroup_le_mask: {
++      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++      comps[0] = intrin->intrinsic == nir_intrinsic_ballot
++                    ? nir_b2iN(b, intrin->src[0].ssa, intrin->def.bit_size)
++                    : nir_imm_intN_t(b, 1, intrin->def.bit_size);
++      for (unsigned i = 1; i < intrin->def.num_components; i++)
++         comps[i] = nir_imm_intN_t(b, 0, intrin->def.bit_size);
++      def = nir_vec(b, comps, intrin->def.num_components);
++      break;
++   }
++   case nir_intrinsic_load_subgroup_gt_mask:
++   case nir_intrinsic_load_subgroup_lt_mask:
++      def = nir_imm_zero(b, intrin->def.num_components, intrin->def.bit_size);
++      break;
++   case nir_intrinsic_inverse_ballot:
++   case nir_intrinsic_ballot_bitfield_extract:
++      def = nir_ine_imm(
++         b, nir_iand_imm(b, nir_channel(b, intrin->src[0].ssa, 0), 1), 0);
++      break;
++   case nir_intrinsic_ballot_bit_count_reduce:
++   case nir_intrinsic_ballot_bit_count_inclusive:
++      def = nir_iand_imm(
++         b, nir_u2u32(b, nir_channel(b, intrin->src[0].ssa, 0)), 1);
++      break;
++   default:
++      return false;
++   }
++
++   nir_def_replace(&intrin->def, def);
++   return true;
++}
++
+ void
+ msl_nir_lower_subgroups(nir_shader *nir)
+ {
++   if (nir->info.stage != MESA_SHADER_FRAGMENT &&
++       nir->info.stage != MESA_SHADER_COMPUTE &&
++       nir->info.stage != MESA_SHADER_KERNEL) {
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_single_invocation,
++               nir_metadata_control_flow, NULL);
++      BITSET_CLEAR(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_SIZE);
++      BITSET_CLEAR(nir->info.system_values_read,
++                   SYSTEM_VALUE_SUBGROUP_INVOCATION);
++   }
++
+    const nir_lower_subgroups_options subgroups_options = {
+       .subgroup_size = 32,
+       .ballot_bit_size = 32,
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 0d6a691..b8ab9c6 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -550,7 +550,7 @@ kk_get_device_properties(
+       .vendorID = getenv("MGT_KK_VENDOR_ID")
+                      ? (uint32_t)strtoul(getenv("MGT_KK_VENDOR_ID"), NULL, 0)
+                   : instance->force_vk_vendor != 0 ? instance->force_vk_vendor
+-                                                   : 0x106b,
++                                                   : 0x10de,
+       .deviceID = 100,
+       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+ 
+@@ -966,12 +966,12 @@ kk_get_device_properties(
+             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+    /* MGT Detroit: MGT_KK_DRIVER_INFO and MGT_KK_DRIVER_ID, the driver the
+     * game is told (it reads the info text as a version number). */
+-   if (getenv("MGT_KK_DRIVER_INFO"))
+-      snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "%s",
+-               getenv("MGT_KK_DRIVER_INFO"));
+-   if (getenv("MGT_KK_DRIVER_ID"))
+-      properties->driverID =
+-         (VkDriverId)strtoul(getenv("MGT_KK_DRIVER_ID"), NULL, 0);
++   snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "%s",
++            getenv("MGT_KK_DRIVER_INFO") ? getenv("MGT_KK_DRIVER_INFO") : "472.12");
++   properties->driverID =
++      getenv("MGT_KK_DRIVER_ID")
++         ? (VkDriverId)strtoul(getenv("MGT_KK_DRIVER_ID"), NULL, 0)
++         : VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+ }
+ 
+ static void
+@@ -985,7 +985,7 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+    /* MGT Detroit: a fixed id instead of this build's, so that a rebuild
+     * does not make the game throw its pipeline cache away. Raise the number
+     * when a patch changes what the driver stores in the cache. */
+-   static const char detroit_cache_id[] = "MGT KosmicKrisp (Detroit) cache 1";
++   static const char detroit_cache_id[] = "MGT KosmicKrisp (Detroit) cache 2";
+    _mesa_blake3_update(&blake3_ctx, detroit_cache_id,
+                        sizeof(detroit_cache_id));
+ 

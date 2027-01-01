@@ -1,0 +1,2 @@
+inputs=04adf361cb67ecdd416dd474ad4cfbbe4804ba2d09a6c77f59c6815ad617f5c1
+decision=keep: 3.1.1.23 adds d3d11/0005 (d3d11.dll keeps a reference to the d3d12.dll it calls). It touches neither the shader converter nor what a shader's key is made of: every stored shader stays as it is.

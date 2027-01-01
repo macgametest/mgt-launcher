@@ -1,0 +1,73 @@
+d3d12.defuseFma, the Direct3D 12 counterpart of DXMT's d3d11.defuseFma (3Shain's), on for Shadow of the Tomb Raider: a mad is a multiply and an add, so a position worked out in two ways has one depth. The game's shaders get keys of their own; every other game's keep theirs.
+
+--- a/dxmt.conf
++++ b/dxmt.conf
+@@ -91,6 +91,7 @@
+ #
+ 
+ # d3d11.defuseFma = False
++# d3d12.defuseFma = False
+ 
+ # Override the maximum feature level of created d3d11 device.
+ #
+--- a/src/d3d12/d3d12_shader_cache.cpp
++++ b/src/d3d12/d3d12_shader_cache.cpp
+@@ -382,7 +382,27 @@
+  */
+ constexpr uint32_t kShaderOptRevision = 1;
+ constexpr uint32_t kShaderOptKnownBits = 0x7FF;
++
+ /**
++ * MGT: d3d12.defuseFma, as d3d11.defuseFma: a shader's mad becomes a multiply and an add that round one after the
++ * other, not one fused operation that rounds once. For a game that computes the same position with mad in one shader
++ * and with a multiply and an add in another (Shadow of the Tomb Raider's characters): the depths then agree bit for
++ * bit, and the second pass isn't lost to the first one's depth. Per game, in config.cpp.
++ */
++constexpr uint32_t kDefuseFmaRevision = 1;
++
++bool
++DefuseFma() {
++  static const bool value = [] {
++    bool v = Config::getInstance().getOption<bool>("d3d12.defuseFma", false);
++    if (v)
++      Logger::info("d3d12.defuseFma: a shader's mad is a multiply and an add");
++    return v;
++  }();
++  return value;
++}
++
++/**
+  * Every bit but 8. Bit 8 (raw loads as one vector behind one check, with a per-word path for loads that straddle the
+  * end) puts a branch around every raw load; in vertex shaders that skin with many bones (48 four-word bone loads in
+  * Cyberpunk 2077's) Apple's compiler then keeps far more live and spills: on the 2026-12-13 full capture (617
+@@ -483,6 +503,8 @@
+     flags |= SM50_SHADER_FLAG_OPT_BUFFER_CHECK_SHARED_BASE;
+   if (options & 0x400)
+     flags |= SM50_SHADER_FLAG_OPT_RAW_LOAD_PADDED;
++  if (DefuseFma())
++    flags |= SM50_SHADER_FLAG_DEFUSE_FMA;
+   common.flags = (SM50_SHADER_FLAG)flags;
+   all = {};
+   all.stats.type = SM50_SHADER_OPT_STATS;
+@@ -656,6 +678,11 @@
+   if (ReadsTypedBuffer(bytecode)) {
+     state.update(uint32_t(0x62707974u)); // "typb"
+     state.update(kTypedBufferReadRevision);
++  }
++  // MGT: only where it is on, so every other game's shaders keep their keys; pipelines get it too (their warm-up marks)
++  if (DefuseFma()) {
++    state.update(uint32_t(0x616d6664u)); // "dfma"
++    state.update(kDefuseFmaRevision);
+   }
+ }
+ 
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -59,6 +59,7 @@
+     /** Shadow of the Tomb Raider */
+     { R"(\\SotTR\.exe$)", {{
+       { "d3d11.defuseFma",   "True" },
++      { "d3d12.defuseFma",   "True" }, // MGT
+     }} },
+     /** Helldivers 2 */
+     { R"(\\helldivers2\.exe$)", {{

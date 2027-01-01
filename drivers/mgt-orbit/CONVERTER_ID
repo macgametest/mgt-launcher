@@ -1,0 +1,5 @@
+# KSA's own shader converter: its id and the fingerprint of the files it stands for (drivers/kiln/build.sh, src/convcache.cpp).
+# A new id makes the game convert all its shaders once more. A change that touches only tessellation, ray tracing or another
+# feature's shaders raises that feature's number in convcache.cpp instead.
+id 248fd49343c102511f2c8505c926b2e7
+fingerprint 760b7c43a60b25a1b91f0ca49163ff36

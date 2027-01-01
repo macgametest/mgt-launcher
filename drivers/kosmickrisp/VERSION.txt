@@ -1,0 +1,2 @@
+Mesa 26.3.3, KosmicKrisp, MGT id Tech patches: 0001-advertise-depthBounds-fillModeNonSolid.patch 0002-invariant-vertex-position.patch 0003-uniform-buffer-alignment-16.patch 0004-fixed-cache-value-and-ids.patch 
+arm64, minimum macOS 26.0.

@@ -1,0 +1,71 @@
+Subject: base/0025-0045-ntdll-arm64-macos-top-down-high-addresses.patch + base/0038 (its 11.22 fit)
+
+base/0025-0045-ntdll-arm64-macos-top-down-high-addresses.patch + base/0038 (its 11.22 fit)
+reworked: as on 11.22; 11.23's map_view still has no done label, so 0038's chain form is folded in
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index d156b8810f4ba22181be91823a551fc25f4f121e..d91f2b0d69c43a785d8c2a7fccd98f80193f0bc9 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2130,9 +2130,10 @@ failed:
+  * Create a view and mmap the corresponding memory area.
+  * virtual_mutex must be held by caller.
+  */
+-static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+-                          unsigned int alloc_type, unsigned int vprot,
+-                          ULONG_PTR limit_low, ULONG_PTR limit_high, size_t align_mask )
++static NTSTATUS map_view_ex( struct file_view **view_ret, void *base, size_t size,
++                             unsigned int alloc_type, unsigned int vprot,
++                             ULONG_PTR limit_low, ULONG_PTR limit_high, size_t align_mask,
++                             BOOL prefer_high )
+ {
+     int top_down = alloc_type & MEM_TOP_DOWN;
+     void *ptr;
+@@ -2194,6 +2195,18 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
+         if (top_down && limit_high == user_space_wow_limit) end = (char *)end - top_down_wow_offset;
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++        /* The arm64 loader reserves only low memory. Windows top-down requests
++         * must search high addresses before consuming the space near PE images.
++         * Internal Wine mappings retain their existing placement policy. */
++        if (prefer_high && top_down && end > (void *)limit_4g &&
++            (ptr = map_free_area( max( start, (void *)limit_4g ), end, host_size,
++                                  top_down, unix_prot, align_mask )))
++        {
++            TRACE( "got top-down mem above 4GB %p-%p\n", ptr, (char *)ptr + size );
++        }
++        else  /* map_view has no done label: the high search is the chain's first branch */
++#endif
+         if ((ptr = alloc_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+         {
+             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
+@@ -2217,6 +2230,17 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+ }
+ 
+ 
++/* Wine's own mappings also use MEM_TOP_DOWN, notably its native signal and
++ * syscall stacks. Keep their reserved-area preference separate from the API. */
++static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
++                          unsigned int alloc_type, unsigned int vprot,
++                          ULONG_PTR limit_low, ULONG_PTR limit_high, size_t align_mask )
++{
++    return map_view_ex( view_ret, base, size, alloc_type, vprot, limit_low, limit_high,
++                        align_mask, FALSE );
++}
++
++
+ /***********************************************************************
+  *           map_file_into_view
+  *
+@@ -5118,8 +5142,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+ 
+             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
+             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
+-            else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
+-                                    align ? align - 1 : granularity_mask );
++            else status = map_view_ex( &view, base, size, type, vprot, limit_low, limit_high,
++                                       align ? align - 1 : granularity_mask, TRUE );
+ 
+             if (status == STATUS_SUCCESS)
+             {

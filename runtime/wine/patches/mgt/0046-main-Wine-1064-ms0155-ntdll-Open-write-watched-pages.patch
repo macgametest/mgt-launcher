@@ -1,0 +1,86 @@
+From 7f197f964bf8ac80458f34d6ab408a863658100e Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:36:04 +0300
+Subject: [PATCH 46/80] main Wine
+ 1064-ms0155-ntdll-Open-write-watched-pages-before-reading-into-t (fitted)
+
+From our earlier Wine series, patch 1064. Fitted: buffer_has_write_watch no longer calls is_host_page_write_mixed, which only main 0013 defines (pages mixing writable data with write-protected code on 16 KB host pages; the base runs 4 KB host pages).
+---
+ dlls/ntdll/unix/virtual.c | 45 +++++++++++++++++++++++++++++++++++----
+ 1 file changed, 41 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 98b78885..245fc7db 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4881,6 +4881,29 @@ unsigned int virtual_locked_server_call( void *req_ptr )
+ }
+ 
+ 
++#ifndef __linux__
++/***********************************************************************
++ *           buffer_has_write_watch
++ *
++ * Whether a write to the range would fault on a write watch. Read without the lock, as a hint:
++ * outside Linux a read from a socket or a pipe that faults has already consumed the data (it is
++ * lost on macOS), so the write watches are opened before it, not after the fault.
++ */
++static BOOL buffer_has_write_watch( const void *base, size_t size )
++{
++    char *addr = ROUND_ADDR( base, host_page_mask );
++    size_t i;
++
++    if (use_kernel_writewatch || !size) return FALSE;
++    size = ROUND_SIZE( base, size, host_page_mask );
++    for (i = 0; i < size; i += host_page_size)
++        if (get_host_page_vprot( addr + i ) & VPROT_WRITEWATCH)  /* main 1064 also asked main 0013's mixed-page test: none on 4 KB host pages */
++            return TRUE;
++    return FALSE;
++}
++#endif
++
++
+ /***********************************************************************
+  *           virtual_locked_read
+  */
+@@ -4889,9 +4912,15 @@ ssize_t virtual_locked_read( int fd, void *addr, size_t size )
+     sigset_t sigset;
+     BOOL has_write_watch = FALSE;
+     int err = EFAULT;
++    ssize_t ret = -1;
+ 
+-    ssize_t ret = read( fd, addr, size );
+-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++#ifndef __linux__
++    if (!buffer_has_write_watch( addr, size ))
++#endif
++    {
++        ret = read( fd, addr, size );
++        if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++    }
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (!check_write_access( addr, size, &has_write_watch ))
+@@ -4940,9 +4969,17 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
+     size_t i;
+     BOOL has_write_watch = FALSE;
+     int err = EFAULT;
++    ssize_t ret = -1;
+ 
+-    ssize_t ret = recvmsg( fd, hdr, flags );
+-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++#ifndef __linux__
++    for (i = 0; i < hdr->msg_iovlen; i++)
++        if (buffer_has_write_watch( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len )) break;
++    if (i == hdr->msg_iovlen)
++#endif
++    {
++        ret = recvmsg( fd, hdr, flags );
++        if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++    }
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     for (i = 0; i < hdr->msg_iovlen; i++)
+-- 
+2.54.0 (Apple Git-157)
+

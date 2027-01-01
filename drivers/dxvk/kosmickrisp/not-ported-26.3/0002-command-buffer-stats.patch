@@ -1,0 +1,116 @@
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 5360ef0..76c9772 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -14,6 +14,63 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_command_buffer.h"
++
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++/* Metal command buffers created and alive, printed by kk_queue_submit with KK_DXVK_STATS=1. */
++static _Atomic int64_t kk_dxvk_created, kk_dxvk_live, kk_dxvk_peak;
++
++static void
++kk_dxvk_stat_cmd_buf(int delta)
++{
++   int64_t live = atomic_fetch_add(&kk_dxvk_live, delta) + delta;
++   if (delta > 0)
++      atomic_fetch_add(&kk_dxvk_created, delta);
++   int64_t peak = atomic_load(&kk_dxvk_peak);
++   while (live > peak && !atomic_compare_exchange_weak(&kk_dxvk_peak, &peak, live))
++      ;
++}
++
++void kk_dxvk_throttle_submit(void);
++
++/* Metal keeps the storage of its busiest moment: at most this many Metal command buffers alive,
++ * or a burst of render passes costs gigabytes for the rest of the run. KK_DXVK_MAX_LIVE sets it,
++ * 0 turns it off. Waits for the client to reset finished command buffers, so never for long. */
++void
++kk_dxvk_throttle_submit(void)
++{
++   static int64_t max_live = -1;
++   if (max_live < 0) {
++      const char *env = getenv("KK_DXVK_MAX_LIVE");
++      max_live = env ? atoll(env) : 128;
++   }
++   if (!max_live)
++      return;
++   for (uint32_t i = 0; i < 400 && atomic_load(&kk_dxvk_live) > max_live; i++)
++      usleep(250);
++}
++
++void kk_dxvk_stats_print(uint32_t count);
++
++void
++kk_dxvk_stats_print(uint32_t count)
++{
++   static int enabled = -1;
++   static _Atomic uint64_t submits, batches;
++   if (enabled < 0)
++      enabled = getenv("KK_DXVK_STATS") != NULL;
++   if (!enabled)
++      return;
++   atomic_fetch_add(&batches, count);
++   if (atomic_fetch_add(&submits, 1) % 500 == 0)
++      fprintf(stderr, "kkstats: submits=%llu cmdbufs_in_submits=%llu created=%lld live=%lld peak=%lld\n",
++              (unsigned long long)atomic_load(&submits), (unsigned long long)atomic_load(&batches),
++              (long long)atomic_load(&kk_dxvk_created), (long long)atomic_load(&kk_dxvk_live),
++              (long long)atomic_load(&kk_dxvk_peak));
++}
+ #include "kosmickrisp/bridge/mtl_device.h"
+ #include "kosmickrisp/bridge/mtl_encoder.h"
+ 
+@@ -46,6 +103,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    /* Release all command buffers used */
+    util_dynarray_foreach(&cmd->submit_cmd_bufs, mtl_command_buffer *, cmd_buf) {
+       mtl_release(*cmd_buf);
++      kk_dxvk_stat_cmd_buf(-1);
+    }
+    util_dynarray_clear(&cmd->submit_cmd_bufs);
+ 
+@@ -262,6 +320,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    assert(state->render_pass_descriptor);
+ 
+    cmd->gfx.cmd_buf = mtl_new_command_buffer(dev->mtl_handle);
++   kk_dxvk_stat_cmd_buf(1);
+    mtl_begin_command_buffer(cmd->gfx.cmd_buf, cmd->gfx.allocator);
+    cmd->gfx.encoder = mtl_new_render_command_encoder_with_descriptor(
+       cmd->gfx.cmd_buf, state->render_pass_descriptor);
+@@ -304,6 +363,7 @@ kk_start_compute_encoder(struct kk_encoder_state *es, mtl_device *handle,
+                          mtl_argument_table *argument_table)
+ {
+    es->cmd_buf = mtl_new_command_buffer(handle);
++   kk_dxvk_stat_cmd_buf(1);
+    mtl_begin_command_buffer(es->cmd_buf, es->allocator);
+    es->encoder = mtl_new_compute_command_encoder(es->cmd_buf);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 313a85a..912901e 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -81,6 +81,9 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+       uint32_t count = util_dynarray_num_elements(&cmd_buffer->submit_cmd_bufs,
+                                                   mtl_command_buffer *);
+ 
++      extern void kk_dxvk_stats_print(uint32_t count);
++      kk_dxvk_stats_print(count);
++
+       /* Metal complains with empty submissions. */
+       if (count > 0u) {
+          mtl_commit_options_add_feedback_handler(queue->commit_options,
+@@ -105,6 +108,9 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+                        signal->signal_value);
+    }
+ 
++   extern void kk_dxvk_throttle_submit(void);
++   kk_dxvk_throttle_submit();
++
+    return VK_SUCCESS;
+ }
+ 

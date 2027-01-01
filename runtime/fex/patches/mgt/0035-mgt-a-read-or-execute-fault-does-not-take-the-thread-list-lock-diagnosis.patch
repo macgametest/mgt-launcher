@@ -1,0 +1,142 @@
+Subject: mgt: a read or execute fault does not take the thread list lock; diagnosis
+
+Every access violation took the thread list lock first thing. A compile holds the code lock as a reader while it
+reads the program's code; a memory hook holds the thread list lock and asks for the code lock as a writer. A fault
+in the first that waits for the second's lock stops both for good (seen in a game's start: one thread in the fault
+path asleep, one holding the thread list lock and queued as a writer on the code lock, one reader inside).
+FEX's own traps take write access away, never read or execute, so only a write fault needs the lock and the
+handlers under it.
+
+Diagnosis (MGT_FEX_DIAG): counters of access violations that are no write, of those raised by FEX's own code and of
+unaligned locked operations; a line for a fault in FEX's own code, for a write fault that waits more than a second
+for the thread list lock, and for an address FEX finds no code range at, with what Windows says about the page.
+---
+
+diff --git a/FEXCore/include/FEXCore/Utils/MGTDiag.h b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+index 7b9c61f881..b2a5da0584 100644
+--- a/FEXCore/include/FEXCore/Utils/MGTDiag.h
++++ b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+@@ -95,6 +95,9 @@ enum class Counter : uint32_t {
+   Unmaps,              // a view unmapped
+   FileReads,           // a file read into memory
+   CacheClears,         // the whole store of translations dropped
++  OtherFaults,         // access violations that are no write: passed on without the thread list lock
++  FaultsInFEX,         // access violations raised by FEX's own code (a compile reading the program's code)
++  Unaligned,           // unaligned locked operations done by the exception path
+   Number
+ };
+ inline constexpr uint32_t CounterNumber = static_cast<uint32_t>(Counter::Number);
+@@ -132,11 +135,12 @@ inline void WriteCounterLine(int64_t NowMs) {
+   const auto Text = fextl::fmt::format(
+     "counters, {:.0f} s: translated {}; thrown away after: failed check {}, write fault {}, shared-view write {}, protection change {} "
+     "(stays code) + {} (code or not changed), flush {}, dirty {}, free {}, unmap {}, file read {}; whole store dropped {}; shared views "
+-    "{} ({} MB), pages watched +{}, moved to checking +{}\n",
++    "{} ({} MB), pages watched +{}, moved to checking +{}; faults: no write {}, in FEX's own code {}, unaligned {}\n",
+     Seconds, At(Counter::Translations), At(Counter::CheckFailed), At(Counter::WriteFaults), At(Counter::SharedWriteFaults),
+     At(Counter::ProtectKeptExec), At(Counter::ProtectExecChanged), At(Counter::Flushes), At(Counter::Dirty), At(Counter::Frees),
+     At(Counter::Unmaps), At(Counter::FileReads), At(Counter::CacheClears), SharedViewCount.load(std::memory_order_relaxed),
+-    SharedViewBytes.load(std::memory_order_relaxed) >> 20, At(Counter::SharedChunksArmed), At(Counter::SharedChunksToCheck));
++    SharedViewBytes.load(std::memory_order_relaxed) >> 20, At(Counter::SharedChunksArmed), At(Counter::SharedChunksToCheck),
++    At(Counter::OtherFaults), At(Counter::FaultsInFEX), At(Counter::Unaligned));
+   [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
+ }
+ 
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 465444be3a..f1c410a100 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -56,6 +56,9 @@ $end_info$
+ #include <cstdint>
+ #include <cstdio>
+ #include <type_traits>
++#include <atomic>
++#include <chrono>
++#include <thread>
+ #include <mutex>
+ #include <optional>
+ #include <unordered_map>
+@@ -865,7 +868,20 @@ public:
+   }
+ 
+   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override {
+-    return InvalidationTracker->QueryExecutableRange(Address);
++    const auto Range = InvalidationTracker->QueryExecutableRange(Address);
++    // Diagnosis: where FEX finds no code although the program goes there, with what Windows says about the page.
++    if (!Range.Size && FEXCore::MGTDiag::On()) {
++      static std::atomic<uint32_t> Lines {};
++      if (Lines.fetch_add(1, std::memory_order_relaxed) < 40) {
++        MEMORY_BASIC_INFORMATION Info {};
++        NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr);
++        FEXCore::MGTDiag::Event(fextl::fmt::format("no code range at {:x}: Windows says region {:x}+{:x}, state {:x}, protection {:x}, type {:x}",
++                                                   Address, reinterpret_cast<uint64_t>(Info.BaseAddress), static_cast<uint64_t>(Info.RegionSize),
++                                                   static_cast<uint32_t>(Info.State), static_cast<uint32_t>(Info.Protect),
++                                                   static_cast<uint32_t>(Info.Type)));
++      }
++    }
++    return Range;
+   }
+ 
+   void PreCompile() override {
+@@ -1087,8 +1103,44 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+       return true;
+     }
+ 
++    // mgt: only a write can be one of FEX's own traps (FEX takes write access away, never read or execute). A read or
++    // execute fault goes on to the program without the thread list lock. A compile holds the code lock while it reads the
++    // program's code; a fault there that waited for the thread list lock met a thread that holds it and waits for the
++    // code lock as a writer, and both waited for good.
++    const bool MGTWriteFault = Exception->ExceptionInformation[0] == 1;
++    {
++      const uint64_t Image = reinterpret_cast<uint64_t>(&__ImageBase);
++      const uint64_t ImageSize = reinterpret_cast<const IMAGE_NT_HEADERS*>(Image + __ImageBase.e_lfanew)->OptionalHeader.SizeOfImage;
++      const bool InFEX = NativeContext->Pc - Image < ImageSize;
++      if (!MGTWriteFault) {
++        FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::OtherFaults);
++      }
++      if (InFEX) {
++        FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::FaultsInFEX);
++        static std::atomic<uint32_t> Lines {};
++        if (FEXCore::MGTDiag::On() && Lines.fetch_add(1, std::memory_order_relaxed) < 40) {
++          FEXCore::MGTDiag::Event(fextl::fmt::format("fault in FEX's own code: thread {}, kind {}, address {:x}, at FEX+{:x}", GetCurrentThreadId(),
++                                                     Exception->ExceptionInformation[0], FaultAddress, NativeContext->Pc - Image));
++        }
++      }
++    }
+     const uint64_t HbAVBegin = Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
+-    std::scoped_lock Lock(ThreadCreationMutex);
++    std::unique_lock Lock(ThreadCreationMutex, std::defer_lock);
++    if (MGTWriteFault && !Lock.try_lock()) {
++      // Diagnosis: a wait of more than a second is said before the wait for good, so a deadlock leaves its line.
++      for (int i = 0; i < 100 && !Lock.owns_lock(); i++) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(10));
++        Lock.try_lock();
++      }
++      if (!Lock.owns_lock()) {
++        if (FEXCore::MGTDiag::On()) {
++          FEXCore::MGTDiag::Event(fextl::fmt::format("write fault waits over 1 s for the thread list lock: thread {}, address {:x}, pc {:x} ({})",
++                                                     GetCurrentThreadId(), FaultAddress, NativeContext->Pc,
++                                                     CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) ? "translated code" : "other"));
++        }
++        Lock.lock();
++      }
++    }
+     if (Thread->ThreadStats) {
+       Thread->ThreadStats->AccumulatedAVTCMWaitTime += FEXCore::SHMStats::GetCycleCounter() - HbAVBegin;
+     }
+@@ -1140,7 +1192,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCStoresUnchanged, 1);
+       return true;
+     }
+-    if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
++    if (MGTWriteFault && InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+       FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::WriteFaults);
+       if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
+@@ -1163,6 +1215,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+ 
+   bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
+   if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT)) {
++    FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::Unaligned);
+     return true;
+   }
+ 

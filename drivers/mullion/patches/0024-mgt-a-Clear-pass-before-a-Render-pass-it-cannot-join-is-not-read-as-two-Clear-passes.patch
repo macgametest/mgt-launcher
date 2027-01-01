@@ -1,0 +1,42 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: a Clear pass before a Render pass it cannot join is not read as two Clear passes
+
+checkEncoderRelation uses its while loop as a block: each case of two passes of different kinds ends in a return. The
+case of a Clear pass followed by a Render pass left it with `break` when the clear could not be folded into the render
+pass (another array length, or no matching attachment). `break` leaves the loop, so the code went on to the check for
+two Clear passes and read the Render pass as a Clear pass: its array length, depth plane and attachment pointer are
+other fields of a Render pass. One of them held a double (0.5, most likely a clear colour), used as a texture pointer
+by sameTextureSubresource: an access violation reading 0x3fe0000000000028 (a game crashed so at the same frame in each
+start). When the fields did not crash, the function ended in the same return the other cases use; if they had happened
+to match, a clear could have been dropped.
+
+Both `break`s now return what the end of the loop body and of the function return: hasDataDependency decides between
+SYNCHRONIZE and SWAP. Every case that did not read the wrong fields gives the same result as before. DXMT's main has
+the same code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/mullion/mullion_context.cpp b/src/mullion/mullion_context.cpp
+--- a/src/mullion/mullion_context.cpp
++++ b/src/mullion/mullion_context.cpp
+@@ -1758,8 +1758,10 @@
+       auto render = reinterpret_cast<RenderEncoderData *>(latter);
+       auto clear = reinterpret_cast<ClearEncoderData *>(former);
+ 
++      // MGT: not `break`, which leaves the loop and goes on as if both were Clear passes, reading the Render pass as
++      // a Clear pass (its fields there hold numbers, such as a clear colour, used as a texture pointer)
+       if (render->render_target_array_length != clear->array_length)
+-        break;
++        return hasDataDependency(latter, former) ? MULLION_ENCODER_LIST_OP_SYNCHRONIZE : MULLION_ENCODER_LIST_OP_SWAP;
+ 
+       if (clear->clear_dsv) {
+         if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
+@@ -1802,7 +1804,7 @@
+           return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
+         }
+       }
+-      break;
++      return hasDataDependency(latter, former) ? MULLION_ENCODER_LIST_OP_SYNCHRONIZE : MULLION_ENCODER_LIST_OP_SWAP;
+     }
+     if (latter->type == EncoderType::Clear && former->type == EncoderType::Render) {
+       auto render = reinterpret_cast<RenderEncoderData *>(former);

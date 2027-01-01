@@ -1,0 +1,74 @@
+From ef94236cdd75afbda1d6b5dc8b6cce7051f998ac Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 25 Nov 2026 02:48:14 +0300
+Subject: [PATCH 79/80] kernelbase: MGT_DONOTRUN, programs a game must not
+ start (their start fails as file not found)
+
+---
+ dlls/kernelbase/process.c | 43 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index 6f6edcc7..05cc705d 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -527,6 +527,42 @@ done:
+  * the subprocesses they spawn (a launcher's CEF browser reads its own --log-severity and GPU
+  * switches only from its own command line), and Proton solves the same problem with a
+  * hard-coded table in this function; the registry keeps it per-app data the bottle can carry. */
++/* MGT: MGT_DONOTRUN names programs this game must not start (owner, 2026-11-24/25; first use: Fallout 76's
++ * CrashSender.exe). Program file names separated by ',' or ';', spaces and quotes ignored, ".exe" optional, case
++ * ignored, only the file name counts. A listed program's start fails as if its file were not there. Without the
++ * variable nothing changes. */
++static BOOL mgt_do_not_run( const WCHAR *app_name )
++{
++    WCHAR list[1024], *item, *next, *end;
++    const WCHAR *base, *slash;
++    size_t base_len, len;
++    DWORD got;
++
++    if (!app_name) return FALSE;
++    got = GetEnvironmentVariableW( L"MGT_DONOTRUN", list, ARRAY_SIZE(list) );
++    if (!got || got >= ARRAY_SIZE(list)) return FALSE;
++
++    base = app_name;
++    if ((slash = wcsrchr( base, '\\' ))) base = slash + 1;
++    if ((slash = wcsrchr( base, '/' ))) base = slash + 1;
++    base_len = wcslen( base );
++    if (base_len && base[base_len - 1] == '"') base_len--;
++
++    for (item = list; item; item = next)
++    {
++        if ((next = wcspbrk( item, L",;" ))) *next++ = 0;
++        while (*item == ' ' || *item == '"' || *item == '\t') item++;
++        end = item + wcslen( item );
++        while (end > item && (end[-1] == ' ' || end[-1] == '"' || end[-1] == '\t')) *--end = 0;
++        if ((slash = wcsrchr( item, '\\' ))) item = (WCHAR *)slash + 1;
++        if (!(len = wcslen( item ))) continue;
++        if (len == base_len && !wcsnicmp( item, base, len )) return TRUE;
++        /* "CrashSender" matches "CrashSender.exe" */
++        if (base_len == len + 4 && !wcsnicmp( item, base, len ) && !wcsicmp( base + len, L".exe" )) return TRUE;
++    }
++    return FALSE;
++}
++
+ static WCHAR *highball_append_command_line( const WCHAR *app_name, const WCHAR *cmdline )
+ {
+     const WCHAR *base = app_name, *p;
+@@ -614,6 +650,13 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+         app_name = name;
+     }
+ 
++    if (mgt_do_not_run( app_name ))
++    {
++        WARN( "MGT_DONOTRUN: not starting %s\n", debugstr_w(app_name) );
++        status = STATUS_OBJECT_NAME_NOT_FOUND;
++        goto done;
++    }
++
+     /* Highball: per-executable command-line append (see highball_append_command_line) */
+     if ((p = highball_append_command_line( app_name, tidy_cmdline )))
+     {
+-- 
+2.54.0 (Apple Git-157)
+

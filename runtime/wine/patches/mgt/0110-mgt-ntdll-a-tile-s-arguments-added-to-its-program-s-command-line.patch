@@ -1,0 +1,93 @@
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -2146,6 +2146,54 @@
+     unsetenv( "MGT_PROGRAM_SETTINGS" );  /* this program's own; what it starts gets its own list */
+ }
+ 
++/* MGT: a program's own arguments, added to the command line it was started with, whoever started it
++ * (runtime/wines/rockstar/patches/0006). A store launcher starts its games with a command line of its own, so a
++ * tile's arguments never reached the game; the game's section of mgt-programs.conf (get_program_settings() in
++ * process.c) carries them instead: MGT_PROGRAM_ARGUMENTS=<arguments> and MGT_PROGRAM_ARGUMENTS_FOR=<file name>[;...].
++ * They are appended after one space when this program's file name is one of those (case is ignored) and its command
++ * line does not hold them yet (a program that starts itself again with its own command line). Both variables are
++ * then removed from the host environment. Returns the text to append (with its space) and its length. */
++static WCHAR *mgt_program_arguments( const struct startup_info_data *info, const WCHAR *cmdline, SIZE_T *count )
++{
++    const char *args = getenv( "MGT_PROGRAM_ARGUMENTS" ), *names = getenv( "MGT_PROGRAM_ARGUMENTS_FOR" );
++    const WCHAR *image = (const WCHAR *)(info + 1), *base;
++    SIZE_T image_len = info->imagepath_len / sizeof(WCHAR), cmd_len = info->cmdline_len / sizeof(WCHAR), i, len;
++    const char *name, *end;
++    WCHAR *ret = NULL;
++    BOOL match = FALSE;
++
++    *count = 0;
++    if (args && args[0] && names && names[0])
++    {
++        for (base = image + image_len; base > image && base[-1] != '\\' && base[-1] != '/'; base--) ;
++        len = image + image_len - base;
++        for (name = names; !match && *name; name = *end ? end + 1 : end)
++        {
++            if (!(end = strchr( name, ';' ))) end = name + strlen( name );
++            if ((SIZE_T)(end - name) != len) continue;
++            for (i = 0; i < len; i++)
++                if (ntdll_towupper( base[i] ) != ntdll_towupper( (unsigned char)name[i] )) break;
++            match = (i == len);
++        }
++        if (match && (len = strlen( args )) && (ret = malloc( (len + 2) * sizeof(WCHAR) )))
++        {
++            ret[0] = ' ';
++            len = ntdll_umbstowcs( args, len, ret + 1, len );
++            ret[len + 1] = 0;
++            for (i = 0; ret && i + len <= cmd_len; i++)
++                if (!memcmp( cmdline + i, ret + 1, len * sizeof(WCHAR) ))
++                {
++                    free( ret );
++                    ret = NULL;
++                }
++            if (ret) *count = len + 1;
++        }
++    }
++    unsetenv( "MGT_PROGRAM_ARGUMENTS" );
++    unsetenv( "MGT_PROGRAM_ARGUMENTS_FOR" );
++    return ret;
++}
++
+ void init_startup_info(void)
+ {
+     WCHAR *src, *dst, *env;
+@@ -2157,6 +2205,8 @@
+     HANDLE session_key, ifeo_key;
+     USHORT machine;
+     BOOL debugged;
++    WCHAR *mgt_args;
++    SIZE_T mgt_args_len;
+ 
+     if (!startup_info_size)
+     {
+@@ -2211,6 +2261,9 @@
+             + info->shellinfo_len + sizeof(WCHAR)
+             + info->runtime_len + sizeof(WCHAR)
+             + env_pos * sizeof(WCHAR));
++    mgt_args = mgt_program_arguments( info, (const WCHAR *)(info + 1) + (info->imagepath_len + info->curdir_len +
++                                      info->dllpath_len) / sizeof(WCHAR), &mgt_args_len );
++    size += mgt_args_len * sizeof(WCHAR);
+ 
+     status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&params, 0, &size,
+                                       MEM_COMMIT, PAGE_READWRITE );
+@@ -2249,6 +2302,16 @@
+ 
+     if (info->dllpath_len) copy_unicode_string( &src, &dst, &params->DllPath, info->dllpath_len );
+     copy_unicode_string( &src, &dst, &params->CommandLine, info->cmdline_len );
++    if (mgt_args)  /* MGT: see mgt_program_arguments() */
++    {
++        dst--;  /* over the terminating null */
++        memcpy( dst, mgt_args, mgt_args_len * sizeof(WCHAR) );
++        dst += mgt_args_len;
++        *dst++ = 0;
++        params->CommandLine.Length += mgt_args_len * sizeof(WCHAR);
++        params->CommandLine.MaximumLength = params->CommandLine.Length + sizeof(WCHAR);
++        free( mgt_args );
++    }
+     copy_unicode_string( &src, &dst, &params->WindowTitle, info->title_len );
+     copy_unicode_string( &src, &dst, &params->Desktop, info->desktop_len );
+     copy_unicode_string( &src, &dst, &params->ShellInfo, info->shellinfo_len );

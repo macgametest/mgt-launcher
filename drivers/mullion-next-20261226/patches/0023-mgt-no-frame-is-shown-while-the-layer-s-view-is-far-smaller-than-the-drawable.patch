@@ -1,0 +1,98 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: no frame is shown while the layer's view is far smaller than the drawable
+
+A window gets its size before its view does: the layer's drawable takes the swap chain's size at once, the view is
+moved on the Mac's main thread a moment later. A program that sizes its window right before its first frame (a 1x1
+window made 2560x1440, 17 ms before the frame) so handed the system a 2560 wide frame for a view 1 point wide. Nothing
+of it could be seen, and the Metal performance HUD, which sizes its panel by drawable over view and limits nothing, asked
+for a texture 896000 wide and aborted the process (shown without Wine: a layer in a view 1 point wide with a 2560
+drawable, one frame presented, MTL_HUD_ENABLED=1).
+
+A frame takes no drawable while the view, in pixels, is under 1/16 of the drawable in width or height: the path of a
+layer that has no drawable to give. The next frame is asked again. MULLION_PRESENT_ANY_VIEW=1 shows every frame as
+before. Upstream's main of 2026-12-01 (2f023cc) sets the two sizes the same way.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+Refit 2026-12-09 to upstream main 203cd3f, whose frame without a drawable now returns at once (ddb3200, occluded
+windows): a frame for a view far too small takes that path too.
+
+Refitted 2026-12-26 to upstream main 71baf66: the drawable is taken in acquireDrawable now (Direct3D 11 and 12): the check stands there.
+---
+diff --git a/src/mullion/mullion_presenter.cpp b/src/mullion/mullion_presenter.cpp
+index df840265fd76c52afd38346cefd70e70f65fddd4..f641f6268c1a679e3cbf715942c5f0647ada56cc 100644
+--- a/src/mullion/mullion_presenter.cpp
++++ b/src/mullion/mullion_presenter.cpp
+@@ -4,6 +4,9 @@
+ #include "mullion_format.hpp"
+ #include "mullion_presenter.hpp"
+ #include "mullion_diag.hpp"
++#include "util_env.hpp"
++#include "log/log.hpp"
++#include "util_string.hpp"
+ #include "util_likely.hpp"
+ #include "util_math.hpp"
+ 
+@@ -41,6 +44,31 @@ Presenter::upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32
+   return true;
+ }
+ 
++// MGT: a window gets its size before its view does (the view is the Mac's main thread's to move), so a program that
++// sizes its window right before a frame hands the system a frame for a view still as small as the window was. Nothing
++// of it could be seen; and what the system draws over a frame is scaled by drawable over view: the Metal performance
++// HUD then asks for a texture wider than Metal allows and aborts the process (view 1 point, drawable 2560 pixels: width
++// 896000). Such a frame takes no drawable, as when the layer has none to give. 1/16 is far from any use: a small swap
++// chain in a small window is 1/1. MULLION_PRESENT_ANY_VIEW=1 shows every frame as before.
++bool
++Presenter::viewShows(double width, double height) {
++  static const bool any_view = env::getEnvVar("MULLION_PRESENT_ANY_VIEW") == "1";
++  if (any_view || !layer_)
++    return true;
++  WMTLayerProps props{};
++  layer_.getProps(props);
++  double scale = native_contents_scale_ > 0 ? native_contents_scale_ : 1.0;
++  bool shows = props.bounds_width * scale * 16 >= width && props.bounds_height * scale * 16 >= height;
++  if (shows != !view_too_small_) {
++    view_too_small_ = !shows;
++    Logger::info(str::format(
++        shows ? "frames are shown again: the view is " : "no frame is shown while the view is ", props.bounds_width, "x",
++        props.bounds_height, " points and the drawable ", width, "x", height
++    ));
++  }
++  return shows;
++}
++
+ bool
+ Presenter::changeLayerProperties(
+     DXGI_FORMAT format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
+@@ -170,7 +198,7 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
+ 
+ WMT::MetalDrawable
+ Presenter::acquireDrawable(const PresentState &state) {
+-  if (!layer_)
++  if (!layer_ || !viewShows(state.layer_props.drawable_width, state.layer_props.drawable_height))
+     return {};
+   auto began = diag::profile ? diag::Now() : 0;
+   layer_.setProps(state.layer_props);
+diff --git a/src/mullion/mullion_presenter.hpp b/src/mullion/mullion_presenter.hpp
+index 551c362f2cd60ceb5027f1ca90323ec03875e93b..c0cbc72207a8ce89e104b95b920321224b8fbe0c 100644
+--- a/src/mullion/mullion_presenter.hpp
++++ b/src/mullion/mullion_presenter.hpp
+@@ -100,6 +100,9 @@ public:
+   // input (the caller upscales by its factor then)
+   bool upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32_t &width, uint32_t &height);
+ 
++  // MGT: whether a frame of this size can be shown: not while the layer's view is under 1/16 of it in width or height
++  bool viewShows(double width, double height);
++
+   // how later frames are put on the target (the swap chain's settings)
+   void
+   changePresentation(const MullionPresentation &presentation) {
+@@ -172,6 +175,7 @@ private:
+     uint64_t number;
+   };
+   WMT::Reference<WMT::PresentStatistics> statistics_ = WMT::MakePresentStatistics();
++  bool view_too_small_ = false; // MGT: the last frame was held back for it (viewShows)
+   // the frames encoded
+   std::deque<WindowFrame> window_frames_;
+   std::chrono::steady_clock::time_point window_last_draw_;

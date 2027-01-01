@@ -1,0 +1,54 @@
+Subject: mgt: Battle.net's FEX keeps debug register values and arms no breakpoint
+
+The values a program writes to DR0-DR3 and DR7 are stored and read back as before, but no breakpoint is compiled
+into this FEX's code unless MGT_FEX_DEBUG_REGISTERS=1. Armed breakpoints clear the thread's translations at every
+change and, with a data breakpoint, make one-instruction blocks: a high price when a copy protection sets the
+registers only to check that they are still there. The Rosetta-based Wines, on which Blizzard's games run well,
+keep the values and never arm them. With the diagnosis folder each change that enables a breakpoint is written to
+the events file, armed or not.
+
+Since 0044: only for a 64-bit program in Battle.net's setup (MGT_BATTLENET_WINE=1).
+---
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -301,8 +301,18 @@
+   auto& State = Thread->CurrentFrame->State;
+   // The bits Windows keeps: local enables, LE, R/W and LEN
+   DR7 &= X86State::DR7_LEGAL_MASK;
++  const bool Changed = State.Dr7 != DR7 || memcmp(State.Dr, DR, sizeof(State.Dr)) != 0;
+   memcpy(State.Dr, DR, sizeof(State.Dr));
+   State.Dr7 = DR7;
++
++  if (Changed && (DR7 & 0xff) && MGTDiag::On()) {
++    MGTDiag::Event(fextl::fmt::format("debug registers set ({}): dr7 {:#x} dr0 {:#x} dr1 {:#x} dr2 {:#x} dr3 {:#x}",
++                                      DebugRegistersArmed() ? "armed" : "kept, not armed", DR7, DR[0], DR[1], DR[2], DR[3]));
++  }
++  if (!DebugRegistersArmed()) {
++    // Kept for the next context read; no block is compiled with a breakpoint in it (MGTEnv.h).
++    return;
++  }
+ 
+   const auto Breakpoints = X86State::DebugBreakpoints::FromRegisters(State.Dr, DR7);
+   if (Breakpoints == Thread->DebugBreakpoints) {
+--- a/FEXCore/include/FEXCore/Utils/MGTEnv.h
++++ b/FEXCore/include/FEXCore/Utils/MGTEnv.h
+@@ -15,6 +15,19 @@
+   return Value && !(Value[0] == '0' && Value[1] == 0);
+ }
+ 
++// x86 debug registers (DR0-DR3, DR7) in Battle.net's FEX: the values a program sets are kept and read back, and no
++// breakpoint is armed, unless MGT_FEX_DEBUG_REGISTERS=1. Arming them clears the thread's translations at each change
++// and, with a data breakpoint, makes one-instruction blocks; a copy protection that sets them only to see them
++// again pays that for nothing. The Rosetta-based Wines on the Mac behave the same way (values kept, never armed).
++inline bool DebugRegistersArmed() {
++  static int Armed = -1;
++  if (Armed < 0) {
++    const char* Value = std::getenv("MGT_FEX_DEBUG_REGISTERS");
++    Armed = Value && Value[0] == '1' && Value[1] == 0;
++  }
++  return Armed != 0;
++}
++
+ // The value of one built-in setting, or nullptr: not one of them, or the switch is off.
+ inline const char* MGTEnv(const char* Name) {
+   static constexpr struct {

@@ -1,0 +1,32 @@
+Subject: [PATCH] core: List the buffer object and vertex shader/program extensions in core contexts too.
+
+Windows drivers keep GL_ARB_vertex_buffer_object, GL_ARB_pixel_buffer_object and GL_EXT_pixel_buffer_object
+in the extension list of a core context; core GL has the functionality and the ARB entry points are aliases.
+Wolfenstein: The Old Blood (id Tech 5) creates a 3.2 core context and stops with
+"FATAL ERROR: GL_ARB_vertex_buffer_object not available" without it. GL_ARB_vertex_shader is listed too: Wine
+hands out glEnableVertexAttribArrayARB, glDisableVertexAttribArrayARB and glVertexAttribPointerARB (aliases of core
+functions) only while it is listed; the game calls them without checking and crashed at address 0. Its GLEW-style
+loader loads that group only when GL_ARB_vertex_program is listed, so that name is listed too.
+---
+diff --git a/src/core/context.mm b/src/core/context.mm
+index f668772..920d4f5 100644
+--- a/src/core/context.mm
++++ b/src/core/context.mm
+@@ -180,6 +180,17 @@ void noCurrentContext(const char* command) {
+                              "GL_ARB_half_float_vertex", "GL_ARB_texture_buffer_object", "GL_ARB_framebuffer_sRGB",
+                              "GL_EXT_framebuffer_sRGB", "GL_EXT_texture_sRGB", "GL_ARB_map_buffer_alignment"})
+         extensions_.push_back(name);
++    // MGT: core contexts list the buffer object and vertex shader extensions core GL subsumes too, as Windows drivers do. id Tech 5
++    // (Wolfenstein: The Old Blood, a 3.2 core context) stops with "GL_ARB_vertex_buffer_object not available"
++    // without them. Compatibility contexts already list them above; their ARB entry points are aliases.
++    // GL_ARB_vertex_shader and GL_ARB_vertex_program too: Wine hands out their ARB entry points
++    // (glEnableVertexAttribArrayARB, glVertexAttribPointerARB, aliases of core functions) only while one is listed,
++    // and The Old Blood's GLEW-style loader loads them only when GL_ARB_vertex_program is listed, then calls them
++    // without checking.
++    if (config_.coreProfile)
++        for (const char* name : {"GL_ARB_vertex_buffer_object", "GL_ARB_pixel_buffer_object", "GL_EXT_pixel_buffer_object",
++                                 "GL_ARB_vertex_shader", "GL_ARB_vertex_program"})
++            extensions_.push_back(name);
+     // Texture format extensions core GL 3.0 subsumes, which format queries
+     // (and the CTS internalformat cases) test for in core contexts too.
+     // OpenSceneGraph tests GL_ARB_depth_buffer_float by name before using

@@ -1,0 +1,48 @@
+From 1a36b9d3121f5abce344ff90a3096fd484b97002 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 15:29:29 +0300
+Subject: [PATCH 06/15] main FEX 0005: Windows: Ignore termination of threads
+ belonging to other
+
+Carried unchanged from our earlier FEX series, patch 0005-Windows-Ignore-termination-of-threads-belonging-to-o.patch.
+---
+ Source/Windows/ARM64EC/Module.cpp | 6 ++++++
+ Source/Windows/WOW64/Module.cpp   | 5 +++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 168669f..e394006 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1483,6 +1483,12 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+     return Err;
+   }
+ 
++  // Only threads of this process have JIT state here; the TEB of another process's thread is in
++  // that process's address space (TerminateThread on a remote thread used to crash here).
++  if (reinterpret_cast<uint64_t>(Info.ClientId.UniqueProcess) != GetCurrentProcessId()) {
++    return STATUS_SUCCESS;
++  }
++
+   const auto ThreadTID = reinterpret_cast<uint64_t>(Info.ClientId.UniqueThread);
+   bool Self = ThreadTID == GetCurrentThreadId();
+   if (!Self) {
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 2107e9b..725ff61 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -723,6 +723,11 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+     return;
+   }
+ 
++  // Only threads of this process have JIT state here (TerminateThread on a remote thread).
++  if (reinterpret_cast<uint64_t>(Info.ClientId.UniqueProcess) != GetCurrentProcessId()) {
++    return;
++  }
++
+   LogMan::Msg::IFmt("Terminating {}", Info.ClientId.UniqueThread);
+   const auto ThreadTID = reinterpret_cast<uint64_t>(Info.ClientId.UniqueThread);
+   bool Self = ThreadTID == GetCurrentThreadId();
+-- 
+2.54.0 (Apple Git-157)
+

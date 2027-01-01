@@ -1,0 +1,28 @@
+Xodus (https://github.com/icex/xodus, revision a4f9d5c), GPL-3.0 like Xodus. Applied after 0001 by MGT Launcher's Xbox pack build.
+- crates/xodus-cli/src/commands/run.rs: the macOS RAM disk is at least 8 MB. newfs_hfs refuses a volume under 512 KB;
+  FAR CRY 3 (Xbox), whose only encrypted file is a 48 KB stub, got a 128 KB disk and stopped (exit 101). The size is
+  the encrypted files' length + 4 pages each, in ram:// sectors of 512 bytes counted as bytes/256 (twice the bytes),
+  so the floor is half of 8 MB before that step. A package with no encrypted file no longer panics on unwrap.
+
+--- a/crates/xodus-cli/src/commands/run.rs
++++ b/crates/xodus-cli/src/commands/run.rs
+@@ -89,12 +89,17 @@
+ 
+ #[cfg(target_os = "macos")]
+ async fn prepare(lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(), String) {
++    // newfs_hfs refuses a volume under 512 KB. A package whose only encrypted
++    // file is small (a 48 KB launcher stub) gave a 128 KB disk and the run
++    // stopped before the game; one with no encrypted file at all had no size.
++    // Every disk is at least RAM_DISK_MIN; larger packages are unchanged.
++    const RAM_DISK_MIN: u64 = 8 * 1024 * 1024;
+     let disk_size: u64 = lfiles
+         .iter()
+         .filter(|f| f.1.keep_encrypted)
+         .map(|f| f.1.length + 4 * PAGE_SIZE as u64)
+-        .reduce(|o, s| o + s)
+-        .unwrap();
++        .sum::<u64>()
++        .max(RAM_DISK_MIN / 2);
+ 
+     let device_s = String::from_utf8(
+         Command::new("/usr/bin/hdiutil")

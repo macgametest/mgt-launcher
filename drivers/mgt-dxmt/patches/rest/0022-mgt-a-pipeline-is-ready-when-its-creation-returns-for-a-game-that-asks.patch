@@ -1,0 +1,53 @@
+d3d12.waitForPipelines: a graphics pipeline is compiled when its creation returns, not in the background with its draws left out until then. For a program that draws a thing once and keeps the result (Flight Simulator's letters and decals). Only for a program that has the option in config.cpp.
+
+--- a/dxmt.conf
++++ b/dxmt.conf
+@@ -94,6 +94,7 @@
+ # d3d12.defuseFma = False
+ # d3d12.compilerCrashGuard = False
+ # d3d12.volumeSlices = False
++# d3d12.waitForPipelines = False
+ 
+ # Override the maximum feature level of created d3d11 device.
+ #
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -47,6 +47,19 @@ DeferPipelineCompilation() {
+   return defer;
+ }
+ 
++// MGT: d3d12.waitForPipelines: no draw is left out while its pipeline is compiled, the frame waits. For a game that draws
++// something once and keeps it (Flight Simulator 2020's letters, each drawn once into a texture). Per game, in config.cpp.
++static bool
++WaitForPipelines() {
++  static const bool wait = [] {
++    bool v = Config::getInstance().getOption<bool>("d3d12.waitForPipelines", false);
++    if (v)
++      Logger::info("d3d12.waitForPipelines: every draw waits for its pipeline");
++    return v;
++  }();
++  return wait;
++}
++
+ SharedBytecode
+ ShareShaderBytecode(const D3D12_SHADER_BYTECODE &Bytecode) {
+   if (!Bytecode.pShaderBytecode || !Bytecode.BytecodeLength)
+@@ -985,7 +998,7 @@ public:
+     }
+     if (prepared_.load(std::memory_order_acquire))
+       return ready_ ? PipelineUse::Ready : PipelineUse::Failed;
+-    if (may_compile_in_background && (debug_stats::pso_opt.load(std::memory_order_relaxed) & 1)) {
++    if (may_compile_in_background && !WaitForPipelines() && (debug_stats::pso_opt.load(std::memory_order_relaxed) & 1)) {
+       // Compiling takes from a few to some tens of milliseconds, and a new place brings a dozen new pipelines in a
+       // frame or two: the frame would wait for all of them. What they draw turns up a frame or two later instead.
+       // It goes to the front of the workers' queue, ahead of pipelines nothing is waiting for.
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -65,6 +65,7 @@ namespace dxmt {
+     { R"(\\FlightSimulator\.exe$)", {{
+       { "d3d12.compilerCrashGuard",   "True" },
+       { "d3d12.volumeSlices",         "True" },
++      { "d3d12.waitForPipelines",     "True" },
+     }} },
+     /** Helldivers 2 */
+     { R"(\\helldivers2\.exe$)", {{

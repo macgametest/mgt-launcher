@@ -1,0 +1,2 @@
+inputs=433527bad896371f3e4db2947acfdec65a6a75943812045528ddb1ee8c4a3a74
+decision=keep: only the wording of a comment in build.sh changed since the driver was built (the checksum with the comment as it was is the one recorded before). Same source, patch and compilers: every stored shader stays as it is. The decision before, for v0.21.0, was raise (its converter changed; SHADER_EMITTER_VERSION follows the source).

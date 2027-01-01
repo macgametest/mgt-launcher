@@ -1,0 +1,105 @@
+Kiln: memory freed while images placed in it live on stays until its last image goes (MGT)
+
+Vulkan lets an application free a memory block before it destroys the images bound to it, and DOOM Eternal's texture
+table keeps sampling such images (Metal shader validation: 23,000-30,000 "texture is not resident" reads a start, with
+and without skip intro). vkFreeMemory took the heap out of the residency set two seconds later; the reads then hit
+memory that is no longer resident, which can fault or hang the GPU. Windows drivers pool small allocations, so there
+the memory stays mapped and the read gets old data.
+
+Each memory record now counts the images placed in it. vkFreeMemory with images still placed keeps the record (so
+vkDestroyImage never reads freed memory) and, with IDM_KEEP_FREED (default on; =0: released at once, as before), the
+heap alive and resident; the last vkDestroyImage releases it. The log counts both.
+
+--- a/src/render/rn_objects.h
++++ b/src/render/rn_objects.h
+@@ -8,6 +8,10 @@
+     void *buffer;   // shared types: id<MTLBuffer>
+     void *heap;     // RN_MEM_PRIVATE: id<MTLHeap> (placement)
+     void *map;      // shared types: [buffer contents]
++    // MGT (0015): Vulkan lets the engine free memory while images placed in it live on. The record stays until the
++    // last of them is destroyed; with IDM_KEEP_FREED (default on) the heap stays alive and resident that long too.
++    int images;     // images placed in it and not destroyed (rn_resource.m, keep_mu)
++    bool freed;     // vkFreeMemory came while images were still placed in it
+ } RnMemory;
+ 
+ struct RnOwnSparse;
+--- a/src/render/rn_resource.m
++++ b/src/render/rn_resource.m
+@@ -131,6 +131,35 @@
+     *(uint64_t *)PTR(A3) = RN_TOKEN(m);
+     RET(VK_SUCCESS);
+ }
++// MGT (0015): memory freed while images placed in it live on. The engine may still sample those images (DOOM Eternal's
++// texture table does, every frame); on Windows the driver's memory stays mapped, so that reads old data. Here a heap
++// taken out of the residency set turns such a read into a GPU fault or hang. With IDM_KEEP_FREED (default on; =0 off)
++// the heap stays alive and resident until the last of its images is destroyed.
++static pthread_mutex_t keep_mu = PTHREAD_MUTEX_INITIALIZER;
++static bool keep_freed(void) {
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("IDM_KEEP_FREED"); on = !(e && *e == '0'); RN_LOG("freed memory with live images: %s (IDM_KEEP_FREED)\n", on ? "kept until its last image goes" : "released at once"); }
++    return on;
++}
++static void mem_release(RnMemory *m) {
++    if (rn_m4) { rn_defer_retire(m->buffer); rn_defer_retire(m->heap); }   // Metal 4 command buffers don't keep them alive
++    else { rn_resident(m->buffer, false); rn_resident(m->heap, false); RN_RELEASE(m->buffer); RN_RELEASE(m->heap); }
++    m->buffer = m->heap = NULL;
++}
++void rn_mem_image_bound(RnMemory *m) { if (m) { pthread_mutex_lock(&keep_mu); m->images++; pthread_mutex_unlock(&keep_mu); } }
++void rn_mem_image_gone(RnMemory *m) {
++    if (!m) return;
++    pthread_mutex_lock(&keep_mu);
++    bool last = --m->images == 0 && m->freed;
++    pthread_mutex_unlock(&keep_mu);
++    if (!last) return;
++    if (m->heap) {
++        static _Atomic uint64_t n; uint64_t k = ++n;
++        if (k <= 8 || k % 500 == 0) RN_LOG("freed memory: %llu MB released with its last image (%llu so far)\n", (unsigned long long)(m->size >> 20), (unsigned long long)k);
++    }
++    mem_release(m);
++    free(m);
++}
+ // vkFreeMemory(device, memory, alloc)
+ void I_vulkan_1_dll_vkFreeMemory(CPU *c) {
+     RnMemory *m = PTR(A1);
+@@ -138,8 +167,20 @@
+     mem_total -= m->size;
+     if (m->heap) rn_mem_heap -= m->size; else rn_mem_shared -= m->size;
+     { extern void rn_bda_forget(void *); rn_bda_forget(m->buffer); }   // (its device addresses name nothing from here)
+-    if (rn_m4) { rn_defer_retire(m->buffer); rn_defer_retire(m->heap); }   // Metal 4 command buffers don't keep them alive
+-    else { rn_resident(m->buffer, false); rn_resident(m->heap, false); RN_RELEASE(m->buffer); RN_RELEASE(m->heap); }
++    pthread_mutex_lock(&keep_mu);
++    int live = m->images;
++    if (live) m->freed = true;
++    pthread_mutex_unlock(&keep_mu);
++    if (live) {   // the record stays for the images' vkDestroyImage (rn_mem_image_gone)
++        bool keep = m->heap && keep_freed();
++        static _Atomic uint64_t n; static _Atomic uint64_t imgs; uint64_t k = ++n; imgs += (uint64_t)live;
++        if (k <= 8 || k % 500 == 0)
++            RN_LOG("freed memory %s: %llu MB with %d live image%s (%llu times, %llu images so far)\n", keep ? "kept" : "released",
++                   (unsigned long long)(m->size >> 20), live, live == 1 ? "" : "s", (unsigned long long)k, (unsigned long long)imgs);
++        if (!keep) mem_release(m);
++        return;
++    }
++    mem_release(m);
+     free(m);
+ }
+ // vkMapMemory(device, memory, offset, size, flags, **data)
+--- a/src/render/rn_image.m
++++ b/src/render/rn_image.m
+@@ -73,6 +73,7 @@
+     if (rn_m4) { rn_defer_retire(im->tex); im->tex = NULL; }   // Metal 4 command buffers don't keep it alive
+     else { rn_resident(im->tex, false); RN_RELEASE(im->tex); }
+     RN_RELEASE(im->desc);
++    { void rn_mem_image_gone(RnMemory *); rn_mem_image_gone(im->mem); }   // MGT (0015): its memory may wait for it
+     free(im);
+ }
+ // vkGetImageMemoryRequirements(device, image, VkMemoryRequirements*): device-local only (textures live in heaps)
+@@ -92,6 +93,8 @@
+     if (im->tex) rn_defer_release(im->tex);
+     { extern _Atomic int64_t rn_mem_placed_img, rn_mem_own_tex; if (!im->tex || !im->mem) rn_mem_placed_img += im->size;
+       if (im->tex && !im->mem && !im->uncounted) rn_mem_own_tex -= im->size; im->uncounted = false; }
++    { void rn_mem_image_bound(RnMemory *), rn_mem_image_gone(RnMemory *);   // MGT (0015): the memory counts its images
++      if (im->mem != m) { rn_mem_image_bound(m); rn_mem_image_gone(im->mem); } }
+     im->tex = RN_RETAIN(t); im->mem = m; im->offset = off;
+     if (t.allocatedSize > im->size) { static int said; if (said++ < 10)
+         RN_LOG("vkBindImageMemory: a %ux%u image (format %u) takes %lu bytes in its heap, the engine was told %llu\n", im->ci.extent.width,

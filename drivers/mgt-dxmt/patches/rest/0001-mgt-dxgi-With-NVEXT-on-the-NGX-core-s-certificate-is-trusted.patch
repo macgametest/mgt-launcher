@@ -1,0 +1,91 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: dxgi: with NVEXT on, the NGX core's certificate is trusted
+
+NVIDIA's NGX library inside a game loads its core (nvngx.dll, from the folder NGXCore\FullPath names) only when the
+file's Authenticode signature chains to a trusted root; otherwise the game reports DLSS as unsupported
+(CERT_E_UNTRUSTEDROOT). DXMT writes the NGX registry values with DXMT_ENABLE_NVEXT=1 but leaves trust to the system.
+
+With NVEXT on, the first DXGI factory adds the certificate our nvngx.dll is signed with (dxgi_ngx_certificate.h,
+written by drivers/dxmt/build.sh from the project's signing certificate) to the prefix's Root store, once per process
+and not in DllMain. Without that header nothing is added. The same as Mullion's DXGI (dttdrv/mullion,
+src/dxgi/dxgi.cpp, TrustNGXCertificate; LGPL-2.1-or-later), with its certificate array named dxmt_ngx_certificate.
+
+diff --git a/src/dxgi/dxgi.cpp b/src/dxgi/dxgi.cpp
+index e9d8100..963ab66 100644
+--- a/src/dxgi/dxgi.cpp
++++ b/src/dxgi/dxgi.cpp
+@@ -1,4 +1,9 @@
+ #include "dxgi_interfaces.h"
++#if __has_include("dxgi_ngx_certificate.h")
++#include "dxgi_ngx_certificate.h"
++#define DXMT_NGX_CERTIFICATE 1
++#endif
++#include <wincrypt.h>
+ #include "log/log.hpp"
+ #include "util_env.hpp"
+ #include "winemetal.h"
+@@ -50,6 +55,32 @@ static void InitializeVendorExtensionNV() {
+   if (key3) RegCloseKey(key3);
+ };
+ 
++// NGX, inside the game, loads its core (nvngx.dll) only when the file's signature chains to a trusted root. With NVEXT
++// on, the certificate the core is signed with (written into dxgi_ngx_certificate.h by the build) goes into the
++// prefix's Root store. Not in DllMain: opening Wine's Root store syncs it with the host's roots, behind a semaphore
++// other processes share; and crypt32 is loaded only for programs with NVEXT on. (The same as Mullion's DXGI.)
++static void TrustNGXCertificate() {
++#ifdef DXMT_NGX_CERTIFICATE
++  HMODULE crypt32 = LoadLibraryW(L"crypt32.dll");
++  if (!crypt32)
++    return;
++  auto open = (decltype(&CertOpenStore))GetProcAddress(crypt32, "CertOpenStore");
++  auto add = (decltype(&CertAddEncodedCertificateToStore))GetProcAddress(crypt32, "CertAddEncodedCertificateToStore");
++  auto close = (decltype(&CertCloseStore))GetProcAddress(crypt32, "CertCloseStore");
++  if (open && add && close) {
++    if (HCERTSTORE store = open(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"Root")) {
++      if (!add(store, X509_ASN_ENCODING, dxmt_ngx_certificate, sizeof(dxmt_ngx_certificate),
++               CERT_STORE_ADD_USE_EXISTING, nullptr))
++        Logger::warn("NVEXT: failed to trust the NGX core's certificate");
++      else
++        Logger::info("NVEXT: the NGX core's certificate is trusted");
++      close(store, 0);
++    }
++  }
++  FreeLibrary(crypt32);
++#endif
++}
++
+ static void InitializeMetalCachePath() {
+   if (env::getEnvVar("DXMT_USE_DEFAULT_METAL_CACHE") == "1")
+     return;
+@@ -75,6 +106,15 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
+ 
+ #endif
+ 
++void TrustVendorExtensionCertificate() {
++#ifdef _WIN32
++  static std::once_flag once;
++  std::call_once(nvext_init, InitializeVendorExtensionNV);
++  if (g_extension_enabled == VendorExtension::Nvidia)
++    std::call_once(once, TrustNGXCertificate);
++#endif
++}
++
+ extern "C" HRESULT __stdcall DXGIGetDebugInterface1(UINT Flags, REFIID riid,
+                                                     void **ppDebug) {
+ #ifdef _WIN32
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+index f2ecdcd..842fc49 100644
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -332,8 +332,11 @@ private:
+   HWND associated_window_ = nullptr;
+ };
+ 
++void TrustVendorExtensionCertificate();
++
+ extern "C" HRESULT __stdcall CreateDXGIFactory2(UINT Flags, REFIID riid,
+                                                 void **ppFactory) {
++  TrustVendorExtensionCertificate();
+   try {
+     MTLDXGIFactory* factory = new MTLDXGIFactory(Flags);
+     HRESULT hr = factory->QueryInterface(riid, ppFactory);

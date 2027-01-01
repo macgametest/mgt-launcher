@@ -1,0 +1,290 @@
+Subject: mgt: a thread's own code buffer grows when it is full
+
+Such a buffer had the size the shared one happened to have (16 to 128 MB); full, all its translations were thrown away.
+A game whose code in use is bigger translated all of it again every second or two (Microsoft Flight Simulator 2020 over
+Naples: 66 times in five minutes, 18 to 47 frames a second; with this 4 times, 47 to 56 frames).
+
+Now the buffer takes up to 1024 MB of address space, uses as much of it as before, and doubles in place when full, so
+nothing is thrown away until the end of it. Pages nobody wrote to take no memory. All such buffers of a process together
+grow by at most that much. MGT_FEX_PRIVATE_GROW_MB=<MB, up to 2048> sets it (0: they don't grow); a size given with
+MGT_FEX_PRIVATE_MB stays as it is. Jumps over more than 128 MB go through the dispatcher.
+
+With MGT_FEX_DIAG: a line each time a buffer grows or is full, with its size, and in the counters line what the
+translations of such threads consist of.
+---
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -310,6 +310,9 @@
+ 
+   auto CPUBackend::AcquireNewSharedCodeBuffer() -> CodeBuffer* {
+     auto PrevCodeBuffer = CurrentCodeBuffer;
++    if (PrivateCodeBuffer && PrevCodeBuffer) {
++      PrevCodeBuffer->GiveBackGrowth(); // MGT: nothing for a shared one, which never grows
++    }
+ 
+     // Resize the code buffer and reallocate our code size
+     CurrentCodeBuffer = PrivateCodeBuffer ? SharedCodeBuffers.AllocatePrivateCodeBuffer() : SharedCodeBuffers.StartLargerCodeBuffer();
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1575,6 +1575,21 @@
+ 
+   // The core managed to compile the code.
+   MGTDiag::Count(MGTDiag::Counter::HostBytes, CompiledCode.Size);
++  if (MGTDiag::On() && Thread->CPUBackend->IsPrivateCodeBuffer()) {
++    // MGT: what the translations of a thread with a buffer of its own are made of
++    const auto* Decoded = Thread->FrontendDecoder->GetDecodedBlockInfo();
++    const bool Inline = SMCInlineEnabled() && HbTouchesInlinePage(Decoded->CodePages);
++    MGTDiag::UnitSizes Sizes {.HostBytes = CompiledCode.Size, .Blocks = Decoded->Blocks.size(), .Entries = Decoded->EntryPoints.size()};
++    Sizes.Checked = Inline;
++    Sizes.Writable = Thread->FrontendDecoder->IsEntryWritable();
++    for (const auto& Block : Decoded->Blocks) {
++      Sizes.Instructions += Block.NumInstructions;
++      Sizes.GuestBytes += Block.Size;
++      Sizes.Checked |= Block.CheckAtBlockStart || Block.ForceFullSMCDetection;
++      Sizes.NewGuestBytes += MGTDiag::NewCodeBytes(Block.Entry, Block.Size);
++    }
++    MGTDiag::CountUnit(Sizes);
++  }
+   if (Config.BlockJITNaming()) {
+     auto FragmentBasePtr = CompiledCode.BlockBegin;
+ 
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -877,6 +877,17 @@
+     AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size);
+ 
+     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
++      // MGT: a buffer of this thread's own first takes more of its space
++      if (IsPrivateCodeBuffer() && CurrentCodeBuffer->Grow()) {
++        MGTDiag::Count(MGTDiag::Counter::PrivateGrown);
++        if (MGTDiag::On()) {
++          MGTDiag::Event(fextl::fmt::format("own store grown to {} MB", CurrentCodeBuffer->SizeInUse() >> 20));
++        }
++        continue;
++      }
++      if (IsPrivateCodeBuffer() && MGTDiag::On()) {
++        MGTDiag::Event(fextl::fmt::format("own store full at {} MB: all of it dropped", CurrentCodeBuffer->SizeInUse() >> 20));
++      }
+       // If it didn't fit then clear the buffer and try again.
+       // This has the possibility of migrating the SharedCodeBuffer. See above in `Arm64JITCore::ClearCache()`
+       MGTDiag::Count(IsPrivateCodeBuffer() ? MGTDiag::Counter::PrivateFull : MGTDiag::Counter::SharedFull);
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -9,7 +9,9 @@
+ #include <FEXCore/Utils/MathUtils.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdlib>
++#include <utility>
+ 
+ #ifndef _WIN32
+ #include <FEXCore/Utils/PrctlUtils.h>
+@@ -20,9 +22,46 @@
+ // We don't want to move above 128MB atm because that means we will have to encode longer jumps
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+ 
+-CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+-  : AllocatedSize(Size) {
+-  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
++// MGT: MGT_FEX_PRIVATE_GROW_MB, how far a buffer of a thread's own may grow, and by how much all of them together
++// (default 1024, 0: they don't grow)
++static size_t GrowLimit() {
++  static const size_t Size = [] {
++    const char* Setting = std::getenv("MGT_FEX_PRIVATE_GROW_MB");
++    const size_t MB = Setting && Setting[0] ? std::strtoull(Setting, nullptr, 10) : 1024;
++    return std::min<size_t>(MB, 2048) << 20;
++  }();
++  return Size;
++}
++static std::atomic<size_t> GrownByAll {};
++
++bool CodeBuffer::Grow() {
++  const size_t More = std::min(UsedSize, AllocatedSize - UsedSize);
++  if (!More) {
++    return false;
++  }
++  if (GrownByAll.fetch_add(More) + More > GrowLimit()) {
++    GrownByAll.fetch_sub(More);
++    return false;
++  }
++  Grown += More;
++  UsedSize += More;
++  CodeBufferEnd = Ptr + UsedSize - FEXCore::Utils::FEX_PAGE_SIZE;
++  return true;
++}
++
++void CodeBuffer::GiveBackGrowth() {
++  GrownByAll.fetch_sub(std::exchange(Grown, 0));
++}
++
++CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, size_t Reserve)
++  : AllocatedSize(std::max(Size, Reserve))
++  , UsedSize(Size) {
++  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(AllocatedSize, true));
++  if (!Ptr && AllocatedSize > Size) {
++    AllocatedSize = Size;
++    Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(AllocatedSize, true));
++  }
++  Size = AllocatedSize;
+   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
+ 
+   // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
+@@ -41,11 +80,12 @@
+ 
+   LookupCache = fextl::make_unique<GuestToHostMap>();
+ 
+-  CodeBufferEnd = Ptr + UsableSize();
++  CodeBufferEnd = Ptr + UsedSize - FEXCore::Utils::FEX_PAGE_SIZE;
+   CodeBufferOffset = Ptr;
+ }
+ 
+ CodeBuffer::~CodeBuffer() {
++  GiveBackGrowth();
+   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+ }
+ 
+@@ -131,7 +171,9 @@
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocatePrivateCodeBuffer() {
+-  auto Buffer = fextl::make_shared<CodeBuffer>(std::max(GetLatest()->TotalAllocationSize(), HbPrivateCodeBufferSize()), NameJITBuffers);
++  // MGT: a size that was asked for stays that size; without one the buffer starts as big as the shared one is and grows
++  const size_t Asked = HbPrivateCodeBufferSize();
++  auto Buffer = fextl::make_shared<CodeBuffer>(std::max(GetLatest()->TotalAllocationSize(), Asked), NameJITBuffers, Asked ? 0 : GrowLimit());
+   OnCodeBufferAllocated(Buffer);
+   return Buffer;
+ }
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -23,7 +23,9 @@
+ struct CodeBuffer {
+   fextl::unique_ptr<GuestToHostMap> LookupCache;
+ 
+-  CodeBuffer(size_t Size, bool ShouldBeNamed);
++  // MGT: Reserve, if bigger than Size, is the address space taken: Size of it is used until Grow. Pages nobody wrote to
++  // take no memory.
++  CodeBuffer(size_t Size, bool ShouldBeNamed, size_t Reserve = 0);
+   CodeBuffer(const CodeBuffer&) = delete;
+   CodeBuffer& operator=(const CodeBuffer&) = delete;
+   CodeBuffer(CodeBuffer&& oth) = delete;
+@@ -81,6 +83,16 @@
+     return CodeBufferOffset - Ptr;
+   }
+ 
++  // MGT: uses twice as much of the reserved space, in place, so every translation stays. Only for a buffer of one
++  // thread's own, by that thread. False: nothing left of this buffer's space or of what all of them may grow by.
++  bool Grow();
++  // MGT: the buffer is on its way out: what it grew by is free for the others now, not when its last user is gone
++  void GiveBackGrowth();
++  // MGT: how much of the space is filled before the buffer counts as full
++  size_t SizeInUse() const {
++    return UsedSize;
++  }
++
+   // Trivially reset the allocator.
+   void Reset() {
+     CodeBufferOffset = Ptr;
+@@ -95,6 +107,8 @@
+   uint8_t* Ptr;
+   uint8_t* CodeBufferEnd;
+   size_t AllocatedSize; // including guard page; see UsableSize()
++  size_t UsedSize;      // MGT: how much of AllocatedSize is filled before the buffer counts as full, guard page included
++  size_t Grown {};      // MGT: by how much Grow raised UsedSize, taken from what all buffers may grow by
+ 
+   // Code buffer allocation information.
+   std::atomic<uint8_t*> CodeBufferOffset {};
+--- a/FEXCore/include/FEXCore/Utils/MGTDiag.h
++++ b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+@@ -116,6 +116,19 @@
+   BreakpointClears,    // a thread's translations dropped because its breakpoints changed
+   Restored,            // kept translations put back because their bytes were back
+   KeptOverChange,      // translations that stayed over a change of breakpoints
++  PrivateGrown,        // a thread's own store was full and got bigger
++  // what the translations of threads with a store of their own are made of
++  UnitInstructions,    // program instructions
++  UnitGuestBytes,      // program code
++  UnitNewGuestBytes,   // of that, code no translation since the last drop held yet (in steps of 16 bytes)
++  UnitBlocks,          // pieces between jumps
++  UnitEntries,         // places it can be entered at
++  UnitChecked,         // translations that compare their code before they run it
++  UnitCheckedHost,     // translated bytes of those
++  UnitWritable,        // translations of code in memory the program may write to
++  UnitWritableHost,    // translated bytes of those
++  UnitBig,             // translations of 32 KB and more
++  UnitBigHost,         // translated bytes of those
+   Number
+ };
+ inline constexpr uint32_t CounterNumber = static_cast<uint32_t>(Counter::Number);
+@@ -229,7 +242,8 @@
+     "{} ({} MB), pages watched +{}, moved to checking +{}; faults: no write {}, in FEX's own code {}, unaligned {}; during a translation: "
+     "exceptions {}, lock given back {}, raised at the instruction {}, block ended before the address {}, left behind {}; long waits of a writer {}; "
+     "translated again after a drop {}, without one {}, by threads with their own store {}, code written {} MB, own store full {}, "
+-    "shared store full {}, breakpoint changes {}, restored {}, kept over a change {}\n",
++    "shared store full {}, breakpoint changes {}, restored {}, kept over a change {}, own store grown {}; own units: "
++    "instructions {}, code {} KB, of that new {} KB, pieces {}, entries {}, checked {} ({} KB), writable {} ({} KB), 32 KB and more {} ({} KB)\n",
+     Seconds, At(Counter::Translations), At(Counter::CheckFailed), At(Counter::WriteFaults), At(Counter::SharedWriteFaults),
+     At(Counter::ProtectKeptExec), At(Counter::ProtectExecChanged), At(Counter::Flushes), At(Counter::Dirty), At(Counter::Frees),
+     At(Counter::Unmaps), At(Counter::FileReads), At(Counter::CacheClears), SharedViewCount.load(std::memory_order_relaxed),
+@@ -237,7 +251,10 @@
+     At(Counter::OtherFaults), At(Counter::FaultsInFEX), At(Counter::Unaligned), At(Counter::CompileExceptions),
+     At(Counter::CodeLockGivenBack), At(Counter::FetchFaults), At(Counter::DecodeFaults), At(Counter::CompilesLeftBehind), At(Counter::LongWriteWaits),
+     At(Counter::Again), At(Counter::AgainSameStore), At(Counter::InPrivate), At(Counter::HostBytes) >> 20, At(Counter::PrivateFull),
+-    At(Counter::SharedFull), At(Counter::BreakpointClears), At(Counter::Restored), At(Counter::KeptOverChange));
++    At(Counter::SharedFull), At(Counter::BreakpointClears), At(Counter::Restored), At(Counter::KeptOverChange), At(Counter::PrivateGrown),
++    At(Counter::UnitInstructions), At(Counter::UnitGuestBytes) >> 10, At(Counter::UnitNewGuestBytes) >> 10, At(Counter::UnitBlocks),
++    At(Counter::UnitEntries), At(Counter::UnitChecked), At(Counter::UnitCheckedHost) >> 10, At(Counter::UnitWritable),
++    At(Counter::UnitWritableHost) >> 10, At(Counter::UnitBig), At(Counter::UnitBigHost) >> 10);
+   [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
+   WriteFailedEntries();
+ }
+@@ -294,6 +311,49 @@
+   }
+   if (NowMs >= Due && CounterLineDue.compare_exchange_strong(Due, NowMs + CounterPeriodMs, std::memory_order_relaxed)) {
+     WriteCounterLine(NowMs);
++  }
++}
++
++// the 16-byte steps of program code some translation holds since the last drop (one table for all threads;
++// written racily on purpose, two steps that share a slot count each other as new)
++inline constexpr uint32_t SeenStepNumber = 1u << 23;
++inline uint64_t NewCodeBytes(uint64_t Address, uint64_t Size) {
++  static auto* Steps = static_cast<std::atomic<uint64_t>*>(FEXCore::Allocator::VirtualAlloc(SeenStepNumber * sizeof(uint64_t)));
++  if (!Steps) {
++    return 0;
++  }
++  const uint64_t Store = Counters[static_cast<uint32_t>(Counter::CacheClears)].load(std::memory_order_relaxed) & 0xFFFF;
++  uint64_t New = 0;
++  for (uint64_t At = Address & ~15ULL; At < Address + Size; At += 16) {
++    const uint64_t Value = (Store << 48) | (At >> 4);
++    if (Steps[((At >> 4) * 0x9E3779B97F4A7C15ULL) >> 41].exchange(Value, std::memory_order_relaxed) != Value) {
++      New += 16;
++    }
++  }
++  return New < Size ? New : Size;
++}
++
++struct UnitSizes {
++  uint64_t HostBytes {}, Blocks {}, Entries {}, Instructions {}, GuestBytes {}, NewGuestBytes {};
++  bool Checked {}, Writable {};
++};
++inline void CountUnit(const UnitSizes& Unit) {
++  Count(Counter::UnitInstructions, Unit.Instructions);
++  Count(Counter::UnitGuestBytes, Unit.GuestBytes);
++  Count(Counter::UnitNewGuestBytes, Unit.NewGuestBytes);
++  Count(Counter::UnitBlocks, Unit.Blocks);
++  Count(Counter::UnitEntries, Unit.Entries);
++  if (Unit.Checked) {
++    Count(Counter::UnitChecked);
++    Count(Counter::UnitCheckedHost, Unit.HostBytes);
++  }
++  if (Unit.Writable) {
++    Count(Counter::UnitWritable);
++    Count(Counter::UnitWritableHost, Unit.HostBytes);
++  }
++  if (Unit.HostBytes >= 32768) {
++    Count(Counter::UnitBig);
++    Count(Counter::UnitBigHost, Unit.HostBytes);
+   }
+ }
+ 

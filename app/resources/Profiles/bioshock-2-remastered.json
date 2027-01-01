@@ -1,0 +1,28 @@
+{
+  "id": "bioshock-2-remastered",
+  "name": "BioShock 2 Remastered",
+  "order": 55,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1482265668",
+      "catalogId": "1482265668"
+    }
+  ],
+  "exeNames": [
+    "Bioshock2HD.exe"
+  ],
+  "folderNames": [
+    "BioShock 2 Remastered"
+  ],
+  "defaultDriver": "mgt-dxmt",
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "32-bit Direct3D 11, on MGT DXMT. D3DMetal runs 64-bit games only. A 32-bit game always runs on FEX.",
+  "shortNote": "32-bit Direct3D 11, on MGT DXMT.",
+  "checkedByDefault": false
+}

@@ -1,0 +1,41 @@
+From 99c008f0fa01eb6f2313a85100d23eb11a164c21 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:34:49 +0300
+Subject: [PATCH 27/80] main Wine
+ 1029-ms0092-win32u-Don-t-let-a-hung-window-stop-the-painting-of-
+
+Carried unchanged from our earlier Wine series, patch 1029-ms0092-win32u-Don-t-let-a-hung-window-stop-the-painting-of-.patch.
+---
+ dlls/win32u/dce.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index 67d3dc84..04580c43 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -1596,7 +1596,8 @@ static HRGN send_ncpaint( HWND hwnd, HWND *child, UINT *flags )
+                 if (style & WS_VSCROLL)
+                     set_standard_scroll_painted( hwnd, SB_VERT, FALSE );
+ 
+-                send_message( hwnd, WM_NCPAINT, (WPARAM)whole_rgn, 0 );
++                /* CW Hack 20969, 23427 */
++                send_notify_message( hwnd, WM_NCPAINT, (WPARAM)whole_rgn, 0, FALSE );
+             }
+             if (whole_rgn > (HRGN)1) NtGdiDeleteObjectApp( whole_rgn );
+         }
+@@ -1633,7 +1634,11 @@ static BOOL send_erase( HWND hwnd, UINT flags, HRGN client_rgn,
+             {
+                 /* don't erase if the clip box is empty */
+                 if (type != NULLREGION)
+-                    need_erase = !send_message( hwnd, WM_ERASEBKGND, (WPARAM)hdc, 0 );
++                {
++                    /* CW Hack 23394, 23427 */
++                    need_erase = !send_message_timeout( hwnd, WM_ERASEBKGND, (WPARAM)hdc, 0, SMTO_ABORTIFHUNG, 1000, FALSE );
++                    if (need_erase && RtlGetLastWin32Error() == ERROR_TIMEOUT) ERR( "timeout.\n" );
++                }
+             }
+             if (!hdc_ret) release_dc( hwnd, hdc, TRUE );
+         }
+-- 
+2.54.0 (Apple Git-157)
+

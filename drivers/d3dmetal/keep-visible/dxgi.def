@@ -1,0 +1,10 @@
+; Exports of our dxgi.dll (keepvisible.c): the names and numbers of D3DMetal's.
+LIBRARY dxgi.dll
+EXPORTS
+CreateDXGIFactory=factory @1
+CreateDXGIFactory1=factory1 @2
+CreateDXGIFactory2=factory2 @3
+DXGID3D10CreateDevice=d3d10_device @4
+DXGID3D10RegisterLayers=d3d10_layers @5
+DXGIGetDebugInterface1=debug_interface @6
+DXGIDeclareAdapterRemovalSupport=removal_support @7

@@ -1,0 +1,52 @@
+From 01407552d128e118910809676e81ec750bb17ada Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 20:03:39 +0300
+Subject: [PATCH 09/15] main FEX 0023 (the file-read half): open
+ write-protected code pages before a file read into them (fitted)
+
+From our earlier FEX series, patch 0023 (MetalSharp's). Only the two NotifyReadFile hunks: on Wine's notice before a read, the buffer's write-protected code pages are opened so the read succeeds; the notice after the read invalidates them as before. The first half of 0023 (decode again after write-protecting) is not carried: Highball's 0013 does that job. Found missing by DEATHLOOP (a pipe read into the game's own code).
+---
+ Source/Windows/ARM64EC/Module.cpp | 11 +++++++++++
+ Source/Windows/WOW64/Module.cpp   |  7 +++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 1d03a92005..02d53c05ad 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1442,6 +1442,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+     return;
+   }
+ 
++  if (!After) {
++    // main FEX 0023 (MetalSharp), the file-read half: open the write-protected code pages of the buffer before the
++    // read, without holding the locks through it, or the kernel's write faults and the read fails (ERROR_NOACCESS: a
++    // program that reads into its own code, e.g. from a pipe, stops there). Code translated from the range during the
++    // read protects it again; that read then fails as before. The pages are invalidated by the "after" call below.
++    std::scoped_lock Lock(ThreadCreationMutex);
++    std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
++    InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
++    return;
++  }
++
+   if (After && Status == STATUS_SUCCESS) {
+     std::scoped_lock Lock(ThreadCreationMutex);
+     // Highball (diagnosis): pages a file read into memory invalidates, in the padding slot
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 7313c69224..1474d3320a 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1145,6 +1145,13 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
+   }
+ 
+   // See arm64ec `BTCpu64NotifyReadFile` for why this like this.
++  if (!After) {
++    // main FEX 0023, the file-read half (see the ARM64EC frontend)
++    std::scoped_lock Lock(ThreadCreationMutex);
++    std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
++    InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
++    return;
++  }
+   if (After && Status == STATUS_SUCCESS) {
+     Context::LockJITContext(Context::NeedStateSave::False);
+     {

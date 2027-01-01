@@ -1,0 +1,503 @@
+Direct3D 11-12 bridge: textures and fences shared by one program between Direct3D 11 and Direct3D 12.
+
+--- a/src/d3d12/d3d12.def
++++ b/src/d3d12/d3d12.def
+@@ -7,6 +7,7 @@
+     D3D12SerializeRootSignature
+     D3D12SerializeVersionedRootSignature
+     D3D12GetInterface
++    MGTSharedWriterFlushed
+     ffxCreateContext
+     ffxDestroyContext
+     ffxConfigure
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -19,6 +19,7 @@
+ #include <algorithm>
+ #include <string>
+ #include <map>
++#include "d3d12_shared.hpp"
+ #include "d3d12_debug_hitch.hpp"
+ #include "d3d12_debug_stats.hpp"
+ #include "com/com_guid.hpp"
+@@ -2229,7 +2230,17 @@
+       auto list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
+       lists[i] = {list->entry, list->visibility_result_count};
+     }
+-    Run([this, lists = std::move(lists)] { EncodeCommandLists(lists.data(), lists.size()); }, JobKind::Execute);
++    // MGT: Direct3D 11 work on shared textures handed over before this call comes first (d3d12_shared.cpp)
++    small_vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>, 2> shared_waits;
++    AppendSharedWriterWaits(shared_waits);
++    Run(
++        [this, lists = std::move(lists), shared_waits = std::move(shared_waits)] {
++          for (auto &[event, value] : shared_waits)
++            pending_waits_.emplace_back(event, value);
++          EncodeCommandLists(lists.data(), lists.size());
++        },
++        JobKind::Execute
++    );
+   }
+ 
+   void
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -30,6 +30,7 @@
+ #include "dxgi_interfaces.h"
+ #include "dxmt_format.hpp"
+ #include "util_adapter_luid.hpp"
++#include "d3d12_shared.hpp"
+ #include "log/log.hpp"
+ #include <map>
+ #include "d3d10_1.h"
+@@ -1072,7 +1073,8 @@
+ 
+   HRESULT STDMETHODCALLTYPE
+   OpenSharedHandle(HANDLE handle, REFIID riid, void **object) {
+-    return NotImplementedOnce("OpenSharedHandle");
++    // MGT: what Direct3D 11 shares (d3d12_shared.cpp)
++    return OpenSharedObject(this, adapter_->GetLocalD3DKMT(), handle, riid, object);
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+--- a/src/d3d12/d3d12_fence.cpp
++++ b/src/d3d12/d3d12_fence.cpp
+@@ -19,6 +19,7 @@
+ #include "d3d12_debug_stats.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_device_child.hpp"
++#include "d3d12_shared.hpp"
+ #include "com/com_pointer.hpp"
+ #include "log/log.hpp"
+ 
+@@ -42,7 +43,17 @@
+     return S_OK;
+   }
+ 
++  // MGT: a fence another device made and signals too
+   HRESULT
++  InitializeShared(mach_port_t port) {
++    auto event = device_->GetMTLDevice().newSharedEventWithMachPort(port);
++    if (!event)
++      return E_FAIL;
++    fence = new Fence(device_->GetMTLDevice(), std::move(event));
++    return S_OK;
++  }
++
++  HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject) {
+     if (ppvObject == nullptr)
+@@ -109,6 +120,16 @@
+     return hr;
+   if (!ppFence)
+     return S_FALSE;
++  return fence->QueryInterface(riid, ppFence);
++}
++
++// MGT: see d3d12_shared.cpp
++HRESULT
++OpenSharedFence(MTLD3D12Device *pDevice, mach_port_t port, REFIID riid, void **ppFence) {
++  auto fence = Com(new MTLD3D12FenceImpl(pDevice, D3D12_FENCE_FLAG_SHARED));
++  HRESULT hr = fence->InitializeShared(port);
++  if (FAILED(hr))
++    return hr;
+   return fence->QueryInterface(riid, ppFence);
+ }
+ 
+--- a/src/d3d12/d3d12_shared.cpp
++++ b/src/d3d12/d3d12_shared.cpp
+@@ -0,0 +1,216 @@
++/*
++ * MGT Launcher: Direct3D 11 textures and fences opened in Direct3D 12 (ID3D12Device::OpenSharedHandle).
++ *
++ * A game that draws in Direct3D 11 and upscales in Direct3D 12 (METRO 2033 Redux and METRO Last Light Redux, for DLSS
++ * and FSR) shares both. Direct3D 11's side is upstream's (d3d11_texture_device.cpp, d3d11_fence.cpp): the NT handle
++ * names a kernel object whose runtime data holds the name of a Mach port, which gives the Metal object.
++ */
++
++#include "d3d12_shared.hpp"
++#include "util_win32_compat.h"
++#include <d3d11_4.h>
++#include <atomic>
++#include <cstring>
++
++namespace dxmt {
++
++namespace {
++
++// As d3d11 writes them (d3d11_texture_device.cpp, d3d11_fence.cpp)
++constexpr size_t kPortNameSize = 54;
++struct SharedResourceData {
++  char mach_port_name[kPortNameSize];
++  D3D11_RESOURCE_DIMENSION dimension;
++  union {
++    D3D11_TEXTURE1D_DESC desc1d;
++    D3D11_TEXTURE2D_DESC1 desc2d;
++    D3D11_TEXTURE3D_DESC1 desc3d;
++  } desc;
++  D3DKMT_HANDLE mutex_handle;
++};
++struct SharedFenceData {
++  char tag[16];
++  char mach_port_name[kPortNameSize];
++};
++constexpr char kSharedFenceTag[16] = "MGT_DXMT_fence";
++static_assert(sizeof(SharedFenceData) != sizeof(SharedResourceData));
++
++std::atomic<bool> fence_opened = false;
++
++struct FlushedWriter {
++  WMT::Reference<WMT::SharedEvent> event;
++  uint64_t value;
++};
++dxmt::mutex writers_mutex;
++std::vector<FlushedWriter> writers;
++std::atomic<bool> writers_any = false;
++
++// A device of the kernel's, for as long as a handle is looked into
++struct KernelDevice {
++  D3DKMT_HANDLE handle = 0;
++  KernelDevice(D3DKMT_HANDLE adapter) {
++    D3DKMT_CREATEDEVICE create = {};
++    create.hAdapter = adapter;
++    if (adapter && !D3DKMTCreateDevice(&create))
++      handle = create.hDevice;
++  }
++  ~KernelDevice() {
++    if (!handle)
++      return;
++    D3DKMT_DESTROYDEVICE destroy = {};
++    destroy.hDevice = handle;
++    D3DKMTDestroyDevice(&destroy);
++  }
++  KernelDevice(const KernelDevice &) = delete;
++  KernelDevice &operator=(const KernelDevice &) = delete;
++};
++
++// The runtime data of the shared resource `handle` names, if it's a `Data`. The query tells its size only, the bytes
++// come with opening it (as in d3d11's ImportSharedTextureFromNtHandle).
++template <typename Data>
++bool
++ReadRuntimeData(D3DKMT_HANDLE device, HANDLE handle, Data &data) {
++  D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE query = {};
++  query.hDevice = device;
++  query.hNtHandle = handle;
++  query.pPrivateRuntimeData = &data;
++  query.PrivateRuntimeDataSize = sizeof(data);
++  if (D3DKMTQueryResourceInfoFromNtHandle(&query) || query.PrivateRuntimeDataSize != sizeof(data))
++    return false;
++  D3DDDI_OPENALLOCATIONINFO2 allocation = {};
++  char no_driver_data;
++  D3DKMT_OPENRESOURCEFROMNTHANDLE open = {};
++  open.hDevice = device;
++  open.hNtHandle = handle;
++  open.NumAllocations = 1;
++  open.pOpenAllocationInfo2 = &allocation;
++  open.pPrivateRuntimeData = &data;
++  open.PrivateRuntimeDataSize = sizeof(data);
++  open.pTotalPrivateDriverDataBuffer = &no_driver_data;
++  if (D3DKMTOpenResourceFromNtHandle(&open))
++    return false;
++  D3DKMT_DESTROYALLOCATION destroy = {};
++  destroy.hDevice = device;
++  destroy.hResource = open.hResource;
++  D3DKMTDestroyAllocation(&destroy);
++  if (open.hSyncObject) {
++    D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy_sync = {};
++    destroy_sync.hSyncObject = open.hSyncObject;
++    D3DKMTDestroySynchronizationObject(&destroy_sync);
++  }
++  if (open.hKeyedMutex) {
++    D3DKMT_DESTROYKEYEDMUTEX destroy_mutex = {};
++    destroy_mutex.hKeyedMutex = open.hKeyedMutex;
++    D3DKMTDestroyKeyedMutex(&destroy_mutex);
++  }
++  return std::memchr(data.mach_port_name, 0, kPortNameSize);
++}
++
++HRESULT
++OpenTexture(MTLD3D12Device *pDevice, const SharedResourceData &data, REFIID riid, void **ppObject) {
++  if (data.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
++    WARN("OpenSharedHandle: only 2D textures are opened, not dimension ", (int)data.dimension);
++    return E_NOTIMPL;
++  }
++  const auto &from = data.desc.desc2d;
++  if (from.SampleDesc.Count != 1 || from.TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED || data.mutex_handle ||
++      (from.BindFlags & D3D11_BIND_DEPTH_STENCIL) ||
++      (from.MiscFlags & (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_TEXTURECUBE))) {
++    WARN("OpenSharedHandle: a shared texture with a keyed mutex, depth, samples, a cube or a layout isn't opened");
++    return E_NOTIMPL;
++  }
++  if (!from.Width || !from.Height || !from.ArraySize || from.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
++      from.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || from.ArraySize > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION ||
++      from.MipLevels > D3D12_REQ_MIP_LEVELS)
++    return E_INVALIDARG;
++
++  D3D12_RESOURCE_DESC desc = {};
++  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++  desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++  desc.Width = from.Width;
++  desc.Height = from.Height;
++  desc.DepthOrArraySize = from.ArraySize;
++  desc.MipLevels = from.MipLevels;
++  desc.Format = from.Format;
++  desc.SampleDesc = from.SampleDesc;
++  desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++  desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS; // two devices use it at once
++  if (from.BindFlags & D3D11_BIND_RENDER_TARGET)
++    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++  if (from.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
++    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++
++  mach_port_t port = 0;
++  if (!WMTBootstrapLookUp(data.mach_port_name, &port)) {
++    ERR("OpenSharedHandle: the texture's port isn't there");
++    return E_INVALIDARG;
++  }
++  return OpenSharedTexture(pDevice, desc, port, riid, ppObject);
++}
++
++} // namespace
++
++HRESULT
++OpenSharedObject(MTLD3D12Device *pDevice, D3DKMT_HANDLE hAdapter, HANDLE hObject, REFIID riid, void **ppObject) {
++  if (!ppObject)
++    return E_INVALIDARG;
++  *ppObject = nullptr;
++  // (a global handle is Direct3D 11's own, GetSharedHandle; Direct3D 12 takes NT handles only)
++  if (!hObject || (reinterpret_cast<uintptr_t>(hObject) & 0xc0000000))
++    return E_INVALIDARG;
++
++  KernelDevice device(hAdapter);
++  if (!device.handle)
++    return E_FAIL;
++  SharedResourceData data = {};
++  if (ReadRuntimeData(device.handle, hObject, data))
++    return OpenTexture(pDevice, data, riid, ppObject);
++  SharedFenceData fence = {};
++  if (!ReadRuntimeData(device.handle, hObject, fence) || std::memcmp(fence.tag, kSharedFenceTag, sizeof(fence.tag))) {
++    WARN("OpenSharedHandle: not a texture or a fence Direct3D 11 shares");
++    return E_INVALIDARG;
++  }
++
++  mach_port_t port = 0;
++  if (!WMTBootstrapLookUp(fence.mach_port_name, &port)) {
++    ERR("OpenSharedHandle: the fence's port isn't there");
++    return E_INVALIDARG;
++  }
++  HRESULT hr = OpenSharedFence(pDevice, port, riid, ppObject);
++  if (SUCCEEDED(hr))
++    fence_opened.store(true, std::memory_order_release);
++  return hr;
++}
++
++void
++AppendSharedWriterWaits(small_vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>, 2> &waits) {
++  // A program that shares a fence says itself what waits for what: a wait of ours could close a circle with its own.
++  if (!writers_any.load(std::memory_order_acquire) || fence_opened.load(std::memory_order_acquire))
++    return;
++  std::lock_guard<dxmt::mutex> lock(writers_mutex);
++  std::erase_if(writers, [](auto &writer) { return writer.event.signaledValue() >= writer.value; });
++  for (auto &writer : writers)
++    waits.emplace_back(writer.event, writer.value);
++  writers_any.store(!writers.empty(), std::memory_order_release);
++}
++
++} // namespace dxmt
++
++// Called by d3d11 when a device that shares a texture has handed work to the GPU: `event` gets `value` once it's done.
++// What Direct3D 12 is given to execute after this call waits for it on the GPU (Windows orders work on a shared
++// texture between devices, Metal's queues don't).
++extern "C" void WINAPI
++MGTSharedWriterFlushed(obj_handle_t event, UINT64 value) {
++  using namespace dxmt;
++  std::lock_guard<dxmt::mutex> lock(writers_mutex);
++  for (auto &writer : writers) {
++    if (writer.event.handle == event) {
++      writer.value = std::max<uint64_t>(writer.value, value);
++      return;
++    }
++  }
++  WMT::SharedEvent writer_event;
++  writer_event.handle = event;
++  writers.push_back({WMT::Reference<WMT::SharedEvent>(writer_event), value});
++  writers_any.store(true, std::memory_order_release);
++}
+--- a/src/d3d12/d3d12_shared.hpp
++++ b/src/d3d12/d3d12_shared.hpp
+@@ -0,0 +1,27 @@
++/*
++ * MGT Launcher: Direct3D 11 textures and fences opened in Direct3D 12, see d3d12_shared.cpp.
++ */
++
++#pragma once
++
++#include "d3d12_device.hpp"
++#include "util_d3dkmt.h"
++
++namespace dxmt {
++
++// ID3D12Device::OpenSharedHandle, for what Direct3D 11 shares by NT handle
++HRESULT OpenSharedObject(MTLD3D12Device *pDevice, D3DKMT_HANDLE hAdapter, HANDLE hObject, REFIID riid, void **ppObject);
++
++// the Metal texture behind `port`, as a committed resource (d3d12_texture.cpp)
++HRESULT OpenSharedTexture(
++    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC &Desc, mach_port_t port, REFIID riid, void **ppResource
++);
++
++// the shared event behind `port`, as a fence (d3d12_fence.cpp)
++HRESULT OpenSharedFence(MTLD3D12Device *pDevice, mach_port_t port, REFIID riid, void **ppFence);
++
++// What an ExecuteCommandLists call has to wait for on the GPU: Direct3D 11 work handed over before it, on devices that
++// share a texture. Nothing once a fence was opened.
++void AppendSharedWriterWaits(small_vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>, 2> &waits);
++
++} // namespace dxmt
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
++#include "d3d12_shared.hpp"
+ #include "dxmt_format.hpp"
+ #include "com/com_pointer.hpp"
+ #include "d3d12_debug_dump.hpp"
+@@ -452,6 +453,38 @@
+     return S_OK;
+   };
+ 
++  // MGT: a texture another device made (d3d12_shared.cpp). Its Metal texture is as that device asked for it, so its
++  // format and usage are read from it, not worked out from `Desc`.
++  HRESULT
++  InitializeShared(const D3D12_RESOURCE_DESC &Desc, mach_port_t port) {
++    desc_ = Desc;
++    heap_props_ = {D3D12_HEAP_TYPE_DEFAULT};
++    heap_flags_ = D3D12_HEAP_FLAG_SHARED;
++    auto device = device_->GetMTLDevice();
++    MTL_DXGI_FORMAT_DESC format;
++    if (FAILED(MTLQueryDXGIFormat(device, desc_.Format, format)))
++      return E_INVALIDARG;
++
++    WMTTextureInfo made{};
++    made.mach_port = port;
++    auto probe = device.newSharedTexture(made);
++    if (!probe || made.width != desc_.Width || made.height != desc_.Height ||
++        made.array_length != desc_.DepthOrArraySize) {
++      WARN("OpenSharedHandle: the shared texture isn't as described");
++      return E_INVALIDARG;
++    }
++    desc_.MipLevels = made.mipmap_level_count;
++    texture = new Texture(made, device);
++    texture->setViewFormatGuard(true);
++    auto allocation = texture->import(port);
++    if (!allocation)
++      return E_FAIL;
++    texture->rename(std::move(allocation));
++    pixel_format_view_ = made.usage & WMTTextureUsagePixelFormatView;
++    device_->RegisterResidency(texture->current()->texture());
++    return S_OK;
++  }
++
+   debug_stats::MemKind mem_kind_ = debug_stats::MemKindCount;
+   uint64_t mem_size_ = 0;
+   std::shared_ptr<HeapPlacements> placements_;
+@@ -1140,6 +1173,18 @@
+     return hr;
+   if (!ppResource)
+     return S_FALSE;
++  return texture->QueryInterface(riid, ppResource);
++}
++
++// MGT: see d3d12_shared.cpp
++HRESULT
++OpenSharedTexture(
++    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC &Desc, mach_port_t port, REFIID riid, void **ppResource
++) {
++  auto texture = Com(new MTLD3D12Texture(pDevice));
++  HRESULT hr = texture->InitializeShared(Desc, port);
++  if (FAILED(hr))
++    return hr;
+   return texture->QueryInterface(riid, ppResource);
+ }
+ 
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -20,6 +20,7 @@
+   'd3d12_root_signature.cpp',
+   'd3d12_sampler.cpp',
+   'd3d12_shader_cache.cpp',
++  'd3d12_shared.cpp',
+   'd3d12_swapchain.cpp',
+   'd3d12_texture.cpp',
+   '../d3d10/d3d10_blob.cpp',
+--- a/src/dxmt/dxmt_fence.cpp
++++ b/src/dxmt/dxmt_fence.cpp
+@@ -36,6 +36,13 @@
+   reset();
+ }
+ 
++Fence::Fence(WMT::Device device, WMT::Reference<WMT::SharedEvent> &&shared_event) :
++    device_(device),
++    event_(std::move(shared_event)),
++    shared_(true) {
++  gpu_waits_ok_ = false;
++}
++
+ void
+ Fence::reset() {
+   this->event_ = device_.newSharedEvent();
+--- a/src/dxmt/dxmt_fence.hpp
++++ b/src/dxmt/dxmt_fence.hpp
+@@ -42,6 +42,10 @@
+ 
+   void
+   signal(uint64_t value) {
++    if (shared_) {
++      event_.signalValue(value);
++      return;
++    }
+     if (value < last_signaled_)
+       reset();
+     else if (value == last_signaled_)
+@@ -52,6 +56,10 @@
+ 
+   void
+   signal(WMT::CommandBuffer cmdbuf, uint64_t value) {
++    if (shared_) {
++      cmdbuf.encodeSignalEvent(event_, value);
++      return;
++    }
+     if (value < last_signaled_)
+       reset();
+     else if (value == last_signaled_)
+@@ -75,6 +83,10 @@
+ 
+   Fence(WMT::Device device);
+ 
++  // MGT: a shared event made elsewhere and signalled there too (OpenSharedHandle): every Signal is encoded as asked,
++  // for this event only. What was signalled last isn't known here, and a new event would cut the other side off.
++  Fence(WMT::Device device, WMT::Reference<WMT::SharedEvent> &&shared_event);
++
+   /*
+    * Fence values between queues (Direct3D 12 queueopt 4, see "Fence values between queues" in
+    * d3d12_command_queue.cpp). A command queue's Signal is a signal of a GPU-only Metal event (gpu_event_, the same
+@@ -95,6 +107,10 @@
+   signalRelayed(const void *queue, WMT::CommandBuffer cmdbuf, uint64_t value, bool &gpu_event, bool start) {
+     std::lock_guard<dxmt::mutex> lock(gpu_mutex_);
+     gpu_event = false;
++    if (shared_) {
++      signal(cmdbuf, value);
++      return {};
++    }
+     if (value == last_signaled_)
+       return {};
+     if (value < last_signaled_) {
+@@ -180,6 +196,7 @@
+   WMT::Device device_;
+   WMT::Reference<WMT::SharedEvent> event_;
+   uint64_t last_signaled_ = 0;
++  bool shared_ = false;
+   std::atomic<uint32_t> refcount_ = {0u};
+   // (queueopt 4, see signalRelayed)
+   dxmt::mutex gpu_mutex_;

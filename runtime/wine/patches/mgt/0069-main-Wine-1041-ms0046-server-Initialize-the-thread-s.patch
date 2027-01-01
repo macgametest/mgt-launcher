@@ -1,0 +1,26 @@
+From da713534ed08bdfb5f57effb7642b6e3e9a26693 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 17:48:11 +0300
+Subject: [PATCH 69/80] main Wine
+ 1041-ms0046-server-Initialize-the-thread-s-msync-wait-slot
+
+Carried unchanged from our earlier Wine series, patch 1041-ms0046-server-Initialize-the-thread-s-msync-wait-slot.patch.
+---
+ server/thread.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/server/thread.c b/server/thread.c
+index 0b894365..8c4acb69 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -361,6 +361,7 @@ static inline void init_thread_structure( struct thread *thread )
+     thread->teb             = 0;
+     thread->entry_point     = 0;
+     thread->system_regs     = 0;
++    thread->msync_wait_slot = 0;
+     thread->queue           = NULL;
+     thread->wait            = NULL;
+     thread->error           = 0;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Applied to the app executable and to nested executables (the bundled Python).
+  Nested dylibs are signed with the hardened runtime but without these keys:
+  Apple honors them on executables, and notarization rejects them on libraries.
+
+  The downloaded Wine process does not inherit this file. Wine is a separate
+  program under ~/Library/Application Support/MGT Launcher. These keys are what
+  that kind of loader needs once an executable is signed with the hardened runtime.
+-->
+<plist version="1.0">
+<dict>
+    <!-- Wine writes Windows code into memory and executes it. The hardened runtime blocks that without this key. -->
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <!-- Wine's code allocator uses MAP_JIT pages under the hardened runtime. -->
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <!-- KosmicKrisp, the bundled MoltenVK, and a custom driver are chosen with VK_ICD_FILENAMES on the Wine process. That is not a dyld environment variable on this app, so allow-dyld-environment-variables is not set. Library validation stays off because those libraries are not all sealed to this Team ID. -->
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+    <!-- Games may open the microphone (voice chat). Under the hardened runtime a process without this key gets silence
+         and macOS never asks; NSMicrophoneUsageDescription in Info.plist is the text macOS shows when it asks. -->
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+</dict>
+</plist>

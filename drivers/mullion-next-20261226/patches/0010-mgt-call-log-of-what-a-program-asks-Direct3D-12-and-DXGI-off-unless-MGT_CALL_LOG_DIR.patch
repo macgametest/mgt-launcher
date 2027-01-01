@@ -1,0 +1,440 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: a call log of what a program asks Direct3D 12 and DXGI (off unless MGT_CALL_LOG_DIR)
+
+For troubleshooting and for comparing graphics layers on one program. It is in the
+shipped drivers, since it affects only logging and changes no function. It found GTA V Enhanced's problem on Mullion
+in a few runs, put beside the same log of MGT-Proton.
+
+With MGT_CALL_LOG_DIR set (a Windows path), each call that asks what the device or the adapter is and can do is
+appended with its answer to <MGT_CALL_LOG_DIR>\<program>_calls.log, one "call:" line each, in the same format and file
+as MGT-Proton's: D3D12CreateDevice, D3D12GetInterface,
+D3D12GetDebugInterface, D3D12EnableExperimentalFeatures, ID3D12SDKConfiguration; the device's QueryInterface,
+CheckFeatureSupport (data before and after as hex; only a program's own calls, not the ones Mullion makes to itself
+while it answers one), CreateSharedHandle, OpenSharedHandle, OpenSharedHandleByName; CreateDXGIFactory, the factory's
+QueryInterface and adapter enumeration, the adapter's QueryInterface, GetDesc, CheckInterfaceSupport and
+QueryVideoMemoryInfo. The first 400 calls of each place. Without the variable: one cached check a call, nothing
+formatted, no file. Nothing a program is answered changes.
+Test: mgt-launcher suite (the Mullion tests with and without MGT_CALL_LOG_DIR: lines with it, no file without, the
+tests' results unchanged).
+
+Re-fitted 2026-12-01 to dttdrv/mullion main e43029f: upstream's router decides inside the logged call, so a device it
+refuses is in the log too.
+
+Refitted 2026-12-11 to dttdrv/mullion main 9fa542e: d3d12.cpp's includes and D3D12CreateDevice have no 0007 lines
+around them now; the same change.
+
+Refitted 2026-12-26 to upstream main 71baf66: context only.
+---
+diff --git a/src/d3d12/d3d12.cpp b/src/d3d12/d3d12.cpp
+index b31553ed90baf43bc61077e54bde0cd79933c850..84aacecee13b20568db3a17cfe0575fb75adf952 100644
+--- a/src/d3d12/d3d12.cpp
++++ b/src/d3d12/d3d12.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "../mullion/mullion_router.hpp"
++#include "log/call_log.hpp"
+ #include "d3d12.h"
+ #include "com/com_object.hpp"
+ #include "com/com_pointer.hpp"
+@@ -49,8 +50,19 @@ namespace mullion {
+ 
+ Logger Logger::s_instance("d3d12.log");
+ 
++static HRESULT
++CreateDeviceImpl(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice);
++
+ extern "C" HRESULT WINAPI
+ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice) {
++  HRESULT hr = CreateDeviceImpl(pAdapter, MinimumFeatureLevel, riid, ppDevice);
++  CALL_LOG("D3D12CreateDevice adapter=", pAdapter ? "given" : "null", " minimum=", mullion::call_log::num(MinimumFeatureLevel),
++           " riid=", mullion::str::format(riid), " out=", ppDevice ? "given" : "null", " -> ", mullion::call_log::num(uint32_t(hr)));
++  return hr;
++}
++
++static HRESULT
++CreateDeviceImpl(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice) {
+   InitReturnPtr(ppDevice);
+ 
+   if (!mullion::router::offered(
+@@ -125,18 +137,31 @@ public:
+       return S_OK;
+     }
+     WARN("ID3D12SDKConfiguration: Unknown interface query ", str::format(riid));
++    CALL_LOG("ID3D12SDKConfiguration::QueryInterface riid=", mullion::str::format(riid), " -> 0x80004002");
+     return E_NOINTERFACE;
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+   SetSDKVersion(UINT SDKVersion, LPCSTR SDKPath) override {
+     TRACE("ID3D12SDKConfiguration::SetSDKVersion: ", SDKVersion, " ", SDKPath ? SDKPath : "(null)");
++    CALL_LOG("ID3D12SDKConfiguration::SetSDKVersion version=", SDKVersion, " path=", SDKPath ? SDKPath : "(null)", " -> 0x0");
+     return S_OK;
+   }
+ };
+ 
++static HRESULT
++GetInterfaceImpl(REFCLSID rcslid, REFIID iid, void **debug);
++
+ extern "C" HRESULT WINAPI
+ D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **debug) {
++  HRESULT hr = GetInterfaceImpl(rcslid, iid, debug);
++  CALL_LOG("D3D12GetInterface clsid=", mullion::str::format(rcslid), " iid=", mullion::str::format(iid), " -> ",
++           mullion::call_log::num(uint32_t(hr)));
++  return hr;
++}
++
++static HRESULT
++GetInterfaceImpl(REFCLSID rcslid, REFIID iid, void **debug) {
+   if (debug)
+     *debug = nullptr;
+   if (rcslid == CLSID_D3D12SDKConfiguration) {
+@@ -151,6 +176,7 @@ D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **debug) {
+ 
+ extern "C" HRESULT WINAPI
+ D3D12GetDebugInterface(REFIID iid, void **debug) {
++  CALL_LOG("D3D12GetDebugInterface iid=", mullion::str::format(iid), " -> ", mullion::call_log::num(uint32_t(E_NOINTERFACE)));
+   if (debug)
+     *debug = nullptr;
+   WARN("D3D12GetDebugInterface: Unknown interface query ", mullion::str::format(iid));
+@@ -270,6 +296,8 @@ ShaderProgramType(const void *container, size_t size) {
+ // that is here is experimental shader models, with which Direct3D takes shaders that carry no hash (INF-0004)
+ extern "C" HRESULT WINAPI
+ D3D12EnableExperimentalFeatures(UINT NumFeatures, const IID *pIIDs, void *pConfigurationStructs, UINT *pConfigurationStructSizes) {
++  for (UINT i = 0; mullion::call_log::on() && pIIDs && i < NumFeatures; i++)
++    CALL_LOG("D3D12EnableExperimentalFeatures feature=", mullion::str::format(pIIDs[i]));
+   static const GUID shader_models = {0x76f5573e, 0xf13a, 0x40f5, {0xb2, 0x97, 0x81, 0xce, 0x9e, 0x18, 0x93, 0x3f}};
+   if (!NumFeatures) {
+     experimental_shader_models = false;
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 9dbd4f9326c70e991869763142c75f9df31d38ce..9f6c5851119a96fe05566413e4b52375313f018e 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_acceleration_structure.hpp"
++#include "log/call_log.hpp"
+ #include "mullion_heartbeat.hpp"
+ #include "mullion_memory.hpp"
+ #include "mullion_diag.hpp"
+@@ -971,6 +972,13 @@ public:
+   HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject) {
++    HRESULT hr = QueryInterfaceImpl(riid, ppvObject);
++    CALL_LOG("ID3D12Device::QueryInterface riid=", str::format(riid), " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT
++  QueryInterfaceImpl(REFIID riid, void **ppvObject) {
+     if (ppvObject == nullptr)
+       return FAIL(E_POINTER);
+ 
+@@ -1092,6 +1100,22 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   CheckFeatureSupport(D3D12_FEATURE Feature, void *pFeatureData, UINT DataSize) {
++    // MGT: depth tells a program's own call (0) from the ones Mullion makes to itself while it answers one; only a
++    // program's own calls are logged
++    static thread_local int depth = 0;
++    if (!call_log::on() || depth)
++      return CheckFeatureSupportImpl(Feature, pFeatureData, DataSize);
++    std::string in = call_log::hex(pFeatureData, DataSize);
++    depth++;
++    HRESULT hr = CheckFeatureSupportImpl(Feature, pFeatureData, DataSize);
++    depth--;
++    CALL_LOG("ID3D12Device::CheckFeatureSupport feature=", UINT(Feature), " size=", DataSize, " in=", in, " -> ",
++             call_log::num(uint32_t(hr)), " out=", call_log::hex(pFeatureData, DataSize));
++    return hr;
++  }
++
++  HRESULT
++  CheckFeatureSupportImpl(D3D12_FEATURE Feature, void *pFeatureData, UINT DataSize) {
+     auto metal = GetMTLDevice();
+     switch (UINT(Feature)) {
+     case D3D12_FEATURE_ARCHITECTURE: {
+@@ -2086,6 +2110,21 @@ public:
+   HRESULT STDMETHODCALLTYPE
+   CreateSharedHandle(
+       ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle
++  ) {
++    HRESULT hr = CreateSharedHandleImpl(object, attributes, access, name, handle);
++    if (call_log::on()) {
++      Com<ID3D12Fence> fence;
++      bool is_fence = object && SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&fence)));
++      CALL_LOG("ID3D12Device::CreateSharedHandle object=", object ? (is_fence ? "fence" : "not a fence") : "null",
++               " access=", call_log::num(access), " name=", name ? str::fromws(name) : std::string("(none)"), " -> ",
++               call_log::num(uint32_t(hr)));
++    }
++    return hr;
++  }
++
++  HRESULT
++  CreateSharedHandleImpl(
++      ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle
+   ) {
+     InitReturnPtr(handle);
+     Com<ID3D12Fence> fence;
+@@ -2107,6 +2146,14 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   OpenSharedHandle(HANDLE handle, REFIID riid, void **object) {
++    HRESULT hr = OpenSharedHandleImpl(handle, riid, object);
++    CALL_LOG("ID3D12Device::OpenSharedHandle handle=", call_log::num(uint64_t(handle)), " riid=", str::format(riid),
++             " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT
++  OpenSharedHandleImpl(HANDLE handle, REFIID riid, void **object) {
+     InitReturnPtr(object);
+     // a shared texture's handle is its share's object; anything else is tried as a fence's
+     HRESULT texture = OpenSharedTexture(this, handle, riid, object);
+@@ -2119,6 +2166,14 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   OpenSharedHandleByName(const WCHAR *name, DWORD access, HANDLE *handle) {
++    HRESULT hr = OpenSharedHandleByNameImpl(name, access, handle);
++    CALL_LOG("ID3D12Device::OpenSharedHandleByName name=", name ? str::fromws(name) : std::string("(none)"),
++             " access=", call_log::num(access), " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT
++  OpenSharedHandleByNameImpl(const WCHAR *name, DWORD access, HANDLE *handle) {
+     InitReturnPtr(handle);
+     // "Currently the only value this parameter accepts is GENERIC_ALL" (OpenSharedHandleByName, Access)
+     return name && handle && access == GENERIC_ALL ? openHandleByName(name, access, handle) : E_INVALIDARG;
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index a6a26db177a0e89f7683450caafe602cebdb96c6..4ce55e2faa3fe65049bc2113538d89b93191bb14 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -1,4 +1,5 @@
+ #include <atomic>
++#include "log/call_log.hpp"
+ #include "mullion_memory.hpp"
+ #include <algorithm>
+ #include <bit>
+@@ -135,6 +136,12 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
+                                            void **ppvObject) final {
++    HRESULT hr = QueryInterfaceImpl(riid, ppvObject);
++    CALL_LOG("IDXGIAdapter::QueryInterface riid=", str::format(riid), " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT QueryInterfaceImpl(REFIID riid, void **ppvObject) {
+     if (ppvObject == nullptr)
+       return FAIL(E_POINTER);
+ 
+@@ -196,6 +203,14 @@ public:
+       return FAIL(E_INVALIDARG);
+ 
+     *pDesc = desc_;
++    CALL_LOG("IDXGIAdapter::GetDesc vendor=", call_log::num(desc_.VendorId), " device=", call_log::num(desc_.DeviceId),
++             " subsys=", call_log::num(desc_.SubSysId), " revision=", call_log::num(desc_.Revision),
++             " dedicated_video=", call_log::num(desc_.DedicatedVideoMemory),
++             " dedicated_system=", call_log::num(desc_.DedicatedSystemMemory),
++             " shared_system=", call_log::num(desc_.SharedSystemMemory), " luid=",
++             call_log::hex(&desc_.AdapterLuid, sizeof(desc_.AdapterLuid)), " flags=", call_log::num(desc_.Flags),
++             " graphics_preemption=", UINT(desc_.GraphicsPreemptionGranularity), " compute_preemption=",
++             UINT(desc_.ComputePreemptionGranularity), " description=", str::fromws(desc_.Description));
+     return S_OK;
+   }
+ 
+@@ -215,6 +230,14 @@ public:
+   }
+   HRESULT STDMETHODCALLTYPE
+   CheckInterfaceSupport(const GUID &guid, LARGE_INTEGER *umd_version) final {
++    HRESULT hr = CheckInterfaceSupportImpl(guid, umd_version);
++    CALL_LOG("IDXGIAdapter::CheckInterfaceSupport guid=", str::format(guid), " -> ", call_log::num(uint32_t(hr)),
++             " version=", umd_version && SUCCEEDED(hr) ? call_log::num(uint64_t(umd_version->QuadPart)) : "-");
++    return hr;
++  }
++
++  HRESULT
++  CheckInterfaceSupportImpl(const GUID &guid, LARGE_INTEGER *umd_version) {
+     HRESULT hr = DXGI_ERROR_UNSUPPORTED;
+ 
+     if (guid == __uuidof(IDXGIDevice) || guid == __uuidof(ID3D10Device) ||
+@@ -254,6 +277,18 @@ public:
+   HRESULT STDMETHODCALLTYPE QueryVideoMemoryInfo(
+       UINT NodeIndex, DXGI_MEMORY_SEGMENT_GROUP MemorySegmentGroup,
+       DXGI_QUERY_VIDEO_MEMORY_INFO *pVideoMemoryInfo) override {
++    HRESULT hr = QueryVideoMemoryInfoImpl(NodeIndex, MemorySegmentGroup, pVideoMemoryInfo);
++    CALL_LOG("IDXGIAdapter::QueryVideoMemoryInfo node=", NodeIndex, " group=", UINT(MemorySegmentGroup), " -> ",
++             call_log::num(uint32_t(hr)), pVideoMemoryInfo && SUCCEEDED(hr)
++                 ? str::format(" budget=", call_log::num(pVideoMemoryInfo->Budget), " usage=",
++                               call_log::num(pVideoMemoryInfo->CurrentUsage))
++                 : std::string());
++    return hr;
++  }
++
++  HRESULT QueryVideoMemoryInfoImpl(
++      UINT NodeIndex, DXGI_MEMORY_SEGMENT_GROUP MemorySegmentGroup,
++      DXGI_QUERY_VIDEO_MEMORY_INFO *pVideoMemoryInfo) {
+     if (NodeIndex > 0 || !pVideoMemoryInfo)
+       return FAIL(E_INVALIDARG);
+ 
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+index de1b0b13a93cc2562b7a4be25d50f9a74baea5c9..af1d0843a2c2e1a0bf72832aad96c1c04f40869b 100644
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -1,4 +1,5 @@
+ #include "com/com_pointer.hpp"
++#include "log/call_log.hpp"
+ #include "config/config.hpp"
+ #include "dxgi_interfaces.h"
+ #include "dxgi_object.hpp"
+@@ -185,6 +186,12 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
+                                            void **ppvObject) final {
++    HRESULT hr = QueryInterfaceImpl(riid, ppvObject);
++    CALL_LOG("IDXGIFactory::QueryInterface riid=", str::format(riid), " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT QueryInterfaceImpl(REFIID riid, void **ppvObject) {
+     if (ppvObject == nullptr)
+       return FAIL(E_POINTER);
+ 
+@@ -410,6 +417,12 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE EnumAdapters1(UINT Adapter,
+                                           IDXGIAdapter1 **ppAdapter) final {
++    HRESULT hr = EnumAdapters1Impl(Adapter, ppAdapter);
++    CALL_LOG("IDXGIFactory::EnumAdapters index=", Adapter, " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT EnumAdapters1Impl(UINT Adapter, IDXGIAdapter1 **ppAdapter) {
+     InitReturnPtr(ppAdapter);
+ 
+     if (ppAdapter == nullptr)
+@@ -512,6 +525,13 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID luid, REFIID riid,
+                                               void **ppAdapter) override {
++    HRESULT hr = EnumAdapterByLuidImpl(luid, riid, ppAdapter);
++    CALL_LOG("IDXGIFactory::EnumAdapterByLuid luid=", call_log::hex(&luid, sizeof(luid)), " riid=", str::format(riid),
++             " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT EnumAdapterByLuidImpl(LUID luid, REFIID riid, void **ppAdapter) {
+     InitReturnPtr(ppAdapter);
+     if (!ppAdapter)
+       return FAIL(DXGI_ERROR_INVALID_CALL);
+@@ -557,6 +577,15 @@ public:
+   HRESULT STDMETHODCALLTYPE
+   EnumAdapterByGpuPreference(UINT Adapter, DXGI_GPU_PREFERENCE GpuPreference,
+                              REFIID riid, void **ppvAdapter) override {
++    HRESULT hr = EnumAdapterByGpuPreferenceImpl(Adapter, GpuPreference, riid, ppvAdapter);
++    CALL_LOG("IDXGIFactory::EnumAdapterByGpuPreference index=", Adapter, " preference=", UINT(GpuPreference),
++             " riid=", str::format(riid), " -> ", call_log::num(uint32_t(hr)));
++    return hr;
++  }
++
++  HRESULT
++  EnumAdapterByGpuPreferenceImpl(UINT Adapter, DXGI_GPU_PREFERENCE GpuPreference,
++                                 REFIID riid, void **ppvAdapter) {
+     InitReturnPtr(ppvAdapter);
+     if (!ppvAdapter)
+       return DXGI_ERROR_INVALID_CALL;
+@@ -662,6 +691,8 @@ static HRESULT CreateFactory(UINT Flags, bool Extended, REFIID riid, void **ppFa
+     MTLDXGIFactory* factory = new MTLDXGIFactory(Flags, Extended);
+     HRESULT hr = factory->QueryInterface(riid, ppFactory);
+     factory->Release();
++    CALL_LOG("CreateDXGIFactory flags=", call_log::num(Flags), " riid=", str::format(riid), " -> ",
++             call_log::num(uint32_t(hr)));
+ 
+     if (FAILED(hr))
+       return hr;
+diff --git a/src/util/log/call_log.hpp b/src/util/log/call_log.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b7cc6583671a9971fd8d455167fb2407e7218ee
+--- /dev/null
++++ b/src/util/log/call_log.hpp
+@@ -0,0 +1,78 @@
++#pragma once
++// MGT: a call log for troubleshooting and for comparing two graphics layers on one program. With MGT_CALL_LOG_DIR set
++// (a Windows path), each call that asks what the device or the adapter is and can do is appended with its answer to
++// <MGT_CALL_LOG_DIR>\<program>_calls.log, one "call:" line each, in the same format as MGT-Proton's (mgt-wine
++// patches/mgt-proton/{vkd3d-proton,dxvk}), so two layers' logs of one program can be put side by side. The first 400
++// calls of each place are written. Without the variable: one cached check a call, nothing formatted, no file.
++#include "util_string.hpp"
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <windows.h>
++
++namespace mullion::call_log {
++
++inline bool
++on() {
++  static const bool enabled = [] {
++    char dir[8];
++    return GetEnvironmentVariableA("MGT_CALL_LOG_DIR", dir, sizeof(dir)) > 0;
++  }();
++  return enabled;
++}
++
++inline void
++write(const std::string &text) {
++  char dir[MAX_PATH], exe[MAX_PATH], path[2 * MAX_PATH + 16];
++  if (!GetEnvironmentVariableA("MGT_CALL_LOG_DIR", dir, sizeof(dir)))
++    return;
++  if (!GetModuleFileNameA(nullptr, exe, sizeof(exe)))
++    strcpy(exe, "program");
++  char *name = strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe;
++  if (char *dot = strrchr(name, '.'))
++    *dot = 0;
++  snprintf(path, sizeof(path), "%s\\%s_calls.log", dir, name);
++  std::string line = "call: " + text + "\n";
++  HANDLE file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
++  if (file == INVALID_HANDLE_VALUE)
++    return;
++  DWORD written;
++  WriteFile(file, line.data(), DWORD(line.size()), &written, nullptr);
++  CloseHandle(file);
++}
++
++inline std::string
++hex(const void *data, size_t size, size_t max = 256) {
++  if (!data)
++    return "(null)";
++  static const char digits[] = "0123456789abcdef";
++  std::string text;
++  auto *bytes = static_cast<const unsigned char *>(data);
++  for (size_t i = 0; i < size && i < max; i++) {
++    text += digits[bytes[i] >> 4];
++    text += digits[bytes[i] & 15];
++  }
++  if (size > max)
++    text += "...";
++  return text;
++}
++
++inline std::string
++num(uint64_t value) {
++  char text[24];
++  snprintf(text, sizeof(text), "0x%llx", (unsigned long long)value);
++  return text;
++}
++
++} // namespace mullion::call_log
++
++#define CALL_LOG(...)                                                                                              \
++  do {                                                                                                             \
++    if (mullion::call_log::on()) {                                                                                 \
++      static std::atomic<uint32_t> call_log_count{0};                                                              \
++      if (call_log_count.fetch_add(1, std::memory_order_relaxed) < 400)                                            \
++        mullion::call_log::write(mullion::str::format(__VA_ARGS__));                                              \
++    }                                                                                                              \
++  } while (0)

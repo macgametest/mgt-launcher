@@ -1,0 +1,45 @@
+{
+  "id": "wolfensteinyoungblood",
+  "name": "Wolfenstein: Youngblood",
+  "order": 3,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9PHFTS44F99K"
+    }
+  ],
+  "exeNames": [
+    "Youngblood_x64vk.exe"
+  ],
+  "folderNames": [
+    "Wolfenstein Youngblood"
+  ],
+  "defaultDriver": "kiln",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "saveHints": [
+    "Saved Games/MachineGames/Wolfenstein Youngblood"
+  ],
+  "status": "tested",
+  "note": "Runs directly from Vulkan to Metal on MGT Kiln, with DLSS and ray tracing (ray tracing needs an M3 or later). Online features are not available.",
+  "shortNote": "MGT Kiln, with DLSS and ray tracing (M3 or later). No online features.",
+  "checkedByDefault": false,
+  "argPresets": [
+    {
+      "title": "Skip intro",
+      "args": "+com_skipBootSequence 1"
+    }
+  ],
+  "extras": [],
+  "testedResults": [
+    {
+      "backend": "kiln",
+      "result": "Tested"
+    }
+  ],
+  "releaseGraphics": [
+    "kiln"
+  ],
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true
+}

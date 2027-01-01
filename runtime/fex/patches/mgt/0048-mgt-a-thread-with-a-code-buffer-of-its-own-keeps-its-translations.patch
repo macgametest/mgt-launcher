@@ -1,0 +1,280 @@
+Subject: mgt: a thread with a code buffer of its own keeps its translations
+
+A thread whose debug breakpoints are armed (a copy protection's main thread) or whose code is written again and again
+has a code buffer of its own, and lost its translations in three ways: none was kept for code whose bytes come back while
+breakpoints are armed, a failed byte check deleted the unit instead of keeping it aside, and every change of the
+breakpoints threw all of them away. Each made the same code be translated again, into new space, until the buffer was
+full (Microsoft Flight Simulator 2020: 75,000 failed checks and 1,126 breakpoint changes in five minutes).
+
+Now a unit that fails its check is kept aside, as after a write fault, and comes back once its bytes are the same again
+(they are compared first); an instruction breakpoint that is set or taken away removes only the units that hold its
+address. A data breakpoint still clears everything. MGT_FEX_KEEP=0 gives the old behaviour.
+
+With MGT_FEX_DIAG the counters line also tells how much was translated again, the size of what was written, how often a
+buffer was full, and what was kept.
+---
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 11003e1459..20074b42f8 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -300,6 +300,16 @@ bool ContextImpl::RestoreStringOpProgressFromHostPC(FEXCore::Core::InternalThrea
+   return true;
+ }
+ 
++// MGT: whether a thread with a code buffer of its own keeps its translations over changes of its code and its
++// breakpoints. MGT_FEX_KEEP=0: as before.
++static bool MGTKeepOwnTranslations() {
++  static const bool Value = [] {
++    const char* Text = std::getenv("MGT_FEX_KEEP");
++    return !(Text && Text[0] == '0' && Text[1] == 0);
++  }();
++  return Value;
++}
++
+ void ContextImpl::SetDebugRegisters(FEXCore::Core::InternalThreadState* Thread, const uint64_t* DR, uint64_t DR7) {
+   auto& State = Thread->CurrentFrame->State;
+   // The bits Windows keeps: local enables, LE, R/W and LEN
+@@ -322,6 +332,7 @@ void ContextImpl::SetDebugRegisters(FEXCore::Core::InternalThreadState* Thread,
+     return;
+   }
+   const bool WasActive = Thread->DebugBreakpoints.Active();
++  const auto Previous = Thread->DebugBreakpoints;
+   Thread->DebugBreakpoints = Breakpoints;
+   Thread->InterruptFaultPage.InternalData.DebugWatchHit = 0;
+ 
+@@ -331,9 +342,28 @@ void ContextImpl::SetDebugRegisters(FEXCore::Core::InternalThreadState* Thread,
+   // generation and flush every thread's cache). A thread already on a buffer of its own clears that buffer's lookup
+   // cache and keeps it: a program that arms and clears its breakpoints every few milliseconds took a new code buffer
+   // each time.
++  MGTDiag::Count(MGTDiag::Counter::BreakpointClears);
+   if (Breakpoints.Active() && !WasActive && !Thread->CPUBackend->IsPrivateCodeBuffer()) {
+     Thread->CPUBackend->SetPrivateCodeBuffer(true);
+     ClearCodeCache(Thread, true);
++  } else if (MGTKeepOwnTranslations() && Thread->CPUBackend->IsPrivateCodeBuffer() && !Previous.NumWatch && !Breakpoints.NumWatch) {
++    // MGT: instruction breakpoints only touch the units that hold their address (a unit ends before a breakpoint's
++    // instruction, and one that starts there checks it), so in a buffer of the thread's own the others stay. A data
++    // breakpoint changes how every unit is compiled (one instruction each) and still clears everything.
++    std::array<uint64_t, 8> Addresses;
++    size_t Number = 0;
++    for (const auto* Set : {&Previous, &Breakpoints}) {
++      for (uint32_t i = 0; i < Set->NumExec; ++i) {
++        Addresses[Number++] = Set->Execs[i].Address;
++      }
++    }
++    size_t Kept;
++    {
++      auto lk = Thread->LookupCache->AcquireWriteLock();
++      Kept = Thread->LookupCache->RemoveUnitsAt({Addresses.data(), Number}, lk);
++    }
++    MGTDiag::Count(MGTDiag::Counter::KeptOverChange, Kept);
++    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+   } else {
+     ClearCodeCache(Thread, false);
+   }
+@@ -1390,8 +1420,12 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   // Highball smc-retire: blocks compiled for single steps, breakpoints or an instruction limit are neither kept nor
+   // reinstated. Otherwise a block a write fault retired comes back untranslated when the guest wrote the same
+   // instruction bytes back (copy protections decrypt a function, run it and encrypt it again).
++  // MGT: with instruction breakpoints too when the thread has a code buffer of its own: no other thread runs its units,
++  // and a change of its breakpoints takes out every unit, kept ones as well, that holds one of the addresses.
++  const bool BreakpointsAllow = !Thread->DebugBreakpoints.Active() ||
++                                (MGTKeepOwnTranslations() && Thread->CPUBackend->IsPrivateCodeBuffer() && !Thread->DebugBreakpoints.NumWatch);
+   const bool Reinstatable =
+-    MaxInst == 0 && !Thread->DebugBreakpoints.Active() && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
++    MaxInst == 0 && BreakpointsAllow && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+   if (Reinstatable) {
+     if (auto HostCode = ReinstateRetired(Thread, GuestRIP)) {
+       // Highball (diagnosis v13): oncode = reinstated
+@@ -1464,6 +1498,7 @@ RecompileForSMC:
+   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+   MGTDiag::Count(MGTDiag::Counter::Translations);
++  MGTDiag::CountEntry(GuestRIP, Thread->CPUBackend->IsPrivateCodeBuffer());
+   // Highball (diagnosis): a translation of an entry point compiled before (nsame) or a first one (ndiff). The table is
+   // written racily on purpose: a lost or torn slot only miscounts one compile.
+   // v18: HbSeen = this entry point was compiled before (by any thread); its bytes are compared below (undec/emu/float)
+@@ -1542,6 +1577,7 @@ RecompileForSMC:
+   LOGMAN_THROW_A_FMT(StartAddr == GuestRIP, "StartAddr offset from GuestRIP");
+ 
+   // The core managed to compile the code.
++  MGTDiag::Count(MGTDiag::Counter::HostBytes, CompiledCode.Size);
+   if (Config.BlockJITNaming()) {
+     auto FragmentBasePtr = CompiledCode.BlockBegin;
+ 
+@@ -1792,6 +1828,14 @@ bool ContextImpl::HbRemovePrivateBlockEntries(FEXCore::Core::InternalThreadState
+   }
+   {
+     auto wl = Thread->LookupCache->Shared->AcquireWriteLock();
++    // MGT: kept for ReinstateRetired, as after a write fault: the same bytes often come back (code that is decrypted,
++    // run and encrypted again). The bytes are compared before a unit comes back.
++    if (MGTKeepOwnTranslations()) {
++      Thread->LookupCache->Shared->RetireBlock(Entry, wl);
++      if (Block != Entry) {
++        Thread->LookupCache->Shared->RetireBlock(Block, wl);
++      }
++    }
+     Thread->LookupCache->Shared->Erase(Entry, wl);
+     if (Block != Entry) {
+       Thread->LookupCache->Shared->Erase(Block, wl);
+@@ -1948,6 +1992,7 @@ uintptr_t ContextImpl::ReinstateRetired(FEXCore::Core::InternalThreadState* Thre
+       return 0;
+     }
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCBlocksReinstated, 1);
++    MGTDiag::Count(MGTDiag::Counter::Restored);
+     return R.HostCode;
+   }
+   return 0;
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 1c79767db6..33efe5a66b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -29,6 +29,7 @@ $end_info$
+ #include <FEXCore/Utils/EnumUtils.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/LongJump.h>
++#include <FEXCore/Utils/MGTDiag.h>
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/Utils/Telemetry.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+@@ -880,6 +881,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
+       // If it didn't fit then clear the buffer and try again.
+       // This has the possibility of migrating the SharedCodeBuffer. See above in `Arm64JITCore::ClearCache()`
++      MGTDiag::Count(IsPrivateCodeBuffer() ? MGTDiag::Counter::PrivateFull : MGTDiag::Counter::SharedFull);
+       CTX->ClearCodeCache(ThreadState);
+       continue;
+     }
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 5ee18cbb69..ea580dd109 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -376,6 +376,31 @@ struct GuestToHostMap {
+   }
+ 
+   void ClearCache(const LookupCacheWriteLockToken&);
++
++  // MGT: removes the units whose instruction bytes hold one of these addresses, or whose bytes aren't known, on the
++  // addresses' pages, and keeps their kept copies from coming back. Returns how many units stay.
++  size_t RemoveUnitsAt(std::span<const uint64_t> Addresses, const LookupCacheWriteLockToken& lk) {
++    for (const uint64_t Address : Addresses) {
++      PurgeRetired(Address, 1, lk);
++      auto Page = CodePages.find(Address >> 12);
++      if (Page == CodePages.end()) {
++        continue;
++      }
++      for (const uint64_t Entry : Page->second) {
++        auto It = BlockList.find(Entry);
++        if (It == BlockList.end()) {
++          continue;
++        }
++        const auto& Ranges = It->second.Ranges;
++        const bool Holds =
++          Ranges.empty() || std::any_of(Ranges.begin(), Ranges.end(), [&](const auto& R) { return Address >= R.first && Address - R.first < R.second; });
++        if (Holds) {
++          Erase(Entry, lk);
++        }
++      }
++    }
++    return BlockList.size();
++  }
+ };
+ 
+ class LookupCache {
+@@ -608,6 +633,11 @@ public:
+   void ClearCache(const LookupCacheWriteLockToken&);
+   void ClearL2Cache(const LookupCacheBaseLockToken&);
+   void ClearThreadLocalCaches(const LookupCacheWriteLockToken&);
++  // MGT: GuestToHostMap::RemoveUnitsAt, and this thread's own caches; the units that stay are found again in the map
++  size_t RemoveUnitsAt(std::span<const uint64_t> Addresses, const LookupCacheWriteLockToken& lk) {
++    ClearThreadLocalCaches(lk);
++    return Shared->RemoveUnitsAt(Addresses, lk);
++  }
+ 
+   uintptr_t GetL1Pointer() const {
+     return L1Pointer;
+diff --git a/FEXCore/include/FEXCore/Utils/MGTDiag.h b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+index 983679bc40..0395e19e22 100644
+--- a/FEXCore/include/FEXCore/Utils/MGTDiag.h
++++ b/FEXCore/include/FEXCore/Utils/MGTDiag.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
++#include <FEXCore/Utils/AllocatorHooks.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/fextl/string.h>
+ 
+@@ -106,6 +107,15 @@ enum class Counter : uint32_t {
+                        // again and ends before that address
+   CompilesLeftBehind,  // a translation started while the thread's last one never ended: its code lock given back
+   LongWriteWaits,      // a writer waited over a second for the code lock
++  Again,               // translations of an entry translated before, the store was emptied since
++  AgainSameStore,      // the same, but no store was emptied since
++  InPrivate,           // translations made by a thread with a store of its own
++  HostBytes,           // translated code written
++  PrivateFull,         // a thread's own store was full and replaced
++  SharedFull,          // the shared store was full and replaced
++  BreakpointClears,    // a thread's translations dropped because its breakpoints changed
++  Restored,            // kept translations put back because their bytes were back
++  KeptOverChange,      // translations that stayed over a change of breakpoints
+   Number
+ };
+ inline constexpr uint32_t CounterNumber = static_cast<uint32_t>(Counter::Number);
+@@ -217,18 +227,54 @@ inline void WriteCounterLine(int64_t NowMs) {
+     "counters, {:.0f} s: translated {}; thrown away after: failed check {}, write fault {}, shared-view write {}, protection change {} "
+     "(stays code) + {} (code or not changed), flush {}, dirty {}, free {}, unmap {}, file read {}; whole store dropped {}; shared views "
+     "{} ({} MB), pages watched +{}, moved to checking +{}; faults: no write {}, in FEX's own code {}, unaligned {}; during a translation: "
+-    "exceptions {}, lock given back {}, raised at the instruction {}, block ended before the address {}, left behind {}; long waits of a writer {}\n",
++    "exceptions {}, lock given back {}, raised at the instruction {}, block ended before the address {}, left behind {}; long waits of a writer {}; "
++    "translated again after a drop {}, without one {}, by threads with their own store {}, code written {} MB, own store full {}, "
++    "shared store full {}, breakpoint changes {}, restored {}, kept over a change {}\n",
+     Seconds, At(Counter::Translations), At(Counter::CheckFailed), At(Counter::WriteFaults), At(Counter::SharedWriteFaults),
+     At(Counter::ProtectKeptExec), At(Counter::ProtectExecChanged), At(Counter::Flushes), At(Counter::Dirty), At(Counter::Frees),
+     At(Counter::Unmaps), At(Counter::FileReads), At(Counter::CacheClears), SharedViewCount.load(std::memory_order_relaxed),
+     SharedViewBytes.load(std::memory_order_relaxed) >> 20, At(Counter::SharedChunksArmed), At(Counter::SharedChunksToCheck),
+     At(Counter::OtherFaults), At(Counter::FaultsInFEX), At(Counter::Unaligned), At(Counter::CompileExceptions),
+-    At(Counter::CodeLockGivenBack), At(Counter::FetchFaults), At(Counter::DecodeFaults), At(Counter::CompilesLeftBehind), At(Counter::LongWriteWaits));
++    At(Counter::CodeLockGivenBack), At(Counter::FetchFaults), At(Counter::DecodeFaults), At(Counter::CompilesLeftBehind), At(Counter::LongWriteWaits),
++    At(Counter::Again), At(Counter::AgainSameStore), At(Counter::InPrivate), At(Counter::HostBytes) >> 20, At(Counter::PrivateFull),
++    At(Counter::SharedFull), At(Counter::BreakpointClears), At(Counter::Restored), At(Counter::KeptOverChange));
+   [[maybe_unused]] auto Result = ::write(EventFD, Text.c_str(), Text.size());
+   WriteFailedEntries();
+ }
+ 
+-inline void Count(Counter Which, uint64_t N = 1) {
++// the entries translated so far and how many stores had been dropped by then (written racily on purpose: a lost
++// slot only miscounts one translation). Two entries that share a slot count each other as new.
++// The memory is taken when the first one is counted, so a program without the diagnosis has none of it.
++inline constexpr uint32_t SeenNumber = 1u << 22;
++struct SeenTable {
++  std::atomic<uint64_t> Entry[SeenNumber];
++  std::atomic<uint32_t> Store[SeenNumber];
++};
++inline SeenTable* Seen() {
++  static SeenTable* Table = static_cast<SeenTable*>(FEXCore::Allocator::VirtualAlloc(sizeof(SeenTable)));
++  return Table;
++}
++
++inline void Count(Counter Which, uint64_t N = 1);
++
++inline void CountEntry(uint64_t Entry, bool Private) {
++  if (!On()) {
++    return;
++  }
++  const size_t Index = (Entry * 0x9E3779B97F4A7C15ULL) >> 42;
++  const uint32_t Store = static_cast<uint32_t>(Counters[static_cast<uint32_t>(Counter::CacheClears)].load(std::memory_order_relaxed));
++  if (SeenTable* Table = Seen()) {
++    if (Table->Entry[Index].exchange(Entry, std::memory_order_relaxed) == Entry) {
++      Count(Table->Store[Index].load(std::memory_order_relaxed) == Store ? Counter::AgainSameStore : Counter::Again);
++    }
++    Table->Store[Index].store(Store, std::memory_order_relaxed);
++  }
++  if (Private) {
++    Count(Counter::InPrivate);
++  }
++}
++
++inline void Count(Counter Which, uint64_t N) {
+   if (!On()) {
+     return;
+   }

@@ -1,0 +1,66 @@
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 516233a..40e81b1 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -13,6 +13,7 @@
+ #include <Metal/MTL4RenderPipeline.h>
+ #include <Metal/MTLDevice.h>
+ #include <Metal/MTL4Archive.h>
++#include <objc/runtime.h>
+ #include <Metal/MTL4PipelineDataSetSerializer.h>
+ #include <Foundation/Foundation.h>
+ #include <CommonCrypto/CommonDigest.h>
+@@ -312,6 +313,43 @@
+    }
+ }
+ 
++/* The archives stay mapped files. Metal reads an archive with
++ * NSDataReadingMappedIfSafe: Foundation maps a file of an internal disk, and
++ * loads a file of an external disk into memory whole (Detroit's 13 archives:
++ * 4.7 GB, for as long as the game runs). store.pack is mapped from the same
++ * disk already, so while this thread opens an archive the request says
++ * "always". A macOS whose Metal reads them another way is not affected. */
++static _Thread_local bool store_map_archive;
++static id (*store_nsdata_init)(id, SEL, NSURL *, NSDataReadingOptions, NSError **);
++
++static id
++store_nsdata_init_mapped(id self, SEL sel, NSURL *url, NSDataReadingOptions options, NSError **error)
++{
++   if (store_map_archive && (options & NSDataReadingMappedIfSafe))
++      options = (options & ~NSDataReadingMappedIfSafe) | NSDataReadingMappedAlways;
++   return store_nsdata_init(self, sel, url, options, error);
++}
++
++static id<MTL4Archive>
++store_open_archive(id<MTLDevice> dev, NSURL *url, NSError **error)
++{
++   static dispatch_once_t once;
++   dispatch_once(&once, ^{
++      /* What +alloc gives is the object that takes the call. */
++      NSData *unset = [NSData alloc];
++      Method method = class_getInstanceMethod(object_getClass(unset), @selector(initWithContentsOfURL:options:error:));
++      if (method) {
++         store_nsdata_init = (void *)method_getImplementation(method);
++         method_setImplementation(method, (IMP)store_nsdata_init_mapped);
++      }
++      [[unset init] release];
++   });
++   store_map_archive = true;
++   id<MTL4Archive> archive = [dev newArchiveWithURL:url error:error];
++   store_map_archive = false;
++   return archive;
++}
++
+ /* Compiler */
+ mtl_compiler *
+ mtl_new_compiler(mtl_device *device)
+@@ -336,8 +374,7 @@
+                   if (![name hasSuffix:@".mtl4a"])
+                      continue;
+                   NSError *error = nil;
+-                  id<MTL4Archive> archive = [dev newArchiveWithURL:[NSURL fileURLWithPath:[folder stringByAppendingPathComponent:name]]
+-                                                             error:&error];
++                  id<MTL4Archive> archive = store_open_archive(dev, [NSURL fileURLWithPath:[folder stringByAppendingPathComponent:name]], &error);
+                   if (archive)
+                      [found addObject:archive];
+                   else if (store_stats)

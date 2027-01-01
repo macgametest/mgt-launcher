@@ -1,0 +1,103 @@
+From a5fd0c8b97adedc8f30d1e0f5359245ab9814a76 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Mon, 30 Nov 2026 20:08:05 +0300
+Subject: [PATCH 86/87] mgt: nsiproxy: network addresses and adapter GUIDs that
+ stay the same
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/nsiproxy.sys/ndis.c | 74 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 74 insertions(+)
+
+diff --git a/dlls/nsiproxy.sys/ndis.c b/dlls/nsiproxy.sys/ndis.c
+index 5dde172..f728fda 100644
+--- a/dlls/nsiproxy.sys/ndis.c
++++ b/dlls/nsiproxy.sys/ndis.c
+@@ -275,6 +275,79 @@ static WCHAR *strdupAtoW( const char *str )
+     return ret;
+ }
+ 
++/* MGT: the network adapters' addresses and GUIDs stay the same whatever the Mac does. They are made from a value of
++ * this installation and the adapter's name, so no two adapters share one. The value comes from the launcher:
++ * WINE_MGT_NETWORK_SEED ("0" for the Mac's own), or, for a service without the launcher's environment, the setup's
++ * registry. Only what Windows programs are told changes, not the Mac's adapters or what they send. */
++static BOOL mgt_get_network_seed( char *seed, unsigned int size )
++{
++    static const WCHAR keyW[] = {'\\','R','e','g','i','s','t','r','y','\\','M','a','c','h','i','n','e','\\',
++        'S','o','f','t','w','a','r','e','\\','W','i','n','e','\\','M','G','T',0};
++    static const WCHAR valueW[] = {'N','e','t','w','o','r','k','S','e','e','d',0};
++    UNICODE_STRING name = { sizeof(keyW) - sizeof(WCHAR), sizeof(keyW), (WCHAR *)keyW };
++    char buffer[offsetof( KEY_VALUE_PARTIAL_INFORMATION, Data[128] )];
++    KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buffer;
++    const char *env = getenv( "WINE_MGT_NETWORK_SEED" );
++    const WCHAR *str = (const WCHAR *)info->Data;
++    OBJECT_ATTRIBUTES attr;
++    ULONG len, i;
++    HANDLE key;
++
++    if (env && *env)
++    {
++        if (!strcmp( env, "0" ) || strlen( env ) >= size) return FALSE;
++        strcpy( seed, env );
++        return TRUE;
++    }
++
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
++    if (NtOpenKey( &key, KEY_READ, &attr )) return FALSE;
++    name.Length = sizeof(valueW) - sizeof(WCHAR);
++    name.MaximumLength = sizeof(valueW);
++    name.Buffer = (WCHAR *)valueW;
++    if (NtQueryValueKey( key, &name, KeyValuePartialInformation, info, sizeof(buffer), &len ) || info->Type != REG_SZ)
++        info->DataLength = 0;
++    NtClose( key );
++
++    for (i = 0; i < info->DataLength / sizeof(WCHAR) && i < size - 1 && str[i]; i++) seed[i] = str[i];
++    seed[i] = 0;
++    return i > 1;
++}
++
++static ULONG64 mgt_hash( ULONG64 hash, const char *str )
++{
++    do hash = (hash ^ (unsigned char)*str) * 0x100000001b3ull;
++    while (*str++);
++    /* every byte of the result depends on every character */
++    hash = (hash ^ (hash >> 33)) * 0xff51afd7ed558ccdull;
++    hash = (hash ^ (hash >> 33)) * 0xc4ceb9fe1a85ec53ull;
++    return hash ^ (hash >> 33);
++}
++
++static void mgt_stable_adapter( struct if_entry *entry )
++{
++    static const UCHAR no_address[6];
++    char seed[64];
++    ULONG64 hash;
++
++    if (!mgt_get_network_seed( seed, sizeof(seed) )) return;
++
++    hash = mgt_hash( mgt_hash( mgt_hash( 0xcbf29ce484222325ull, "guid" ), seed ), entry->if_unix_name );
++    memcpy( &entry->if_guid, &hash, sizeof(hash) );
++    hash = mgt_hash( hash, entry->if_unix_name );
++    memcpy( entry->if_guid.Data4, &hash, sizeof(hash) );
++    entry->if_guid.Data3 = (entry->if_guid.Data3 & 0x0fff) | 0x4000;
++    entry->if_guid.Data4[0] = (entry->if_guid.Data4[0] & 0x3f) | 0x80;
++
++    if (entry->if_phys_addr.Length != sizeof(no_address) ||
++        !memcmp( entry->if_phys_addr.Address, no_address, sizeof(no_address) ))
++        return;
++    hash = mgt_hash( mgt_hash( mgt_hash( 0xcbf29ce484222325ull, "address" ), seed ), entry->if_unix_name );
++    memcpy( entry->if_phys_addr.Address, &hash, sizeof(no_address) );
++    /* one adapter's address, locally administered: never one of a maker's */
++    entry->if_phys_addr.Address[0] = (entry->if_phys_addr.Address[0] & 0xfc) | 0x02;
++}
++
+ static struct if_entry *add_entry( UINT index, char *name )
+ {
+     struct if_entry *entry;
+@@ -302,6 +375,7 @@ static struct if_entry *add_entry( UINT index, char *name )
+     memset( &entry->if_guid, 0, sizeof(entry->if_guid) );
+     entry->if_guid.Data1 = index;
+     memcpy( entry->if_guid.Data4 + 2, "NetDev", 6 );
++    mgt_stable_adapter( entry );
+ 
+     list_add_tail( &if_list, &entry->entry );
+     return entry;

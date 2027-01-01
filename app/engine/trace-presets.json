@@ -1,0 +1,33 @@
+{
+  "comment": "Run with Trace presets (debug builds). Application Support/MGT Launcher/Trace Presets.json adds or replaces entries by id with the same fields. winedebug: Wine's channels for the run. dxvk: DXVK_LOG_LEVEL; env: more variables for the run. Channels that can carry sign-in data are always switched off at the end, whatever a preset says.",
+  "default": "standard",
+  "presets": [
+    {"id": "standard", "title": "Standard",
+     "help": "Start-up and crashes: DLL loads, processes, exceptions, errors; driver logs. Xbox games also get the Xbox runtime's lines.",
+     "winedebug": "+timestamp,+pid,+tid,+loaddll,+process,+seh,err+all,fixme-all", "dxvk": "info"},
+    {"id": "light", "title": "Light",
+     "help": "For a game too slow under Standard to reach its fault: DLL loads, processes and errors only.",
+     "winedebug": "+timestamp,+pid,+tid,+loaddll,+process,err+all,fixme-all", "dxvk": "warn"},
+    {"id": "graphics", "title": "Graphics",
+     "help": "Wrong pictures, device creation, shared textures: the drivers in detail, Wine's Vulkan and Direct3D warnings.",
+     "winedebug": "+timestamp,+pid,+tid,+loaddll,+process,+seh,err+all,warn+vulkan,warn+d3d,warn+dxgi,fixme-all", "dxvk": "debug"},
+    {"id": "video", "title": "Video",
+     "help": "Black or frozen videos: Media Foundation, DirectShow and the decoders.",
+     "winedebug": "+timestamp,+pid,+tid,+loaddll,+process,+seh,err+all,+mfplat,+mf,+mfmediaengine,+quartz,+winegstreamer,fixme-all", "dxvk": "info"},
+    {"id": "protection", "title": "Protection",
+     "help": "Copy protections and hooked system calls: every system call, exceptions and memory changes. Heavy.",
+     "winedebug": "+timestamp,+pid,+tid,+loaddll,+process,+seh,+syscall,+virtual,err+all,fixme-all", "dxvk": "warn"},
+    {"id": "network", "title": "Network",
+     "help": "Connection problems: sockets and network adapters (never web requests).",
+     "winedebug": "+timestamp,+pid,+tid,+loaddll,+process,+seh,err+all,+winsock,+iphlpapi,fixme-all", "dxvk": "warn"},
+    {"id": "audio", "title": "Audio",
+     "help": "Sound and microphone: audio devices, Core Audio, DirectSound, XAudio2.",
+     "winedebug": "+timestamp,+pid,+tid,+loaddll,+process,+seh,err+all,+mmdevapi,+coreaudio,+dsound,+xaudio2,fixme-all", "dxvk": "warn"},
+    {"id": "files", "title": "Files and Registry",
+     "help": "A game looking for something it cannot find: every file and registry access. Heavy.",
+     "winedebug": "+timestamp,+pid,+tid,+loaddll,+process,+seh,err+all,+file,+reg,fixme-all", "dxvk": "warn"},
+    {"id": "full", "title": "Full (very slow)",
+     "help": "Everything Wine can say. Last resort: most games become too slow to reach their fault.",
+     "winedebug": "+timestamp,+pid,+tid,+all,warn-module", "dxvk": "debug"}
+  ]
+}

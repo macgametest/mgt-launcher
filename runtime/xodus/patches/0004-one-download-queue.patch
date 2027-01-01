@@ -1,0 +1,766 @@
+Xodus (https://github.com/icex/xodus, revision 9e7ef3d), GPL-3.0 like Xodus. Applied after 0003 by MGT Launcher.
+- crates/xodus-cli: the pieces of all files of a download go through one queue, and a new request starts as soon as a
+  connection is free. Before, eight pieces were fetched, waited for and written before the next eight were asked for,
+  one file at a time. Pieces are checked, written in order and flushed before they are reported, as before.
+- The number of connections follows the measured speed: 8 at first, 16 from 25 MB/s, 4 below 5 MB/s; --parallel is the
+  limit (at most 32).
+
+diff --git a/crates/xodus-cli/src/download_plan.rs b/crates/xodus-cli/src/download_plan.rs
+index 04b49fd..85e1b02 100644
+--- a/crates/xodus-cli/src/download_plan.rs
++++ b/crates/xodus-cli/src/download_plan.rs
+@@ -17,12 +17,50 @@ use std::{
+     io,
+     ops::Range,
+     os::unix::fs::{FileExt, OpenOptionsExt},
+-    path::Path,
++    path::{Path, PathBuf},
++    sync::atomic::{AtomicUsize, Ordering},
++    time::{Duration, Instant},
+ };
+ 
+ const WINDOW: usize = 8 * 1024 * 1024;
+ const REQUEST_PAGES: usize = 512;
+ const INDEX_LIMIT: usize = 262144;
++/// Written bytes between two flushes of a staging file.
++const FLUSH: u64 = 16 * 1024 * 1024;
++/// Connections one download may use, and pieces (2 MB each) kept planned for each of them.
++pub const MAX_PARALLEL: usize = 32;
++const QUEUE_PER_CONNECTION: usize = 2;
++
++/// How many connections a download uses, from its own speed: eight at first, sixteen on a fast line, four on a slow one,
++/// where more only crowd out other programs and leave more unfinished data behind a stop. `most` is the caller's limit.
++struct Pace {
++    now: usize,
++    most: usize,
++}
++impl Pace {
++    /// A speed is judged after this much data or the long time, and never before the short time.
++    const BYTES: u64 = 64 * 1024 * 1024;
++    const SHORT: Duration = Duration::from_secs(2);
++    const LONG: Duration = Duration::from_secs(10);
++    fn new(most: usize) -> Self {
++        Self {
++            now: most.min(8),
++            most,
++        }
++    }
++    /// The number of connections after a stretch at `speed` (MB/s). Going down needs a clearly lower speed than going up.
++    fn after(&mut self, speed: f64) -> usize {
++        let wanted = match self.now {
++            0..=4 if speed < 7.0 => 4,
++            9.. if speed >= 15.0 => 16,
++            _ if speed >= 25.0 => 16,
++            _ if speed < 5.0 => 4,
++            _ => 8,
++        };
++        self.now = wanted.min(self.most);
++        self.now
++    }
++}
+ pub struct Entry {
+     pub name: String,
+     pub content: SegmentFile,
+@@ -185,43 +223,64 @@ pub async fn execute(
+     if !jobs.is_empty() {
+         download_state::begin(root).map_err(|e| e.to_string())?;
+     }
+-    for entry in jobs {
+-        let result = one_file(
+-            client,
+-            xvd,
+-            &entry,
+-            old.get(&entry.name),
+-            root,
+-            url,
+-            key,
+-            parallel.clamp(1, 8),
+-            &session,
+-            &mut advanced,
+-        )
+-        .await;
+-        if let Err(error) = result {
+-            session.finish(false);
+-            diagnostic("transfer-io", 0);
+-            return Err(error);
+-        }
++    let result = transfer(
++        client,
++        xvd,
++        &jobs,
++        old,
++        root,
++        url,
++        key,
++        parallel.clamp(1, MAX_PARALLEL),
++        &session,
++        &mut advanced,
++    )
++    .await;
++    if let Err(error) = result {
++        session.finish(false);
++        diagnostic("transfer-io", 0);
++        return Err(error);
+     }
+     session.finalizing();
+     Ok(session)
+ }
+ 
+-#[allow(clippy::too_many_arguments)]
+-async fn one_file(
+-    client: &reqwest::Client,
++/// A file being rebuilt: its staging file, and how far it is written and flushed.
++struct Open {
++    target: PathBuf,
++    temporary: PathBuf,
++    output: File,
++    length: u64,
++    written: u64,
++    unsynced: u64,
++    network: u64,
++}
++
++/// The file whose pieces are being handed out.
++struct Planning<'a> {
++    index: usize,
++    entry: &'a Entry,
++    source: Option<File>,
++    positions: HashMap<[u8; 20], u64>,
++    length: u64,
++    offset: u64,
++}
++
++/// One piece of one file, complete and checked.
++struct Piece {
++    index: usize,
++    offset: u64,
++    data: Vec<u8>,
++    network: u64,
++}
++
++fn open_entry(
+     xvd: &XvdFile,
+     entry: &Entry,
+-    old: Option<&SegmentFile>,
+     root: &Path,
+-    url: &str,
+     key: [u8; 32],
+-    parallel: usize,
+-    session: &Session,
+-    advanced: &mut impl FnMut(u64),
+-) -> Result<(), String> {
++    waiting: u64,
++) -> Result<Open, String> {
+     let content = &entry.content;
+     let target = download_state::destination(root, &entry.name).map_err(|e| e.to_string())?;
+     let (temporary, output) = download_state::partial(
+@@ -236,123 +295,245 @@ async fn one_file(
+         .map_err(|e| e.to_string())?
+         .len()
+         .min(length);
+-    let mut offset = tokio::task::block_in_place(|| {
+-        verified_prefix(&output, saved, |index, page| {
+-            xvd.accepts_installed_page(content, index, key, page)
+-        })
++    let offset = verified_prefix(&output, saved, |index, page| {
++        xvd.accepts_installed_page(content, index, key, page)
+     })
+     .map_err(|e| e.to_string())?;
+     output.set_len(offset).map_err(|e| e.to_string())?;
+     output.sync_data().map_err(|e| e.to_string())?;
+     let free = fs2::available_space(root).map_err(|e| e.to_string())?;
+-    if free < length - offset {
++    let need = (length - offset).saturating_add(waiting);
++    if free < need {
+         diagnostic("disk-space", 0);
+         return Err(format!(
+-            "Not enough free space to rebuild {}: need {} bytes, have {free}",
++            "Not enough free space to rebuild {}: need {need} bytes, have {free}",
+             entry.name,
+-            length - offset
+         ));
+     }
+-    session.advance(offset, 0, offset);
+-    advanced(offset);
+-    let source = read_only(&target).map_err(|e| e.to_string())?;
+-    let positions = old_positions(old);
+-    // A fresh file needs one full range per worker to use the requested parallelism.
+-    let window = WINDOW.max(parallel * REQUEST_PAGES * PAGE_SIZE) as u64;
+-    while offset < length {
++    Ok(Open {
++        target,
++        temporary,
++        output,
++        length,
++        written: offset,
++        unsynced: 0,
++        network: 0,
++    })
++}
++
++/// Pieces of every file go through one queue. A new request starts as soon as a connection is free, also while an
++/// earlier piece is still on its way and across the end of a file. Pieces are written in package order, so a staging
++/// file is always a verified prefix, and are flushed before they are reported.
++#[allow(clippy::too_many_arguments)]
++async fn transfer(
++    client: &reqwest::Client,
++    xvd: &XvdFile,
++    jobs: &[Entry],
++    old: &HashMap<String, SegmentFile>,
++    root: &Path,
++    url: &str,
++    key: [u8; 32],
++    parallel: usize,
++    session: &Session,
++    advanced: &mut impl FnMut(u64),
++) -> Result<(), String> {
++    let mut pace = Pace::new(parallel);
++    let connections = tokio::sync::Semaphore::new(pace.now);
++    let connections = &connections;
++    let mut stretch = (Instant::now(), 0u64);
++    // Connections to take away again: a piece that ends gives its place back only when none is owed.
++    let owed = AtomicUsize::new(0);
++    let owed = &owed;
++    let mut queue = stream::FuturesOrdered::new();
++    let mut open: HashMap<usize, Open> = HashMap::new();
++    let mut planning: Option<Planning> = None;
++    let mut next = 0usize;
++    // Bytes planned but not written yet: they still need their place on the disk.
++    let mut waiting = 0u64;
++
++    loop {
+         session.ready().await?;
+-        let end = offset.saturating_add(window).min(length);
+-        let mut data = vec![0u8; (end - offset) as usize];
+-        let valid = tokio::task::block_in_place(|| {
+-            fill_local(
+-                &mut data,
+-                offset,
+-                source.as_ref(),
+-                content,
+-                &positions,
+-                |index, page| xvd.accepts_installed_page(content, index, key, page),
+-            )
+-        });
+-        let fetched = stream::iter(gaps(&valid))
+-            .map(|range| {
+-                let start = offset + range.start as u64 * PAGE_SIZE as u64;
+-                let request_end = (offset + range.end as u64 * PAGE_SIZE as u64).min(length);
+-                let file = SegmentFile {
+-                    offset: content.offset + start,
+-                    length: (request_end - start).min(content.length - start.min(content.length)),
+-                    data_hashs: vec![],
+-                    keep_encrypted: content.keep_encrypted,
+-                };
+-                async move {
+-                    let downloaded = session
+-                        .request(|| async {
+-                            let mut bytes = vec![];
+-                            if let Some(local) = url.strip_prefix("file://") {
+-                                let mut source = tokio::fs::File::open(local)
+-                                    .await
+-                                    .map_err(|e| e.to_string())?;
+-                                xvd.extract_file(&mut source, &mut bytes, &file, key, |_, _| {})
+-                                    .await
+-                                    .map_err(|e| {
+-                                        format!(
+-                                            "{}: {e}; this container does not contain this file",
+-                                            entry.name
+-                                        )
+-                                    })?;
+-                            } else {
+-                                xvd.download_file_http(
+-                                    client,
+-                                    url,
+-                                    &mut bytes,
+-                                    &file,
+-                                    key,
+-                                    |_, _| {},
+-                                )
+-                                .await
+-                                .map_err(|e| format!("{}: {e}", entry.name))?;
+-                            }
+-                            Ok(bytes)
+-                        })
++        // A slow piece at the front must not idle the other connections: keep more pieces planned than connections.
++        while queue.len() < pace.now * QUEUE_PER_CONNECTION {
++            if planning.is_none() {
++                let Some(entry) = jobs.get(next) else { break };
++                let index = next;
++                next += 1;
++                let mut file =
++                    tokio::task::block_in_place(|| open_entry(xvd, entry, root, key, waiting))?;
++                session.advance(file.written, 0, file.written);
++                advanced(file.written);
++                if file.written == file.length {
++                    tokio::task::block_in_place(|| file.commit())?;
++                    continue;
++                }
++                let source = read_only(&file.target).map_err(|e| e.to_string())?;
++                planning = Some(Planning {
++                    index,
++                    entry,
++                    source,
++                    positions: old_positions(old.get(&entry.name)),
++                    length: file.length,
++                    offset: file.written,
++                });
++                open.insert(index, file);
++            }
++            let plan = planning.as_mut().unwrap();
++            let entry = plan.entry;
++            let content = &entry.content;
++            let (index, offset) = (plan.index, plan.offset);
++            let end = offset
++                .saturating_add((REQUEST_PAGES * PAGE_SIZE) as u64)
++                .min(plan.length);
++            let mut data = vec![0u8; (end - offset) as usize];
++            let missing = gaps(&tokio::task::block_in_place(|| {
++                fill_local(
++                    &mut data,
++                    offset,
++                    plan.source.as_ref(),
++                    content,
++                    &plan.positions,
++                    |index, page| xvd.accepts_installed_page(content, index, key, page),
++                )
++            }));
++            waiting += end - offset;
++            plan.offset = end;
++            if end == plan.length {
++                planning = None;
++            }
++            queue.push_back(async move {
++                let mut network = 0u64;
++                for range in missing {
++                    let start = offset + range.start as u64 * PAGE_SIZE as u64;
++                    let request_end = (offset + range.end as u64 * PAGE_SIZE as u64).min(end);
++                    let file = SegmentFile {
++                        offset: content.offset + start,
++                        length: (request_end - start)
++                            .min(content.length - start.min(content.length)),
++                        data_hashs: vec![],
++                        keep_encrypted: content.keep_encrypted,
++                    };
++                    let file = &file;
++                    let connection = connections.acquire().await.map_err(|e| e.to_string())?;
++                    let bytes = session
++                        .request(|| fetch(client, xvd, entry, url, key, file))
+                         .await?;
+-                    if downloaded.len() as u64 != request_end - start {
++                    if owed
++                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
++                        .is_ok()
++                    {
++                        connection.forget();
++                    } else {
++                        drop(connection);
++                    }
++                    if bytes.len() as u64 != request_end - start {
+                         return Err("Package returned an unexpected amount of output".to_string());
+                     }
+-                    Ok((range.start * PAGE_SIZE, downloaded))
++                    let at = range.start * PAGE_SIZE;
++                    data[at..at + bytes.len()].copy_from_slice(&bytes);
++                    network += bytes.len() as u64;
+                 }
+-            })
+-            .buffer_unordered(parallel)
+-            .collect::<Vec<Result<(usize, Vec<u8>), String>>>()
+-            .await;
+-        // Settle all HTTP buffers before exposing an error. No background task
+-        // retains an installation writer after this function releases it.
+-        let mut network = 0u64;
+-        for result in fetched {
+-            let (start, bytes) = result?;
+-            network += bytes.len() as u64;
+-            data[start..start + bytes.len()].copy_from_slice(&bytes);
++                Ok(Piece {
++                    index,
++                    offset,
++                    data,
++                    network,
++                })
++            });
+         }
++        let Some(piece) = queue.next().await else {
++            return Ok(());
++        };
++        let piece: Piece = piece?;
+         session.ready().await?;
+-        tokio::task::block_in_place(|| {
+-            output.write_all_at(&data, offset)?;
+-            output.sync_data()
++        waiting -= piece.data.len() as u64;
++        stretch.1 += piece.network;
++        let took = stretch.0.elapsed();
++        if took >= Pace::SHORT && (stretch.1 >= Pace::BYTES || took >= Pace::LONG) {
++            let before = pace.now;
++            let now = pace.after(stretch.1 as f64 / 1e6 / took.as_secs_f64());
++            if now > before {
++                connections.add_permits(now - before);
++            } else {
++                owed.fetch_add(before - now, Ordering::SeqCst);
++            }
++            if now != before {
++                eprintln!(
++                    "download: {now} connections after {:.0} MB/s with {before}",
++                    stretch.1 as f64 / 1e6 / took.as_secs_f64()
++                );
++            }
++            stretch = (Instant::now(), 0);
++        }
++        let file = open.get_mut(&piece.index).ok_or("A piece has no file")?;
++        if piece.offset != file.written {
++            return Err("A piece arrived out of order".into());
++        }
++        let flushed = tokio::task::block_in_place(|| {
++            file.output.write_all_at(&piece.data, piece.offset)?;
++            file.written += piece.data.len() as u64;
++            file.unsynced += piece.data.len() as u64;
++            file.network += piece.network;
++            let due = file.unsynced >= FLUSH || file.written == file.length;
++            if due {
++                file.output.sync_data()?;
++            }
++            Ok(due)
+         })
+         .map_err(|e: io::Error| e.to_string())?;
+-        let durable = data.len() as u64;
+-        session.advance(durable, network, durable - network);
+-        advanced(durable);
+-        offset = end;
++        if flushed {
++            let durable = std::mem::take(&mut file.unsynced);
++            let network = std::mem::take(&mut file.network);
++            session.advance(durable, network, durable - network);
++            advanced(durable);
++        }
++        if file.written == file.length {
++            let mut done = open.remove(&piece.index).unwrap();
++            tokio::task::block_in_place(|| done.commit())?;
++        }
++    }
++}
++
++impl Open {
++    fn commit(&mut self) -> Result<(), String> {
++        self.output.sync_all().map_err(|e| e.to_string())?;
++        fs::rename(&self.temporary, &self.target).map_err(|e| e.to_string())?;
++        for path in [&self.target, &self.temporary] {
++            File::open(path.parent().unwrap())
++                .and_then(|f| f.sync_all())
++                .map_err(|e| e.to_string())?;
++        }
++        Ok(())
+     }
+-    output.sync_all().map_err(|e| e.to_string())?;
+-    drop(output);
+-    drop(source);
+-    fs::rename(&temporary, &target).map_err(|e| e.to_string())?;
+-    File::open(target.parent().unwrap())
+-        .and_then(|f| f.sync_all())
+-        .map_err(|e| e.to_string())?;
+-    File::open(temporary.parent().unwrap())
+-        .and_then(|f| f.sync_all())
+-        .map_err(|e| e.to_string())?;
+-    Ok(())
++}
++
++async fn fetch(
++    client: &reqwest::Client,
++    xvd: &XvdFile,
++    entry: &Entry,
++    url: &str,
++    key: [u8; 32],
++    file: &SegmentFile,
++) -> Result<Vec<u8>, String> {
++    let mut bytes = Vec::with_capacity(file.length as usize + PAGE_SIZE);
++    if let Some(local) = url.strip_prefix("file://") {
++        let mut source = tokio::fs::File::open(local)
++            .await
++            .map_err(|e| e.to_string())?;
++        xvd.extract_file(&mut source, &mut bytes, file, key, |_, _| {})
++            .await
++            .map_err(|e| {
++                format!(
++                    "{}: {e}; this container does not contain this file",
++                    entry.name
++                )
++            })?;
++    } else {
++        xvd.download_file_http(client, url, &mut bytes, file, key, |_, _| {})
++            .await
++            .map_err(|e| format!("{}: {e}", entry.name))?;
++    }
++    Ok(bytes)
+ }
+ 
+ #[cfg(test)]
+@@ -380,6 +561,21 @@ mod tests {
+         );
+     }
+     #[test]
++    fn connections_follow_the_speed_without_swinging() {
++        let run = |most: usize, speeds: &[f64]| {
++            let mut pace = Pace::new(most);
++            speeds.iter().map(|s| pace.after(*s)).collect::<Vec<_>>()
++        };
++        assert_eq!(run(16, &[67.0, 90.0, 40.0, 18.0]), [16, 16, 16, 16]);
++        assert_eq!(run(16, &[12.0, 11.0, 13.0]), [8, 8, 8]);
++        assert_eq!(run(16, &[2.0, 1.9, 6.0, 9.0]), [4, 4, 4, 8]);
++        // A line that gets slower or faster on the way.
++        assert_eq!(run(16, &[60.0, 10.0, 12.0, 30.0]), [16, 8, 8, 16]);
++        assert_eq!(run(16, &[60.0, 1.0, 60.0]), [16, 4, 16]);
++        // The caller's limit always holds.
++        assert_eq!(run(3, &[60.0, 1.0]), [3, 3]);
++    }
++    #[test]
+     fn missing_ranges_are_coalesced_and_capped_without_leaving_the_window() {
+         let mut valid = vec![true; 3000];
+         valid[2] = false;
+diff --git a/crates/xodus-cli/src/download_plan_tests.rs b/crates/xodus-cli/src/download_plan_tests.rs
+index 2178b95..0c81d28 100644
+--- a/crates/xodus-cli/src/download_plan_tests.rs
++++ b/crates/xodus-cli/src/download_plan_tests.rs
+@@ -20,50 +20,65 @@ struct Server {
+ }
+ impl Server {
+     fn new(bytes: Vec<u8>, status: u16) -> Self {
++        Self::with_slow_range(bytes, status, None)
++    }
++    /// Answers each connection on its own thread; the range that starts at `slow` comes half a second late.
++    fn with_slow_range(bytes: Vec<u8>, status: u16, slow: Option<usize>) -> Self {
+         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+         let address = listener.local_addr().unwrap();
+         let ranges = Arc::new(Mutex::new(vec![]));
+         let stop = Arc::new(AtomicBool::new(false));
+         let (worker_ranges, worker_stop) = (ranges.clone(), stop.clone());
++        let bytes = Arc::new(bytes);
+         let worker = thread::spawn(move || {
+             for stream in listener.incoming() {
+                 if worker_stop.load(Ordering::SeqCst) {
+                     break;
+                 }
+-                let mut stream = stream.unwrap();
+-                stream
+-                    .set_read_timeout(Some(Duration::from_secs(2)))
+-                    .unwrap();
+-                let mut reader = BufReader::new(stream.try_clone().unwrap());
+-                let mut range = None;
+-                loop {
+-                    let mut line = String::new();
+-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+-                        break;
+-                    }
+-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+-                        if let Some((a, b)) = value.trim().split_once('-') {
+-                            range =
+-                                Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
++                let stream = stream.unwrap();
++                let (bytes, worker_ranges) = (bytes.clone(), worker_ranges.clone());
++                thread::spawn(move || {
++                    let mut stream = stream;
++                    stream
++                        .set_read_timeout(Some(Duration::from_secs(2)))
++                        .unwrap();
++                    let mut reader = BufReader::new(stream.try_clone().unwrap());
++                    let mut range = None;
++                    loop {
++                        let mut line = String::new();
++                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
++                            break;
++                        }
++                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
++                        {
++                            if let Some((a, b)) = value.trim().split_once('-') {
++                                range = Some((
++                                    a.parse::<usize>().unwrap(),
++                                    b.parse::<usize>().unwrap(),
++                                ));
++                            }
+                         }
+                     }
+-                }
+-                if status != 206 {
+-                    write!(stream,"HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").ok();
+-                    continue;
+-                }
+-                let Some((a, b)) = range else { continue };
+-                worker_ranges.lock().unwrap().push((a, b));
+-                if b >= bytes.len() {
+-                    write!(
+-                        stream,
+-                        "HTTP/1.1 416 Range\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+-                    )
+-                    .ok();
+-                    continue;
+-                }
+-                write!(stream,"HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nConnection: close\r\n\r\n",b-a+1,bytes.len()).unwrap();
+-                stream.write_all(&bytes[a..=b]).ok();
++                    if status != 206 {
++                        write!(stream,"HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").ok();
++                        return;
++                    }
++                    let Some((a, b)) = range else { return };
++                    worker_ranges.lock().unwrap().push((a, b));
++                    if b >= bytes.len() {
++                        write!(
++                            stream,
++                            "HTTP/1.1 416 Range\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
++                        )
++                        .ok();
++                        return;
++                    }
++                    write!(stream,"HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nConnection: close\r\n\r\n",b-a+1,bytes.len()).unwrap();
++                    if slow == Some(a) {
++                        thread::sleep(Duration::from_millis(500));
++                    }
++                    stream.write_all(&bytes[a..=b]).ok();
++                });
+             }
+         });
+         Self {
+@@ -126,7 +141,7 @@ fn client() -> reqwest::Client {
+ }
+ 
+ #[tokio::test(flavor = "multi_thread")]
+-async fn new_file_windows_use_the_requested_range_parallelism() {
++async fn a_new_file_is_fetched_once_in_whole_ranges() {
+     let drive_pages = 8 * REQUEST_PAGES + 1;
+     let package = msixvc::xvd::testing::package_with_drive_pages(drive_pages, |_| {});
+     let start = package.drive_page * PAGE_SIZE;
+@@ -138,7 +153,7 @@ async fn new_file_windows_use_the_requested_range_parallelism() {
+     let server = Server::new(package.bytes, 206);
+     let client = client();
+ 
+-    for (parallel, expected_windows) in [(4, &[4, 4, 1][..]), (5, &[5, 4]), (8, &[8, 1])] {
++    for parallel in [1, 4, 5, 8, 16] {
+         server.ranges.lock().unwrap().clear();
+         let root = tempfile::tempdir().unwrap();
+         let entry = Entry {
+@@ -150,8 +165,7 @@ async fn new_file_windows_use_the_requested_range_parallelism() {
+                 keep_encrypted: false,
+             },
+         };
+-        let mut previous = 0;
+-        let mut window_ranges = vec![];
++        let mut reported = 0;
+         execute(
+             &client,
+             &xvd,
+@@ -161,20 +175,15 @@ async fn new_file_windows_use_the_requested_range_parallelism() {
+             &server.url,
+             [0; 32],
+             parallel,
+-            |durable| {
+-                if durable != 0 {
+-                    let observed = server.ranges.lock().unwrap().len();
+-                    window_ranges.push(observed - previous);
+-                    previous = observed;
+-                }
+-            },
++            |durable| reported += durable,
+         )
+         .await
+         .unwrap();
+-        assert_eq!(window_ranges, expected_windows, "parallel={parallel}");
++        assert_eq!(reported, length as u64, "parallel={parallel}");
+         assert_eq!(fs::read(root.path().join("payload.dat")).unwrap(), expected);
+         let mut ranges = server.ranges.lock().unwrap();
+         ranges.sort_unstable();
++        assert_eq!(ranges.len(), 9);
+         for (i, &(first, last)) in ranges.iter().enumerate() {
+             let request_start = start + i * REQUEST_PAGES * PAGE_SIZE;
+             assert_eq!(first, request_start);
+@@ -354,3 +363,77 @@ async fn an_incremental_update_fetches_only_changed_authenticated_pages() {
+         "The other 63 pages must be authenticated and reused locally"
+     );
+ }
++
++/// Files of every size in one queue: an empty one, one shorter than a page, two that end inside a page, a large one.
++/// The first range is answered last; the later pieces must wait for it and still land in the right file and place.
++#[tokio::test(flavor = "multi_thread")]
++async fn several_files_share_one_queue_and_a_slow_first_piece_changes_nothing() {
++    let drive_pages = 6 * REQUEST_PAGES + 40;
++    let package = msixvc::xvd::testing::package_with_drive_pages(drive_pages, |pages| {
++        for (i, page) in pages.iter_mut().enumerate() {
++            page[7] ^= (i % 251) as u8;
++            page[8] ^= (i / 251) as u8;
++        }
++    });
++    let start = package.drive_page * PAGE_SIZE;
++    let xvd = XvdFile::parse_verified(&mut std::io::Cursor::new(&package.bytes))
++        .await
++        .unwrap();
++    let mut files = vec![];
++    let mut page = 0;
++    for (name, length) in [
++        ("large.dat", 3 * REQUEST_PAGES * PAGE_SIZE + 17),
++        ("empty.dat", 0),
++        ("tiny.dat", 100),
++        ("Content/sub/middle.dat", 5 * PAGE_SIZE + 1),
++        ("last.dat", 2 * REQUEST_PAGES * PAGE_SIZE),
++    ] {
++        files.push((name, start + page * PAGE_SIZE, length));
++        page += length.div_ceil(PAGE_SIZE);
++    }
++    assert!(page <= drive_pages);
++    let server = Server::with_slow_range(package.bytes.clone(), 206, Some(start));
++    for parallel in [1, 3, 16] {
++        let root = tempfile::tempdir().unwrap();
++        let jobs = files
++            .iter()
++            .map(|&(name, offset, length)| Entry {
++                name: name.into(),
++                content: SegmentFile {
++                    offset: offset as u64,
++                    length: length as u64,
++                    data_hashs: vec![],
++                    keep_encrypted: false,
++                },
++            })
++            .collect();
++        let mut reported = 0;
++        execute(
++            &client(),
++            &xvd,
++            jobs,
++            &HashMap::new(),
++            root.path(),
++            &server.url,
++            [0; 32],
++            parallel,
++            |durable| reported += durable,
++        )
++        .await
++        .unwrap();
++        for &(name, offset, length) in &files {
++            assert!(
++                fs::read(root.path().join(name)).unwrap() == package.bytes[offset..offset + length],
++                "{name}, parallel={parallel}"
++            );
++        }
++        assert_eq!(reported, files.iter().map(|f| f.2 as u64).sum::<u64>());
++        assert_eq!(
++            fs::read_dir(root.path().join(".ferestre-transfer"))
++                .unwrap()
++                .count(),
++            0,
++            "no staging file is left"
++        );
++    }
++}
+diff --git a/crates/xodus-cli/src/main.rs b/crates/xodus-cli/src/main.rs
+index 8ab7c8d..e00399c 100644
+--- a/crates/xodus-cli/src/main.rs
++++ b/crates/xodus-cli/src/main.rs
+@@ -168,7 +168,7 @@ enum SubCommand {
+         #[arg(
+             short,
+             long,
+-            help = "Concurrent download ranges (default: 8, maximum: 8)"
++            help = "Concurrent download ranges (default: 8, maximum: 32)"
+         )]
+         parallel: Option<usize>,
+         #[arg(short, long)]

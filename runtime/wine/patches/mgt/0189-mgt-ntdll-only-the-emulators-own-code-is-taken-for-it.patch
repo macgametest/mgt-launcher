@@ -1,0 +1,109 @@
+ntdll: only the emulator's own code is taken for it
+
+A thread that is in CrossArchitecture's own x64 code is not stopped there but goes on for a moment. That code was found
+as all private executable memory from the first piece to the last. When another program puts memory into a new one before
+its first moment (a store launcher's overlay), that was hundreds of GB with the program's own code in it, and a thread
+there never stopped: Assassin's Creed Mirage, started by Ubisoft Connect, hung before its window. What is there before the
+emulator starts is noted and does not count, and only one piece does.
+
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -64,6 +64,7 @@
+ 
+ static void init_xcontext_flags( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx, ULONG flags );
+ static void init_x64_stubs(void);
++static void note_code_before_emulator(void);
+ static void set_x64_capture(void);
+ 
+ /* xtajit64.dll functions */
+@@ -285,6 +286,7 @@
+     memcpy( KiUserExceptionDispatcher_orig, KiUserExceptionDispatcher_thunk, sizeof(KiUserExceptionDispatcher_orig) );
+ 
+     enter_syscall_callback();
++    if (!pGuestProtection) note_code_before_emulator();
+     if (pProcessInit) status = pProcessInit();
+     if (!status)
+     {
+@@ -1919,15 +1921,55 @@
+ /* the emulator's own x64 code, which threads pass on their way between x64 and native code. A thread stopped there is
+  * not at a place it could be sent back to with a context (it returned twice), so it is not captured there but goes on
+  * as it was. The emulator says nothing of it, but when it has just started, before any other code ran, it is the only
+- * executable x64 memory that belongs to no image. It also puts functions of its own into ntdll, where the pages behind
++ * executable x64 memory that belongs to no image, but for what another program put into this one before its first moment
++ * (a store launcher's overlay): code_before_emulator has that. It also puts functions of its own into ntdll, where the pages behind
+  * the end of a code section are unused: emulator_ntdll has those, for each code section. */
+ static ULONG64 emulator_code_start, emulator_code_end;
+ static ULONG64 emulator_ntdll[2][2];
++static ULONG64 code_before_emulator[64][2];
++static unsigned int code_before_emulator_count;
+ 
+-static void find_emulator_code( HMODULE ntdll )
++/* the next executable memory from addr on that belongs to no image */
++static BOOL next_private_code( char **addr, ULONG64 range[2] )
+ {
+     MEMORY_BASIC_INFORMATION info;
++
++    while (!NtQueryVirtualMemory( GetCurrentProcess(), *addr, MemoryBasicInformation, &info, sizeof(info), NULL ) &&
++           (char *)info.BaseAddress + info.RegionSize > *addr)
++    {
++        *addr = (char *)info.BaseAddress + info.RegionSize;
++        if (info.State != MEM_COMMIT || info.Type != MEM_PRIVATE) continue;
++        if (!(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) continue;
++        range[0] = (ULONG64)info.BaseAddress;
++        range[1] = (ULONG64)*addr;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* called right before the emulator starts */
++static void note_code_before_emulator(void)
++{
+     char *addr = (char *)0x10000;  /* the first an allocation can have */
++
++    while (code_before_emulator_count < ARRAY_SIZE(code_before_emulator) &&
++           next_private_code( &addr, code_before_emulator[code_before_emulator_count] ))
++        code_before_emulator_count++;
++}
++
++static BOOL was_before_emulator( ULONG64 addr )
++{
++    unsigned int i;
++
++    for (i = 0; i < code_before_emulator_count; i++)
++        if (addr >= code_before_emulator[i][0] && addr < code_before_emulator[i][1]) return TRUE;
++    return FALSE;
++}
++
++static void find_emulator_code( HMODULE ntdll )
++{
++    ULONG64 range[2];
++    char *addr = (char *)0x10000;
+     const IMAGE_NT_HEADERS *nt = RtlImageNtHeader( ntdll );
+     const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION( nt );
+     unsigned int i, count = 0;
+@@ -1940,15 +1982,14 @@
+         count++;
+     }
+ 
+-    while (!NtQueryVirtualMemory( GetCurrentProcess(), addr, MemoryBasicInformation, &info, sizeof(info), NULL ) &&
+-           (char *)info.BaseAddress + info.RegionSize > addr)
++    /* one piece only: a range from the first to the last would take the program's own code between them for the emulator's,
++     * and threads there would never stop */
++    while (next_private_code( &addr, range ))
+     {
+-        addr = (char *)info.BaseAddress + info.RegionSize;
+-        if (info.State != MEM_COMMIT || info.Type != MEM_PRIVATE) continue;
+-        if (!(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) continue;
+-        if (RtlIsEcCode( (ULONG_PTR)info.BaseAddress )) continue;
+-        if (!emulator_code_start) emulator_code_start = (ULONG64)info.BaseAddress;
+-        emulator_code_end = (ULONG64)addr;
++        if (was_before_emulator( range[0] ) || RtlIsEcCode( range[0] )) continue;
++        if (!emulator_code_start) emulator_code_start = range[0];
++        else if (range[0] != emulator_code_end) break;
++        emulator_code_end = range[1];
+     }
+ }
+ 

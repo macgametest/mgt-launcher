@@ -1,0 +1,253 @@
+idtech-metal: structure builds of consecutive calls share their encoders; updates are refits (MGT)
+
+Youngblood builds its animated meshes' structures one call each, every frame (VK_NV_ray_tracing: one structure a
+call); each call had a compute pass and an encoder of builds, ~33 a frame, 6-11 ms of GPU time. Builds of
+consecutive calls are now recorded into a batch: the calls' instance, check and guard passes go in one compute
+encoder, their builds in one encoder after it, encoded when anything else is recorded or the command buffer ends
+(rn_rt_flush from cmd.m's rn_enc_end; the batch is the open encoder, enc_kind RN_ENC_ACCEL). A build that depends on
+one earlier in the batch (a top level after bottom levels, a structure written again or refitted from) starts a new
+encoder on Metal 3, a barrier on Metal 4. RT_RN_RT_NOBATCH=1: an encoder per call, as before.
+Updates are Metal refits again (RT_RN_RT_NOREFIT=1: full builds; RT_RN_RT_REFIT is gone): they were off because
+refitted animated meshes showed exploded triangles, whose cause was the engine's skinning writing past its output
+range (now dropped by the shader conversion), and the guard keeps impossible vertices out of refits too.
+Measured offline on the captured Youngblood scene (rt_replay REPLAY_BUILD_TIME=1, its 45 animated structures):
+full builds 8.3 ms in an encoder each, 2.9 in one; refits 2.6 and 0.6.
+
+diff -ru a/src/render/rn_objects.h b/src/render/rn_objects.h
+--- a/src/render/rn_objects.h	2026-12-09 00:30:28
++++ b/src/render/rn_objects.h	2026-12-09 00:30:49
+@@ -76,6 +76,7 @@
+     void *dbg_tex[8]; void *dbg_depth; uint32_t dbg_draws, dbg_skipped; uint64_t dbg_ctx; uint8_t dbg_clear;
+     // the ray tracing bind point (rn_rt.m): pipeline and descriptor sets
+     void *rt_pipe; void *rt_sets[8];
++    void *rt_batch;     // structure builds recorded, not encoded yet (rn_rt.m: rn_rt_flush; enc_kind RN_ENC_ACCEL meanwhile)
+     void *at[3];        // Metal 4: its encoders' argument tables (vertex, fragment, compute; rn_mtl.m)
+ } RnCmd;
+ 
+diff -ru a/src/render/rn_rt.m b/src/render/rn_rt.m
+--- a/src/render/rn_rt.m	2026-12-09 00:30:28
++++ b/src/render/rn_rt.m	2026-12-09 00:32:01
+@@ -810,6 +810,9 @@
+         { rt_c_worst.ratio = ratio; rt_c_worst.ext = ext; rt_c_worst.va = va; rt_c_worst.tris = tris; rt_c_worst.fmt = fmt; rt_c_worst.bad = bad; }
+     pthread_mutex_unlock(&rt_c_mu);
+ }
++// the compute encoder of the build batch being recorded (rn_rt_build_begin): the instance, check and guard passes of
++// every call of the batch go in it, ahead of the batch's builds
++static __thread __unsafe_unretained id<MTLComputeCommandEncoder> rt_pre;
+ static void rt_check_builds(void *cb, uint32_t n, const VkAccelerationStructureBuildGeometryInfoKHR *bi,
+                             const VkAccelerationStructureBuildRangeInfoKHR *const *rr) {
+     if (rn_m4 || !rt_time_on()) return;
+@@ -848,11 +851,7 @@
+                            (unsigned long long)iend, (unsigned long long)(G.ib ? G.ib.length : 0));
+                 continue;
+             }
+-            if (!ce) {
+-                ce = (__bridge_transfer id<MTLComputeCommandEncoder>)rn_cb_encoder(cb, RN_ENC_COMPUTE, nil, NULL);
+-                rn_order_begin((__bridge void *)ce, RN_ENC_COMPUTE);
+-                [ce setComputePipelineState:pso];
+-            }
++            if (!ce) { ce = rt_pre; [ce setComputePipelineState:pso]; }   // (the batch's compute encoder)
+             int64_t at = cge ? rt_cap_alloc((uint64_t)G.tris * 36) : -1;
+             if (cge && at >= 0) { cge->tris = G.tris; cge->at = at; }
+             uint32_t k = rt_c_next++ % RT_C_SLOTS;
+@@ -889,7 +888,6 @@
+         free(cg);
+     };
+     if (!ce) { if (capt) keep(); else free(cg); return; }
+-    rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding];
+     [RN_OBJ(id<MTLCommandBuffer>, cb) addCompletedHandler:^(id<MTLCommandBuffer> done) {
+         (void)done;
+         if (capt) keep();
+@@ -1484,33 +1482,111 @@
+                           !G.indexed ? 0 : t->indexType == VK_INDEX_TYPE_UINT16 ? 2 : 4, G.tris, rt_guard_limit(),
+                           G.vb.storageMode == MTLStorageModeShared, rt_guard_ring.gpuAddress + off, rt_guard_count.gpuAddress,
+                           rt_guard_hits.gpuAddress};
+-            if (!ce) {
+-                ce = (__bridge_transfer id<MTLComputeCommandEncoder>)rn_cb_encoder(cb, RN_ENC_COMPUTE, nil, NULL);
+-                rn_order_begin((__bridge void *)ce, RN_ENC_COMPUTE);
+-                [ce setComputePipelineState:pso];
+-            }
++            if (!ce) { ce = rt_pre; [ce setComputePipelineState:pso]; }   // (the batch's compute encoder)
+             [ce setBytes:&p length:sizeof p atIndex:0];
+             [ce dispatchThreads:MTLSizeMake(G.tris, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+             gov[at] = (RtGov){rt_guard_ring, off};
+         }
+     }
+-    if (ce) { rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding]; }
+-    else { free(gov); free(st); return NULL; }
++    if (!ce) { free(gov); free(st); return NULL; }
+     rn_cb_done(cb, ^(double t0, double t1, NSError *err) { rt_guard_hits_read(); });
+     *start = st;
+     return gov;
+ }
+ 
++// Build batches. The game builds its animated meshes' structures one call each (VK_NV_ray_tracing has one structure
++// a call), and each call had its compute pass and its encoder of builds: ~33 encoders a frame in Youngblood. Builds of
++// consecutive calls now share them: the calls' instance, check and guard passes go in one compute encoder, their
++// builds in one encoder after it, encoded when anything else is recorded (rn_enc_end, cmd.m) or the command buffer
++// ends. Meanwhile the compute encoder is the command buffer's open encoder with enc_kind RN_ENC_ACCEL. A build that
++// depends on one earlier in the batch (a top level after bottom levels, a structure written again, a refit of one
++// written) starts a new encoder (Metal 3: the encoders are ordered, an encoder's builds may run side by side) or
++// waits at a barrier (Metal 4). On the captured Youngblood scene, its 45 animated structures: full builds 8.3 ms in an
++// encoder each, 2.9 in one; refits 2.6 and 0.6. RT_RN_RT_NOBATCH=1: an encoder per call, as before.
++typedef struct { void *from, *to, *d, *scratch; RtSlot *D, *S; bool top; } RtPend;   // (retained; D and S only compared)
++typedef struct RtBatch { RtPend *p; uint32_t n, cap; } RtBatch;
++static uint64_t batches, batch_encoders, batch_builds;
++static int rt_nobatch(void) { static int v = -1; if (v < 0) v = getenv("RT_RN_RT_NOBATCH") != NULL; return v; }
++static void rt_batch_begin(RnCmd *cmd) {
++    if (!(cmd->rt_batch && cmd->enc && cmd->enc_kind == RN_ENC_ACCEL)) {
++        rn_enc_end(cmd);
++        cmd->enc = rt_encoder(cmd->mtl, RN_ENC_COMPUTE, NULL, RT_T_INST);
++        rn_order_begin(cmd->enc, RN_ENC_COMPUTE);
++        cmd->enc_kind = RN_ENC_ACCEL;
++        cmd->rt_batch = calloc(1, sizeof(RtBatch));
++    }
++    rt_pre = RN_OBJ(id<MTLComputeCommandEncoder>, cmd->enc);
++}
++static id<MTLAccelerationStructureCommandEncoder> rt_batch_encoder(void *cb, AsEnc *e) {
++    id<MTLAccelerationStructureCommandEncoder> ae = (__bridge_transfer id<MTLAccelerationStructureCommandEncoder>)rt_encoder(cb, RN_ENC_ACCEL, NULL, RT_T_BUILD);
++    *e = (AsEnc){rn_m4 ? nil : ae, rn_m4 ? (id<MTL4ComputeCommandEncoder>)ae : nil};
++    rn_order_begin((__bridge void *)ae, RN_ENC_ACCEL);
++    return ae;
++}
++static void rt_pend_free(RtPend *P) {
++    if (P->from) RN_RELEASE(P->from);
++    RN_RELEASE(P->to); RN_RELEASE(P->d); RN_RELEASE(P->scratch);
++}
++// the batch encoded: its compute encoder ended, then its builds (cmd.m's rn_enc_end, before anything else)
++void rn_rt_flush(RnCmd *cmd) {
++    RtBatch *B = cmd->rt_batch;
++    cmd->rt_batch = NULL; rt_pre = nil;
++    if (cmd->enc) {
++        rn_order_end(cmd->enc, RN_ENC_COMPUTE);
++        [RN_OBJ(id<MTLCommandEncoder>, cmd->enc) endEncoding];
++        RN_RELEASE(cmd->enc);
++    }
++    cmd->enc_kind = RN_ENC_NONE;
++    if (!B) return;
++    @autoreleasepool {
++        void *cb = cmd->mtl;
++        AsEnc e;
++        id<MTLAccelerationStructureCommandEncoder> ae = rt_batch_encoder(cb, &e);
++        uint32_t encs = 1;
++        if (compact_step(e, cb) && e.e4) rn_enc_barrier((__bridge void *)ae, RN_ENC_ACCEL);   // (a build below may rewrite one of them)
++        RtSlot *wrote[64]; uint32_t nwrote = 0;
++        bool bottoms = false;
++        for (uint32_t i = 0; i < B->n; i++) {
++            RtPend *P = &B->p[i];
++            bool after = P->top && bottoms;
++            for (uint32_t k = 0; k < nwrote && !after; k++) after = wrote[k] == P->D || (P->from && wrote[k] == P->S);
++            if (nwrote == 64) after = true;
++            if (after) {
++                if (e.e4) rn_enc_barrier((__bridge void *)ae, RN_ENC_ACCEL);
++                else { rn_order_end((__bridge void *)ae, RN_ENC_ACCEL); [ae endEncoding]; ae = rt_batch_encoder(cb, &e); encs++; }
++                bottoms = false; nwrote = 0;
++            }
++            wrote[nwrote++] = P->D;
++            enc_build(e, P->from ? RN_OBJ(id<MTLAccelerationStructure>, P->from) : nil, RN_OBJ(id<MTLAccelerationStructure>, P->to),
++                      RN_OBJ(id, P->d), RN_OBJ(id<MTLBuffer>, P->scratch));
++            bottoms |= !P->top;
++            rt_pend_free(P);
++        }
++        rn_order_end((__bridge void *)ae, RN_ENC_ACCEL);
++        [ae endEncoding];
++        batches++; batch_encoders += encs; batch_builds += B->n;
++    }
++    free(B->p); free(B);
++}
++// a command buffer dropped with a batch open (cmd.m's cmd_drop ends the encoder)
++void rn_rt_batch_drop(RnCmd *cmd) {
++    RtBatch *B = cmd->rt_batch;
++    cmd->rt_batch = NULL; rt_pre = nil;
++    if (!B) return;
++    for (uint32_t i = 0; i < B->n; i++) rt_pend_free(&B->p[i]);
++    free(B->p); free(B);
++}
++
+ void I_vulkan_1_dll_vkCmdBuildAccelerationStructuresKHR(CPU *c) {
+     RnCmd *cmd = PTR(A0);
+     uint32_t n = (uint32_t)A1;
+     const VkAccelerationStructureBuildGeometryInfoKHR *bi = PTR(A2);
+     const VkAccelerationStructureBuildRangeInfoKHR *const *rr = PTR(A3);
+     if (!cmd || !cmd->mtl || !n) return;
+-    rn_enc_end(cmd);
++    rt_batch_begin(cmd);   // the open batch of builds, or a new one
+     void *cb = cmd->mtl;
+     @autoreleasepool {
+-    // the TLASes' instances first (a compute pass)
++    // the TLASes' instances first (in the batch's compute pass)
+     id<MTLComputeCommandEncoder> ce = nil;
+     for (uint32_t i = 0; i < n; i++) {
+         if (bi[i].type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR || !bi[i].geometryCount) continue;
+@@ -1536,8 +1612,7 @@
+         pthread_mutex_unlock(&rt_mu);
+         if (!cnt) continue;
+         if (!ce) {
+-            ce = (__bridge_transfer id<MTLComputeCommandEncoder>)rt_encoder(cb, RN_ENC_COMPUTE, NULL, RT_T_INST);
+-            rn_order_begin((__bridge void *)ce, RN_ENC_COMPUTE);
++            ce = rt_pre;
+             [ce setComputePipelineState:inst_pso()];
+             uint64_t empty = empty_blas(); rt_empty_rid = empty;
+             rn_bind_buffer((__bridge void *)ce, NULL, RN_COMP, inst_stat(), 0, 5);
+@@ -1559,21 +1634,17 @@
+         rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, dbg, 16, 9);
+         [ce dispatchThreads:MTLSizeMake(cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+     }
+-    if (ce) { rn_order_end((__bridge void *)ce, RN_ENC_COMPUTE); [ce endEncoding]; }
+     rt_check_builds(cb, n, bi, rr);   // (RT_RN_RT_TIME=1: what the bottom-level builds below read)
+     uint32_t *gstart = NULL; RtGov *gov = rt_guard_builds(cb, n, bi, rr, &gstart);   // (what they read instead)
+ 
+-    // then every build, in one encoder
+-    id<MTLAccelerationStructureCommandEncoder> ae = (__bridge_transfer id<MTLAccelerationStructureCommandEncoder>)rt_encoder(cb, RN_ENC_ACCEL, NULL, RT_T_BUILD);
+-    AsEnc e = {rn_m4 ? nil : ae, rn_m4 ? (id<MTL4ComputeCommandEncoder>)ae : nil};
+-    rn_order_begin((__bridge void *)ae, RN_ENC_ACCEL);
+-    if (compact_step(e, cb) && e.e4) rn_enc_barrier((__bridge void *)ae, RN_ENC_ACCEL);   // (a build below may rewrite one of them)
+-    // Updates are full builds unless RT_RN_RT_REFIT is set: refitted structures of the animated meshes came out with
+-    // exploded triangles (the player's body as dark shards across every reflection), full builds of the same inputs
+-    // do not. (Metal's refit itself is sound: the fault is in what the engine's update sequence means for it here.)
+-    static int norefit = -1; if (norefit < 0) norefit = getenv("RT_RN_RT_REFIT") == NULL;
+-    RtSlot *wrote[64]; uint32_t nwrote = 0;
+-    bool bottoms = false;   // Metal 4: a TLAS after BLAS builds in this encoder waits for them (a barrier)
++    // then every build, into the batch (encoded when it ends: rt_batch_flush)
++    RtBatch *B = cmd->rt_batch;
++    // An update is a Metal refit (RT_RN_RT_NOREFIT=1: a full build). Refits were off: refitted animated meshes came
++    // out with exploded triangles (the player's body as dark shards across every reflection). The cause was the
++    // engine's skinning writing vertices past its output range into the next mesh's (Wolfenstein: Youngblood), which
++    // the driver's shader conversion now drops as Windows drivers do; the guard keeps impossible vertices out of
++    // refits too. Full builds of every animated mesh every frame cost about 14 times as much GPU time.
++    static int norefit = -1; if (norefit < 0) norefit = getenv("RT_RN_RT_NOREFIT") != NULL;
+     for (uint32_t i = 0; i < n; i++) {
+         RnAccel *dh = (RnAccel *)(uintptr_t)bi[i].dstAccelerationStructure, *sh = (RnAccel *)(uintptr_t)bi[i].srcAccelerationStructure;
+         if (!dh || !dh->slot) continue;
+@@ -1619,26 +1690,18 @@
+         if (from) refits++; else { builds++; tlas_builds += top; }
+         pthread_mutex_unlock(&rt_mu);
+         rn_resident_commit();
+-        // Metal 4 runs an encoder's builds side by side: one that reads (a refit's source) or rewrites a structure
+-        // written earlier in this encoder waits for that
+-        bool after = top && bottoms;
+-        for (uint32_t k = 0; k < nwrote && !after; k++) after = wrote[k] == D || (from && wrote[k] == S);
+-        if (nwrote == 64) after = true;
+-        if (e.e4 && after) { rn_enc_barrier((__bridge void *)ae, RN_ENC_ACCEL); bottoms = false; nwrote = 0; }
+-        // (Metal 3 runs an encoder's builds in order: nothing to wait for, so nothing to remember. Remembering them
+-        // anyway ran off the end of wrote[] at the 65th build of a call: the stack check ended the process.)
+-        if (e.e4) wrote[nwrote++] = D;
+-        enc_build(e, from, to, d, scratch);
+-        bottoms |= !top;
++        if (B->n == B->cap) { B->cap = B->cap ? B->cap * 2 : 64; B->p = realloc(B->p, B->cap * sizeof *B->p); }
++        B->p[B->n++] = (RtPend){from ? RN_RETAIN(from) : NULL, RN_RETAIN(to), RN_RETAIN(d), RN_RETAIN(scratch), D, S, top};
+     }
+-    rn_order_end((__bridge void *)ae, RN_ENC_ACCEL);
+-    [ae endEncoding];
+     free(gov); free(gstart);
+     }
++    if (rt_nobatch()) rn_enc_end(cmd);   // RT_RN_RT_NOBATCH=1: each call's builds in encoders of their own
+     static uint64_t last;
+     if (builds + refits - last >= 20000 || (!last && builds)) {
+         last = builds + refits;
+         uint32_t *sv = inst_stat().contents;
++        RN_LOG("rt: batches of builds: %llu, %.1f builds and %.1f encoders each\n", (unsigned long long)batches,
++               batches ? (double)batch_builds / batches : 0, batches ? (double)batch_encoders / batches : 0);
+         RN_LOG("rt: %llu builds (%llu TLAS), %llu refits; %u addresses hold a structure (%.1f MB, scratch %.1f MB, %llu regrown; %llu compacted, %.1f MB saved); instances since: %u resolved, %u of no structure\n",
+                (unsigned long long)builds, (unsigned long long)tlas_builds, (unsigned long long)refits, nslot, as_bytes / 1048576.0, scratch_bytes / 1048576.0,
+                (unsigned long long)regrown, (unsigned long long)compacted, compact_saved / 1048576.0, sv[0], sv[1]);

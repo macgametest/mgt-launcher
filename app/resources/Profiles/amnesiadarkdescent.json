@@ -1,0 +1,38 @@
+{
+  "id": "amnesiadarkdescent",
+  "name": "Amnesia: The Dark Descent",
+  "order": 30,
+  "stores": [
+    {
+      "store": "epic",
+      "id": "ece4c58603d04bcb97454be9a7492fa6",
+      "namespace": "917551a8060244469eb4e6ab8a99cf24"
+    }
+  ],
+  "exeNames": [
+    "Launcher.exe",
+    "Amnesia.exe"
+  ],
+  "programs": [{"name": "Amnesia.exe", "role": "game"}, {"name": "Launcher.exe", "role": "starter"}],
+  "defaultDriver": "winemetalgl",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "status": "tested",
+  "checkedByDefault": false,
+  "displayModeNote": "Set the screen mode and resolution in the game's own options.",
+  "saveHints": [
+    "Documents/Amnesia"
+  ],
+  "note": "OpenGL game; runs on WineMetalGL. Epic starts Launcher.exe; Amnesia.exe starts the game directly.",
+  "folderNames": [
+    "AmnesiaTheDarkDescent"
+  ],
+  "shortNote": "OpenGL; WineMetalGL only.",
+  "testedResults": [
+    {
+      "backend": "wined3d",
+      "result": "Tested"
+    }
+  ]
+}

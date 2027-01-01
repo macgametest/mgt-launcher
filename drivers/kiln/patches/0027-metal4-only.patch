@@ -1,0 +1,450 @@
+kiln: Metal 4 only (MGT)
+
+The renderer takes Metal 4 on every GPU that has it (a GPU without it gets no device: icd.m); argument tables for
+the object and mesh stages; the command allocator pool kept to 64; Metal 4 render passes carry layers and the
+occlusion buffer; counters for the driver's memory line (allocators, command buffers, deferred releases, the
+residency set, sparse page heaps); the ray tracing guard on Metal 4 too; large objects (a sparse buffer's backing) released once the command buffers before them ran, not two seconds later; the residency set's changed flag read atomically; deferred releases wait for every command buffer made, except one unsubmitted for more than 5 s (RT_RN_DEFER_CAP_MS; RT_RN_DEFER_LIVE=1: no limit; RT_RN_DEFER_SUBMITTED=1: submitted ones only), a log of the oldest unsubmitted one and of residency commits.
+Hooks for Kiln's GPU hang watch (a command buffer made, given an encoder, committed, run, dropped; a pointer kept with it).
+
+diff -ruN a/src/render/rn_device.m b/src/render/rn_device.m
+--- a/src/render/rn_device.m	2026-12-21 16:13:20
++++ b/src/render/rn_device.m	2026-12-21 17:33:08
+@@ -21,7 +21,7 @@
+     rn_gpu.mtl = RN_RETAIN(d);
+     snprintf(rn_gpu.name, sizeof rn_gpu.name, "%s", d.name.UTF8String);
+     rn_gpu.working_set = d.recommendedMaxWorkingSetSize;
+-    rn_m4 = false;   // idtech-metal: Metal 3 (its command recording is written for Metal 3 only)
++    rn_m4 = [d supportsFamily:MTLGPUFamilyMetal4];   // Metal 4 only (a GPU without it is not offered: icd.m)
+     RN_LOG("Metal device %s, working set %.1f GiB, BC %d; ray tracing %s, sampler LOD bias %s\n", rn_gpu.name, rn_gpu.working_set / 1073741824.0,
+            d.supportsBCTextureCompression, rn_rt_enabled() ? "offered" : "not in this driver yet", rn_lod_bias() ? "on" : "off (needs an M5 or later and macOS 26)");
+ }
+@@ -493,6 +493,9 @@
+ // shader can reach any of them through an argument buffer (the engine's bindless texture table has tens of thousands)
+ // without a useResource per draw. Changes are committed once per command buffer opened (rn_resident_commit).
+ static id<MTLResidencySet> resident;
++static uint64_t resident_commit_ns, resident_commits;   // The memory line
++void rn_resident_commit_stats(uint64_t out[2]) { out[0] = resident_commits; out[1] = resident_commit_ns; }
++void rn_resident_stats(uint64_t out[2]) { out[0] = resident ? resident.allocationCount : 0; out[1] = resident ? resident.allocatedSize : 0; }
+ static pthread_mutex_t resident_mu = PTHREAD_MUTEX_INITIALIZER;
+ static bool resident_dirty;
+ static void resident_init(void) {
+@@ -512,13 +515,13 @@
+     resident_init();
+     id<MTLAllocation> a = RN_OBJ(id<MTLAllocation>, allocation);
+     if (add) [resident addAllocation:a]; else [resident removeAllocation:a];
+-    resident_dirty = true;
++    __atomic_store_n(&resident_dirty, true, __ATOMIC_RELEASE);   // (seen by a commit on another thread)
+     pthread_mutex_unlock(&resident_mu);
+ }
+ void rn_resident_commit(void) {
+-    if (!resident_dirty) return;
++    if (!__atomic_load_n(&resident_dirty, __ATOMIC_ACQUIRE)) return;   // (a plain read could miss another thread's add)
+     pthread_mutex_lock(&resident_mu);
+-    if (resident_dirty) { [resident commit]; resident_dirty = false; }
++    if (resident_dirty) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); [resident commit]; resident_dirty = false; resident_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; resident_commits++; }
+     pthread_mutex_unlock(&resident_mu);
+ }
+ 
+diff -ruN a/src/render/rn_mtl.h b/src/render/rn_mtl.h
+--- a/src/render/rn_mtl.h	2026-12-21 16:13:20
++++ b/src/render/rn_mtl.h	2026-12-21 20:47:15
+@@ -26,6 +26,16 @@
+ extern void (*rn_cb_hook)(void *cb, bool committed);   // called as a command buffer is committed / dropped             // never committed: released
+ void rn_queue_signal(void *event, uint64_t value);   // once everything committed so far has run
+ void *rn_cb_mtl4(void *cb);            // the id<MTL4CommandBuffer> (Metal 4)
++// The hang watch (Metal 4; NULL: off): a command buffer was made (begun), is about to get an
++// encoder (rp: a render pass's, nil otherwise), is about to be ended and committed, has run (its feedback), was dropped.
++// rn_cb_watch: a pointer the watch keeps with the command buffer.
++extern void (*rn_cbw_made)(void *cb);
++extern void (*rn_cbw_encoder)(void *cb, int kind, MTLRenderPassDescriptor *rp);
++extern void (*rn_cbw_commit)(void *cb);
++extern void (*rn_cbw_finished)(void *cb, NSError *err);
++extern void (*rn_cbw_dropped)(void *cb);
++void **rn_cb_watch(void *cb);
++void rn_mtl_stats(uint64_t out[6]);   // Allocators and command buffers, for the memory line
+ // encoders (+1). kind: RN_ENC_*. at: three argument tables (vertex, fragment, compute) bound to the encoder on Metal 4,
+ // made on first use (NULL: the calling thread's spare set, for encoders that open and end in one place)
+ void *rn_cb_encoder(void *cb, int kind, MTLRenderPassDescriptor *rp, void **at);
+@@ -43,3 +53,9 @@
+ void rn_defer_release(void *obj);
+ // a resident allocation (+1) the GPU may still use: out of the residency set and released some frames later
+ void rn_defer_retire(void *obj);
++uint32_t rn_defer_pending(void);
++void rn_defer_retire_now(void *obj);    // A large resident object, released once the command buffers before it ran
++void rn_defer_drain(void);
++uint64_t rn_cb_oldest_unsubmitted_ms(uint32_t *count);   // The memory line        // Objects waiting in the deferred release queue
++void rn_resident_commit_stats(uint64_t out[2]);   // Commits of the residency set, ns spent
++void rn_resident_stats(uint64_t out[2]); // The residency set's allocations and bytes
+diff -ruN a/src/render/rn_mtl.m b/src/render/rn_mtl.m
+--- a/src/render/rn_mtl.m	2026-12-21 16:13:20
++++ b/src/render/rn_mtl.m	2026-12-21 20:47:30
+@@ -32,6 +32,8 @@
+     id<MTL4CommandAllocator> alloc;
+     NSMutableArray<Done> *done;
+     uint64_t serial;
++    uint64_t cseq;   // Its place in commit order (0: not committed)
++    void *watch;     // The hang watch's record of it
+ }
+ @end
+ @implementation RnCB4
+@@ -40,6 +42,10 @@
+ // allocators and command buffers come back to their pools once their work has run
+ static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
+ static NSMutableArray *free_alloc, *free_cb;
++// (After DOOM The Dark Ages Recomp, MIT: 602 command buffers alive at a level load): at most this
++// many idle allocators and command buffers are kept; the rest are released. Counted for the memory line.
++#define POOL_KEEP 64
++static _Atomic uint64_t n_alloc_made, n_alloc_dropped, n_cb_made;
+ static id pool_take(NSMutableArray *__strong *list) {
+     pthread_mutex_lock(&pool_mu);
+     id o = (*list).lastObject;
+@@ -47,11 +53,13 @@
+     pthread_mutex_unlock(&pool_mu);
+     return o;
+ }
+-static void pool_give(NSMutableArray *__strong *list, id o) {
++static bool pool_give(NSMutableArray *__strong *list, id o) {   // false: the pool is full, o is released
+     pthread_mutex_lock(&pool_mu);
+     if (!*list) *list = [NSMutableArray new];
+-    [*list addObject:o];
++    bool kept = (*list).count < POOL_KEEP;
++    if (kept) [*list addObject:o];
+     pthread_mutex_unlock(&pool_mu);
++    return kept;
+ }
+ 
+ // The command buffers that exist (recording, or committed and not finished), by creation order: a deferred release
+@@ -70,6 +78,65 @@
+     for (uint32_t i = 0; i < nlive; i++) if (live[i] == s) { live[i] = live[--nlive]; break; }
+     pthread_mutex_unlock(&live_mu);
+ }
++// The command buffers committed and not finished, by commit order. A deferred release waits for
++// those, not for the ones still recording: a Vulkan game may not submit a command buffer after destroying something it
++// recorded (it becomes invalid), so only submitted work can still use it. Waiting for every recording one let a single
++// command buffer the game recorded and never submitted hold every release after it (DOOM The Dark Ages:
++// 197,000 objects waiting, 28 GB). The 2 s minimum stays. RT_RN_DEFER_LIVE=1: the old rule (for a test).
++static uint64_t flight[1024], commit_next = 1; static uint32_t nflight;
++static uint64_t rec_t[1024], rec_s[1024]; static uint32_t nrec;   // recording or recorded, not committed: serial and time made
++static uint64_t live_oldest(uint64_t *next);
++static uint64_t flight_oldest(uint64_t *next) {
++    pthread_mutex_lock(&live_mu);
++    uint64_t m = commit_next; for (uint32_t i = 0; i < nflight; i++) if (flight[i] < m) m = flight[i];
++    if (next) *next = commit_next;
++    pthread_mutex_unlock(&live_mu);
++    return m;
++}
++// the age of the oldest command buffer made and not committed (the memory line): a long one is a game's that waits
++uint64_t rn_cb_oldest_unsubmitted_ms(uint32_t *count) {
++    uint64_t now = rn_now(), oldest = now;
++    pthread_mutex_lock(&live_mu);
++    for (uint32_t i = 0; i < nrec; i++) if (rec_t[i] < oldest) oldest = rec_t[i];
++    if (count) *count = nrec;
++    pthread_mutex_unlock(&live_mu);
++    return (now - oldest) / 1000000;
++}
++// An earlier rule (submitted work only) is right for what the game destroys, not for the rest:
++// a sparse buffer the game only unbinds (the Great Circle's 512 MB table at a level load) stays valid in a command
++// buffer it recorded and submits later, and the renderer's own replacements (grown scratch, compacted structures) may be
++// in one recording on another thread. That froze the Great Circle as such a buffer's memory went. So a release waits
++// for every command buffer made before it, recording ones too (the first rule), except one made more than 5 s ago and
++// still not submitted: the game makes about ten at its start and never submits them (the oldest 126 s
++// old at the end), and those held every release (197,000 waiting). RT_RN_DEFER_CAP_MS: that limit.
++// RT_RN_DEFER_LIVE=1: no limit. RT_RN_DEFER_SUBMITTED=1: submitted work only.
++static uint64_t defer_cap_ns(void) {
++    static uint64_t v; if (!v) { const char *e = getenv("RT_RN_DEFER_CAP_MS"); v = (e && atoll(e) > 0 ? (uint64_t)atoll(e) : 5000) * 1000000ull; }
++    return v;
++}
++static uint64_t live_oldest_capped(uint64_t *next) {
++    static int said;
++    uint64_t now = rn_now(), cap = defer_cap_ns();
++    pthread_mutex_lock(&live_mu);
++    uint64_t m = live_next;
++    for (uint32_t i = 0; i < nlive; i++) {
++        if (live[i] >= m) continue;
++        bool stale = false;
++        for (uint32_t j = 0; j < nrec; j++) if (rec_s[j] == live[i]) { stale = now - rec_t[j] > cap; break; }
++        if (!stale) m = live[i];
++        else if (!said) { said = 1; RN_LOG("deferred releases: a command buffer unsubmitted for more than %llu ms no longer holds them (RT_RN_DEFER_CAP_MS)\n", (unsigned long long)(cap / 1000000)); }
++    }
++    if (next) *next = live_next;
++    pthread_mutex_unlock(&live_mu);
++    return m;
++}
++static uint64_t release_oldest(uint64_t *next) {   // what a deferred release compares its mark with
++    static int rule = -1;
++    if (rule < 0) rule = getenv("RT_RN_DEFER_LIVE") ? 1 : getenv("RT_RN_DEFER_SUBMITTED") ? 2 : 0;
++    if (rule == 2) return flight_oldest(next);
++    if (rule == 1) return live_oldest(next);
++    return live_oldest_capped(next);
++}
+ static uint64_t live_oldest(uint64_t *next) {
+     pthread_mutex_lock(&live_mu);
+     uint64_t m = live_next; for (uint32_t i = 0; i < nlive; i++) if (live[i] < m) m = live[i];
+@@ -80,14 +147,21 @@
+ void *rn_cb_new(void) {
+     if (!rn_m4) return RN_RETAIN([q3() commandBuffer]);
+     RnCB4 *w = [RnCB4 new];
+-    w->alloc = pool_take(&free_alloc) ?: [dev() newCommandAllocator];
+-    w->cb = pool_take(&free_cb) ?: [dev() newCommandBuffer];
++    w->alloc = pool_take(&free_alloc); if (!w->alloc) { w->alloc = [dev() newCommandAllocator]; n_alloc_made++; }
++    w->cb = pool_take(&free_cb); if (!w->cb) { w->cb = [dev() newCommandBuffer]; n_cb_made++; }
+     w->done = [NSMutableArray new];
+     w->serial = live_add();
++    pthread_mutex_lock(&live_mu); if (nrec < 1024) { rec_s[nrec] = w->serial; rec_t[nrec] = rn_now(); nrec++; } pthread_mutex_unlock(&live_mu);
+     [w->cb beginCommandBufferWithAllocator:w->alloc];
+-    return RN_RETAIN(w);
++    void *r = RN_RETAIN(w);
++    if (rn_cbw_made) rn_cbw_made(r);
++    return r;
+ }
+ void *rn_cb_mtl4(void *cb) { return rn_m4 && cb ? (__bridge void *)((__bridge RnCB4 *)cb)->cb : NULL; }
++// The hang watch's hooks (hangwatch.m sets them; NULL: off)
++void (*rn_cbw_made)(void *cb), (*rn_cbw_encoder)(void *cb, int kind, MTLRenderPassDescriptor *rp), (*rn_cbw_commit)(void *cb),
++     (*rn_cbw_finished)(void *cb, NSError *err), (*rn_cbw_dropped)(void *cb);
++void **rn_cb_watch(void *cb) { return rn_m4 && cb ? &((__bridge RnCB4 *)cb)->watch : NULL; }
+ void rn_cb_done(void *cb, void (^h)(double, double, NSError *)) {
+     if (!cb) return;
+     if (!rn_m4) {
+@@ -98,10 +172,17 @@
+     }
+     [((__bridge RnCB4 *)cb)->done addObject:h];
+ }
++static void rec_remove(uint64_t serial) {   // (under live_mu)
++    for (uint32_t i = 0; i < nrec; i++) if (rec_s[i] == serial) { rec_s[i] = rec_s[--nrec]; rec_t[i] = rec_t[nrec]; break; }
++}
+ static void recycle(RnCB4 *w) {
+     live_remove(w->serial);
++    pthread_mutex_lock(&live_mu);
++    if (w->cseq) { for (uint32_t i = 0; i < nflight; i++) if (flight[i] == w->cseq) { flight[i] = flight[--nflight]; break; } }
++    else rec_remove(w->serial);   // (dropped without a commit)
++    pthread_mutex_unlock(&live_mu);
+     [w->alloc reset];
+-    pool_give(&free_alloc, w->alloc);
++    if (!pool_give(&free_alloc, w->alloc)) n_alloc_dropped++;
+     pool_give(&free_cb, w->cb);
+     w->alloc = nil; w->cb = nil;
+ }
+@@ -111,21 +192,38 @@
+     if (rn_cb_hook) rn_cb_hook(cb, true);
+     rn_resident_commit();   // what it uses that was made while it recorded
+     if (!rn_m4) { [RN_OBJ(id<MTLCommandBuffer>, cb) commit]; CFRelease(cb); return; }
++    if (rn_cbw_commit) rn_cbw_commit(cb);   // (before it is ended: the watch's last mark)
+     RnCB4 *w = (__bridge_transfer RnCB4 *)cb;
+     [w->cb endCommandBuffer];
+     MTL4CommitOptions *o = [MTL4CommitOptions new];
+     NSArray<Done> *hs = w->done;
+     [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+         for (Done h in hs) h(fb.GPUStartTime, fb.GPUEndTime, fb.error);
++        if (rn_cbw_finished) rn_cbw_finished((__bridge void *)w, fb.error);
+         recycle(w);
+     }];
+     id<MTL4CommandBuffer> one = w->cb;
++    pthread_mutex_lock(&live_mu);   // (before the commit: its feedback may come at once)
++    w->cseq = commit_next++; if (nflight < 1024) flight[nflight++] = w->cseq;
++    rec_remove(w->serial);
++    pthread_mutex_unlock(&live_mu);
+     [q4 commit:&one count:1 options:o];
+ }
++// for the memory line: allocators made, released (pool full), idle in the pool, bytes those idle ones hold; command
++// buffers made, recording or in flight now
++void rn_mtl_stats(uint64_t out[6]) {
++    pthread_mutex_lock(&pool_mu);
++    uint64_t idle = free_alloc.count, bytes = 0;
++    for (id<MTL4CommandAllocator> a in free_alloc) bytes += a.allocatedSize;
++    pthread_mutex_unlock(&pool_mu);
++    pthread_mutex_lock(&live_mu); uint64_t live_now = nlive; pthread_mutex_unlock(&live_mu);
++    out[0] = n_alloc_made; out[1] = n_alloc_dropped; out[2] = idle; out[3] = bytes; out[4] = n_cb_made; out[5] = live_now;
++}
+ void rn_cb_drop(void *cb) {
+     if (!cb) return;
+     if (rn_cb_hook) rn_cb_hook(cb, false);
+     if (!rn_m4) { CFRelease(cb); return; }
++    if (rn_cbw_dropped) rn_cbw_dropped(cb);
+     RnCB4 *w = (__bridge_transfer RnCB4 *)cb;
+     [w->cb endCommandBuffer];
+     recycle(w);
+@@ -152,7 +250,7 @@
+     if (!t) RN_LOG("Metal 4: argument table: %s\n", err.localizedDescription.UTF8String);
+     return t;
+ }
+-void **rn_spare_tables(void) { static __thread void *at[3]; return at; }
++void **rn_spare_tables(void) { static __thread void *at[5]; return at; }
+ static void *table(void **at, int stage) {   // unretained: the caller bridges it
+     if (!at[stage]) at[stage] = RN_RETAIN(new_table());
+     return at[stage];
+@@ -170,6 +268,7 @@
+         }
+     }
+     id<MTL4CommandBuffer> b = ((__bridge RnCB4 *)cb)->cb;
++    if (rn_cbw_encoder) rn_cbw_encoder(cb, kind, kind == RN_ENC_RENDER ? rp : nil);   // (before it is made)
+     if (!at) at = rn_spare_tables();
+     if (kind == RN_ENC_RENDER) {
+         MTL4RenderPassDescriptor *d = [MTL4RenderPassDescriptor new];
+@@ -178,10 +277,14 @@
+         if (rp.stencilAttachment.texture) d.stencilAttachment = rp.stencilAttachment;
+         d.renderTargetWidth = rp.renderTargetWidth; d.renderTargetHeight = rp.renderTargetHeight;
+         d.defaultRasterSampleCount = rp.defaultRasterSampleCount;
++        d.renderTargetArrayLength = rp.renderTargetArrayLength;   // Kiln: layered framebuffers
++        d.visibilityResultBuffer = rp.visibilityResultBuffer; d.visibilityResultType = rp.visibilityResultType;   // and occlusion queries
+         id<MTL4RenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:d];
+         if (!e) return NULL;
+         [e setArgumentTable:TABLE(at, RN_VERT) atStages:MTLRenderStageVertex];
+         [e setArgumentTable:TABLE(at, RN_FRAG) atStages:MTLRenderStageFragment];
++        [e setArgumentTable:TABLE(at, RN_STAGES) atStages:MTLRenderStageObject];       // Kiln: task shaders
++        [e setArgumentTable:TABLE(at, RN_STAGES + 1) atStages:MTLRenderStageMesh];     // and mesh shaders
+         return RN_RETAIN(e);
+     }
+     id<MTL4ComputeCommandEncoder> e = [b computeCommandEncoder];
+@@ -246,9 +349,11 @@
+ // idtech-metal: a hook told of every object queued and released here, under the queue's lock (the driver checks that
+ // no object is queued more times than it is retained: a release too many crashes later, when the queue empties)
+ void (*rn_defer_hook)(void *obj, bool queued, void *caller);
++void rn_defer_drain(void);
+ static void defer(void *obj, bool resident, void *caller) {
+     if (!obj) return;
+-    uint64_t now = rn_now(), next, oldest = live_oldest(&next);
++    rn_defer_drain();
++    uint64_t now = rn_now(), next, oldest = release_oldest(&next);
+     pthread_mutex_lock(&dq_mu);
+     while (dq_n && now - dq[dq_head].t > 2000000000ull && dq[dq_head].cb <= oldest) {
+         if (dq[dq_head].resident) rn_resident(dq[dq_head].obj, false);
+@@ -266,6 +371,35 @@
+     pthread_mutex_unlock(&dq_mu);
+ }
+ void rn_defer_release(void *obj) { defer(obj, false, __builtin_return_address(0)); }
++// A large object (a sparse buffer's whole backing, a buffer of 64 MB or more) is released as soon
++// as every command buffer made before it has run, not two seconds later: at a level load the Great Circle empties a
++// 512 MB sparse buffer and makes the next, and both were held at once (greload). Checked at each object queued, each
++// wait for idle and each present (Kiln's swap.m). More than 64 waiting at once: the ordinary queue.
++typedef struct { void *obj; uint64_t cb; } RnBig;
++static RnBig bigq[64]; static uint32_t nbig;
++void rn_defer_drain(void) {
++    if (!__atomic_load_n(&nbig, __ATOMIC_ACQUIRE)) return;
++    uint64_t oldest = release_oldest(NULL);
++    pthread_mutex_lock(&dq_mu);
++    for (uint32_t i = 0; i < nbig;) {
++        if (bigq[i].cb > oldest) { i++; continue; }
++        void *o = bigq[i].obj; bigq[i] = bigq[--nbig];
++        rn_resident(o, false);
++        if (rn_defer_hook) rn_defer_hook(o, false, NULL);
++        CFRelease(o);
++    }
++    pthread_mutex_unlock(&dq_mu);
++}
++void rn_defer_retire_now(void *obj) {
++    if (!obj) return;
++    uint64_t next; release_oldest(&next);
++    pthread_mutex_lock(&dq_mu);
++    bool full = nbig == 64;
++    if (!full) { if (rn_defer_hook) rn_defer_hook(obj, true, __builtin_return_address(0)); bigq[nbig] = (RnBig){obj, next}; __atomic_store_n(&nbig, nbig + 1, __ATOMIC_RELEASE); }
++    pthread_mutex_unlock(&dq_mu);
++    if (full) defer(obj, true, __builtin_return_address(0)); else rn_defer_drain();
++}
++uint32_t rn_defer_pending(void) { pthread_mutex_lock(&dq_mu); uint32_t n = dq_n + nbig; pthread_mutex_unlock(&dq_mu); return n; }
+ // a resident allocation: it stays in the residency set until it is released too (in flight work may still use it)
+ void rn_defer_retire(void *obj) { defer(obj, true, __builtin_return_address(0)); }
+ 
+@@ -282,6 +416,7 @@
+     uint64_t t0 = rn_now();
+     if (![ev waitUntilSignaledValue:v timeoutMS:5000]) RN_LOG("device wait idle: timed out\n");
+     static uint64_t total; total += rn_now() - t0;
++    rn_defer_drain();   // (Metal 4)
+     if (v <= 5 || v % 100 == 0) RN_LOG("device wait idle: %llu calls, %.1f ms waited in all\n", (unsigned long long)v, total / 1e6);
+     pthread_mutex_unlock(&mu);
+ }
+diff -ruN a/src/render/rn_objects.h b/src/render/rn_objects.h
+--- a/src/render/rn_objects.h	2026-12-21 16:13:20
++++ b/src/render/rn_objects.h	2026-12-21 16:13:20
+@@ -83,7 +83,7 @@
+     // the ray tracing bind point (rn_rt.m): pipeline and descriptor sets
+     void *rt_pipe; void *rt_sets[8];
+     void *rt_batch;     // structure builds recorded, not encoded yet (rn_rt.m: rn_rt_flush; enc_kind RN_ENC_ACCEL meanwhile)
+-    void *at[3];        // Metal 4: its encoders' argument tables (vertex, fragment, compute; rn_mtl.m)
++    void *at[5];        // Metal 4: its encoders' argument tables (vertex, fragment, compute, object, mesh; rn_mtl.m)
+ } RnCmd;
+ 
+ typedef struct RnSync {
+diff -ruN a/src/render/rn_resource.m b/src/render/rn_resource.m
+--- a/src/render/rn_resource.m	2026-12-21 16:23:57
++++ b/src/render/rn_resource.m	2026-12-21 16:32:02
+@@ -59,6 +59,7 @@
+ // Unmapped pages read 0 and cost nothing; the buffer's address is real from the start. RT_RN_SPARSE_WHOLE=1: backed
+ // whole, as on Metal 3.
+ extern _Atomic int64_t rn_mem_own_buf;
++_Atomic int64_t rn_mem_sparse_heaps, rn_mem_sparse_mapped;   // Page heaps made, pages mapped (bytes)
+ #define OWN_HEAP_PAGES 64u   // pages a heap of ours holds (4 MB)
+ typedef struct RnOwnSparse { uint8_t *mapped; uint64_t pages, nmapped; void **heaps; uint32_t nheap, heap_used; } RnOwnSparse;
+ static void own_map(RnBuffer *b, uint64_t off, uint64_t size) {   // the engine bound [off, off + size)
+@@ -80,11 +81,11 @@
+             o->heaps = realloc(o->heaps, (o->nheap + 1) * sizeof *o->heaps);
+             o->heaps[o->nheap++] = RN_RETAIN(h); o->heap_used = 0;
+             rn_resident(o->heaps[o->nheap - 1], true); rn_resident_commit();
+-            rn_mem_own_buf += (int64_t)hd.size;
++            rn_mem_own_buf += (int64_t)hd.size; rn_mem_sparse_heaps += (int64_t)hd.size;   // (the memory line)
+         }
+         MTL4UpdateSparseBufferMappingOperation op = { .mode = MTLSparseTextureMappingModeMap, .bufferRange = NSMakeRange(p, 1), .heapOffset = o->heap_used++ };
+         [q updateBufferMappings:RN_OBJ(id<MTLBuffer>, b->mtl) heap:RN_OBJ(id<MTLHeap>, o->heaps[o->nheap - 1]) operations:&op count:1];
+-        o->mapped[p] = 1; o->nmapped++;
++        o->mapped[p] = 1; o->nmapped++; rn_mem_sparse_mapped += RN_SPARSE_PAGE;
+         if (o->nmapped == 1 || o->nmapped % 64 == 0) RN_LOG("sparse: the %llu MB buffer has %.1f MB mapped\n", (unsigned long long)(b->size >> 20), o->nmapped * (double)RN_SPARSE_PAGE / 1048576.0);
+     }
+ }
+@@ -263,13 +264,14 @@
+     if (b && b->placed && b->mtl) rn_mem_placed_buf -= b->size;   // (never through b->mem: it may be freed already)
+     if (b && b->own) {   // (its pages go with it)
+         RnOwnSparse *o = b->own;
+-        for (uint32_t i = 0; i < o->nheap; i++) { rn_mem_own_buf -= (int64_t)OWN_HEAP_PAGES * RN_SPARSE_PAGE; if (rn_m4) rn_defer_retire(o->heaps[i]); else RN_RELEASE(o->heaps[i]); }
++        rn_mem_sparse_mapped -= (int64_t)o->nmapped * RN_SPARSE_PAGE;
++        for (uint32_t i = 0; i < o->nheap; i++) { rn_mem_own_buf -= (int64_t)OWN_HEAP_PAGES * RN_SPARSE_PAGE; rn_mem_sparse_heaps -= (int64_t)OWN_HEAP_PAGES * RN_SPARSE_PAGE; if (rn_m4) rn_defer_retire(o->heaps[i]); else RN_RELEASE(o->heaps[i]); }
+         free(o->heaps); free(o->mapped); free(o); b->own = NULL;
+     } else
+     if (b && !b->mem && b->mtl && !b->sparse && !b->unres) rn_mem_own_buf -= RN_OBJ(id<MTLBuffer>, b->mtl).length;
+     if (b && !b->mem && b->mtl && b->unres) { rn_bda_forget(b->mtl); if (rn_m4) rn_defer_release(b->mtl); else RN_RELEASE(b->mtl); b->mtl = NULL; }   // (never resident)
+     if (b && b->sparse) { pthread_mutex_lock(&sparse_mu); SparseMap *m = sparse_map(b->mtl); if (m) { free(m->bound); *m = (SparseMap){0}; rn_nsparse--; } pthread_mutex_unlock(&sparse_mu); }
+-    if (b) { if (!b->mem && b->mtl) { rn_bda_forget(b->mtl); if (rn_m4) rn_defer_retire(b->mtl); else { rn_resident(b->mtl, false); RN_RELEASE(b->mtl); } b->mtl = NULL; } if (b->placed) { rn_bda_forget(b->mtl); rn_defer_release(b->mtl); b->mtl = NULL; } else b->mtl = NULL; free(b); } }
++    if (b) { if (!b->mem && b->mtl) { rn_bda_forget(b->mtl); if (rn_m4 && (b->sparse || RN_OBJ(id<MTLBuffer>, b->mtl).length >= (64u << 20))) rn_defer_retire_now(b->mtl); else if (rn_m4) rn_defer_retire(b->mtl); else { rn_resident(b->mtl, false); RN_RELEASE(b->mtl); } b->mtl = NULL; } if (b->placed) { rn_bda_forget(b->mtl); rn_defer_release(b->mtl); b->mtl = NULL; } else b->mtl = NULL; free(b); } }
+ // vkGetBufferMemoryRequirements(device, buffer, VkMemoryRequirements*): any memory type; 256-byte alignment covers
+ // constant, storage and texel buffer offsets on Apple GPUs
+ void I_vulkan_1_dll_vkGetBufferMemoryRequirements(CPU *c) {
+@@ -378,7 +380,7 @@
+                         id<MTLBuffer> old_mtl = RN_OBJ(id<MTLBuffer>, b->mtl);
+                         rn_mem_own_buf -= old_mtl.length;
+                         rn_bda_forget(b->mtl);
+-                        if (rn_m4) rn_defer_retire(b->mtl); else { rn_resident(b->mtl, false); RN_RELEASE(b->mtl); }
++                        if (rn_m4) rn_defer_retire_now(b->mtl); else { rn_resident(b->mtl, false); RN_RELEASE(b->mtl); }   // (at once)
+                         b->mtl = NULL; b->unres = true;
+                         static int said; if (said++ < 40) RN_LOG("sparse(whole): the %llu MB buffer has nothing bound now: its memory released (made again at its next bind; IDM_SPARSE_KEEP=1: kept)\n", (unsigned long long)(b->size >> 20));
+                     }
+diff -ruN a/src/render/rn_rt.m b/src/render/rn_rt.m
+--- a/src/render/rn_rt.m	2026-12-21 16:27:16
++++ b/src/render/rn_rt.m	2026-12-21 16:27:28
+@@ -634,6 +634,11 @@
+             td.vertexBuffer = resolved ? range4(g.vb, g.vo) : range4(eg, 0);
+             if (g.indexed) td.indexBuffer = resolved ? range4(g.ib, g.io) : range4(eg, 0);
+             if (resolved && g.tb) { td.transformationMatrixBuffer = range4(g.tb, g.to); td.transformationMatrixLayout = MTLMatrixLayoutRowMajor; }
++            if (resolved && rt_gov && rt_gov[i].buf) {   // The guard's copy, as on Metal 3
++                td.vertexFormat = MTLAttributeFormatFloat3; td.vertexStride = 12;
++                td.vertexBuffer = MTL4BufferRangeMake(rt_gov[i].buf.gpuAddress + rt_gov[i].off, (uint64_t)g.tris * 36);
++                td.indexBuffer = MTL4BufferRangeMake(0, 0); td.indexType = MTLIndexTypeUInt32;
++            }
+             [gs addObject:td];
+         } else {
+             MTLAccelerationStructureTriangleGeometryDescriptor *td = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+@@ -1446,7 +1451,7 @@
+ static id<MTLComputePipelineState> rt_guard_pso(void) {
+     static id<MTLComputePipelineState> p; static dispatch_once_t once;
+     dispatch_once(&once, ^{
+-        if (getenv("RT_RN_RT_NOGUARD") || rn_m4) { RN_LOG("rt: guard off%s\n", rn_m4 ? " (Metal 4)" : ""); return; }
++        if (getenv("RT_RN_RT_NOGUARD")) { RN_LOG("rt: guard off\n"); return; }   // (on Metal 4 too)
+         NSError *err = nil;
+         id<MTLLibrary> lib = [dev() newLibraryWithSource:@(RT_GUARD_SRC) options:nil error:&err];
+         id<MTLFunction> f = [lib newFunctionWithName:@"rt_guard"];
+@@ -1494,7 +1499,7 @@
+                           G.vb.storageMode == MTLStorageModeShared, rt_guard_ring.gpuAddress + off, rt_guard_count.gpuAddress,
+                           rt_guard_hits.gpuAddress};
+             if (!ce) { ce = rt_pre; [ce setComputePipelineState:pso]; }   // (the batch's compute encoder)
+-            [ce setBytes:&p length:sizeof p atIndex:0];
++            rn_bind_bytes((__bridge void *)ce, NULL, RN_COMP, &p, sizeof p, 0);   // (by address on Metal 4)
+             [ce dispatchThreads:MTLSizeMake(G.tris, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+             gov[at] = (RtGov){rt_guard_ring, off};
+         }

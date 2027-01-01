@@ -1,0 +1,95 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: d3d12core exports D3D12SDKVersion as an Agility runtime does
+
+Microsoft's D3D12Core.dll (the Agility SDK runtime), vkd3d-proton's d3d12core.dll (618) and D3DMetal's (619, CrossOver
+Preview 20261111) export D3D12SDKVersion, the SDK version the runtime is. Mullion's exported none, and its
+ID3D12DeviceConfiguration::GetDesc reported 602 (llvm-mingw's d3d12.h D3D12_SDK_VERSION, which Mullion builds against).
+A program built with the Agility SDK reads the export from the loaded D3D12Core.dll and wants it at least as high as
+its own D3D12SDKVersion: GTA V Enhanced (611) stopped on Mullion before its window with ERR_SYS_SYSREQ_GPU ("... ensure
+your Windows installation supports DirectX 12 Agility SDK"), with any card shown; with the export (the trial driver
+Mullion-gtav, patches/mullion-gtav/0012) it starts, also with the Mac's own GPU and no other setting
+(2026-11-28). Found by comparing the DLLs' export tables; no call log shows a data export.
+
+Here d3d12core.dll exports D3D12SDKVersion = 619 and ID3D12DeviceConfiguration reports it. MULLION_CONFIG
+d3d12.agilitySDKVersion=<n> sets another number, read when the module loads (a static initializer: Mullion's own DllMain is inside its namespace and never runs
+as the entry point), before a program can read it.
+Test without a game: the export of the loaded D3D12Core.dll is
+there and at least 611.
+
+Re-fitted 2026-12-01 to dttdrv/mullion main e43029f, without a change.
+---
+diff --git a/src/d3d12/d3d12.cpp b/src/d3d12/d3d12.cpp
+index 499a6ace3a36b2a5713d24b53045099f8e95f793..8198e1c3d3319abdcd775f205174fbd52be1334a 100644
+--- a/src/d3d12/d3d12.cpp
++++ b/src/d3d12/d3d12.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "../mullion/mullion_router.hpp"
++#include "config/config.hpp"
+ #include "d3d12.h"
+ #include "com/com_object.hpp"
+ #include "com/com_pointer.hpp"
+@@ -45,10 +46,27 @@ ID3D12SDKConfiguration : public IUnknown {
+ __CRT_UUID_DECL(ID3D12SDKConfiguration, 0xe9eb5314, 0x33aa, 0x42b2, 0xa7, 0x18, 0xd7, 0x7f, 0x58, 0xb1, 0xf1, 0xc7)
+ #endif
+ 
++// MGT: the Agility SDK version this runtime is, as Microsoft's D3D12Core.dll, vkd3d-proton's d3d12core.dll and
++// D3DMetal's export it. Programs built with the Agility SDK read it from the loaded D3D12Core.dll and want it at least
++// as high as their own D3D12SDKVersion (GTA V Enhanced: 611; without the export it stops with "... ensure your Windows
++// installation supports DirectX 12 Agility SDK"). 619 as D3DMetal (vkd3d-proton: 618); llvm-mingw's d3d12.h, which
++// Mullion builds against, has D3D12_SDK_VERSION 602. MULLION_CONFIG d3d12.agilitySDKVersion=<n> sets another number,
++// read when the module loads (a static initializer below; Mullion's DllMain is inside the namespace and is not the
++// module's entry point), before a program can read the export.
++extern "C" UINT D3D12SDKVersion = 619;
++
+ namespace mullion {
+ 
+ Logger Logger::s_instance("d3d12.log");
+ 
++// MGT: MULLION_CONFIG d3d12.agilitySDKVersion=<n>, applied as the module loads (after the logger above, which the
++// configuration writes to)
++static const bool agility_sdk_version_read = [] {
++  if (int32_t version = Config::getInstance().getOption<int32_t>("d3d12.agilitySDKVersion", 0); version > 0)
++    D3D12SDKVersion = UINT(version);
++  return true;
++}();
++
+ extern "C" HRESULT WINAPI
+ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice) {
+   InitReturnPtr(ppDevice);
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 6ff8e1bfbdbe12046ca051b2d16ea707b7603f66..46253eec443313c427e9b7be531ba644b9c64d12 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -45,6 +45,8 @@
+ #include "d3d10_1.h"
+ #include "d3d11_4.h"
+ 
++extern "C" UINT D3D12SDKVersion; // MGT: d3d12.cpp, exported by d3d12core.dll
++
+ namespace mullion {
+ 
+ // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+@@ -869,7 +871,7 @@ public:
+ 
+   D3D12_DEVICE_CONFIGURATION_DESC *STDMETHODCALLTYPE
+   GetDesc(D3D12_DEVICE_CONFIGURATION_DESC *desc) {
+-    *desc = {D3D12_DEVICE_FLAG_NONE, 0, D3D12_SDK_VERSION, UINT(experimental_shader_models_)};
++    *desc = {D3D12_DEVICE_FLAG_NONE, 0, D3D12SDKVersion, UINT(experimental_shader_models_)};
+     return desc;
+   }
+ 
+diff --git a/src/d3d12/d3d12core.def b/src/d3d12/d3d12core.def
+index 1cd617569544c6ac81c0401a2f54b63e652f6756..80d3a802a9d5538f9c86d23c6c8f0f0b32c6d789 100644
+--- a/src/d3d12/d3d12core.def
++++ b/src/d3d12/d3d12core.def
+@@ -7,4 +7,5 @@ EXPORTS
+     D3D12SerializeRootSignature
+     D3D12SerializeVersionedRootSignature
+     D3D12GetInterface
+-    D3D12EnableExperimentalFeatures
+\ No newline at end of file
++    D3D12EnableExperimentalFeatures
++    D3D12SDKVersion DATA
+\ No newline at end of file

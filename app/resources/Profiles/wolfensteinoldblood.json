@@ -1,0 +1,21 @@
+{
+  "id": "wolfensteinoldblood",
+  "name": "Wolfenstein: The Old Blood",
+  "order": 48,
+  "stores": [],
+  "exeNames": [
+    "WolfOldBlood_x64.exe"
+  ],
+  "folderNames": [
+    "Wolfenstein The Old Blood"
+  ],
+  "defaultDriver": "winemetalgl",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit OpenGL game; runs on WineMetalGL.",
+  "shortNote": "OpenGL; WineMetalGL.",
+  "checkedByDefault": false
+}

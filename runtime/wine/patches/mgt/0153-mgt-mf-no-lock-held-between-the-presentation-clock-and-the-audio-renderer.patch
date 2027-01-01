@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Fri, 25 Dec 2026 14:10:00 +0300
+Subject: [PATCH] mgt mf: no lock held between the presentation clock and the audio renderer
+
+The presentation clock asked its time source for the time while it held its own lock. With sound the time source is the
+audio renderer, which takes its lock to answer. The audio renderer called the clock (its time source, its state sinks)
+while it held its lock. A film with sound that was asked for its time without a pause while it started or ended stopped
+for good: each side held one lock and waited for the other (3 of 3 runs of a test program that does so).
+
+The clock now takes a reference to its time source under its lock and asks it outside, as its timer thread did already.
+The audio renderer changes its clock under its lock and tells the old and the new clock outside.
+---
+--- a/dlls/mf/clock.c
++++ b/dlls/mf/clock.c
+@@ -285,17 +285,32 @@
+     return refcount;
+ }
+ 
++static IMFPresentationTimeSource *presentation_clock_get_source(struct presentation_clock *clock)
++{
++    IMFPresentationTimeSource *time_source;
++
++    EnterCriticalSection(&clock->cs);
++    if ((time_source = clock->time_source))
++        IMFPresentationTimeSource_AddRef(time_source);
++    LeaveCriticalSection(&clock->cs);
++
++    return time_source;
++}
++
+ static HRESULT WINAPI present_clock_GetClockCharacteristics(IMFPresentationClock *iface, DWORD *flags)
+ {
+     struct presentation_clock *clock = impl_from_IMFPresentationClock(iface);
++    IMFPresentationTimeSource *time_source;
+     HRESULT hr = MF_E_CLOCK_NO_TIME_SOURCE;
+ 
+     TRACE("%p, %p.\n", iface, flags);
+ 
+-    EnterCriticalSection(&clock->cs);
+-    if (clock->time_source)
+-        hr = IMFPresentationTimeSource_GetClockCharacteristics(clock->time_source, flags);
+-    LeaveCriticalSection(&clock->cs);
++    /* Not under the clock's lock: the time source (the audio renderer) takes its own. */
++    if ((time_source = presentation_clock_get_source(clock)))
++    {
++        hr = IMFPresentationTimeSource_GetClockCharacteristics(time_source, flags);
++        IMFPresentationTimeSource_Release(time_source);
++    }
+ 
+     return hr;
+ }
+@@ -304,14 +319,17 @@
+         LONGLONG *clock_time, MFTIME *system_time)
+ {
+     struct presentation_clock *clock = impl_from_IMFPresentationClock(iface);
++    IMFPresentationTimeSource *time_source;
+     HRESULT hr = MF_E_CLOCK_NO_TIME_SOURCE;
+ 
+     TRACE("%p, %#lx, %p, %p.\n", iface, reserved, clock_time, system_time);
+ 
+-    EnterCriticalSection(&clock->cs);
+-    if (clock->time_source)
+-        hr = IMFPresentationTimeSource_GetCorrelatedTime(clock->time_source, reserved, clock_time, system_time);
+-    LeaveCriticalSection(&clock->cs);
++    /* Not under the clock's lock: the time source (the audio renderer) takes its own. */
++    if ((time_source = presentation_clock_get_source(clock)))
++    {
++        hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, reserved, clock_time, system_time);
++        IMFPresentationTimeSource_Release(time_source);
++    }
+ 
+     return hr;
+ }
+@@ -341,14 +359,17 @@
+ static HRESULT WINAPI present_clock_GetProperties(IMFPresentationClock *iface, MFCLOCK_PROPERTIES *props)
+ {
+     struct presentation_clock *clock = impl_from_IMFPresentationClock(iface);
++    IMFPresentationTimeSource *time_source;
+     HRESULT hr = MF_E_CLOCK_NO_TIME_SOURCE;
+ 
+     TRACE("%p, %p.\n", iface, props);
+ 
+-    EnterCriticalSection(&clock->cs);
+-    if (clock->time_source)
+-        hr = IMFPresentationTimeSource_GetProperties(clock->time_source, props);
+-    LeaveCriticalSection(&clock->cs);
++    /* Not under the clock's lock: the time source (the audio renderer) takes its own. */
++    if ((time_source = presentation_clock_get_source(clock)))
++    {
++        hr = IMFPresentationTimeSource_GetProperties(time_source, props);
++        IMFPresentationTimeSource_Release(time_source);
++    }
+ 
+     return hr;
+ }
+@@ -421,6 +442,7 @@
+ static HRESULT WINAPI present_clock_GetTime(IMFPresentationClock *iface, MFTIME *time)
+ {
+     struct presentation_clock *clock = impl_from_IMFPresentationClock(iface);
++    IMFPresentationTimeSource *time_source;
+     HRESULT hr = MF_E_CLOCK_NO_TIME_SOURCE;
+     MFTIME systime;
+ 
+@@ -429,10 +451,12 @@
+     if (!time)
+         return E_POINTER;
+ 
+-    EnterCriticalSection(&clock->cs);
+-    if (clock->time_source)
+-        hr = IMFPresentationTimeSource_GetCorrelatedTime(clock->time_source, 0, time, &systime);
+-    LeaveCriticalSection(&clock->cs);
++    /* Not under the clock's lock: the time source (the audio renderer) takes its own. */
++    if ((time_source = presentation_clock_get_source(clock)))
++    {
++        hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, time, &systime);
++        IMFPresentationTimeSource_Release(time_source);
++    }
+ 
+     return hr;
+ }
+@@ -815,15 +839,18 @@
+ static HRESULT present_clock_schedule_timer(struct presentation_clock *clock, DWORD flags, LONGLONG time,
+         IMFAsyncCallback *callback, IUnknown *state, struct clock_timer *timer)
+ {
++    IMFPresentationTimeSource *time_source;
+     MFTIME systime, clocktime;
+     HRESULT hr;
+ 
+     if (flags & MFTIMER_RELATIVE)
+     {
+-        if (!clock->time_source)
++        if (!(time_source = presentation_clock_get_source(clock)))
+             return MF_E_CLOCK_NO_TIME_SOURCE;
+ 
+-        if (FAILED(hr = IMFPresentationTimeSource_GetCorrelatedTime(clock->time_source, 0, &clocktime, &systime)))
++        hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &clocktime, &systime);
++        IMFPresentationTimeSource_Release(time_source);
++        if (FAILED(hr))
+         {
+             WARN("Failed to get clock time, hr %#lx.\n", hr);
+             return hr;
+--- a/dlls/mf/sar.c
++++ b/dlls/mf/sar.c
+@@ -406,42 +406,64 @@
+     return hr;
+ }
+ 
+-static void audio_renderer_set_presentation_clock(struct audio_renderer *renderer, IMFPresentationClock *clock)
+-{
+-    if (renderer->clock)
+-    {
+-        IMFPresentationClock_RemoveClockStateSink(renderer->clock, &renderer->IMFClockStateSink_iface);
+-        IMFPresentationClock_Release(renderer->clock);
+-    }
+-    renderer->clock = clock;
+-    if (renderer->clock)
+-    {
+-        IMFPresentationClock_AddRef(renderer->clock);
+-        IMFPresentationClock_AddClockStateSink(renderer->clock, &renderer->IMFClockStateSink_iface);
+-    }
+-}
+-
++/* The clock takes its own lock and calls the renderer while it holds it, so the renderer never calls the clock under its lock. */
+ static HRESULT WINAPI audio_renderer_sink_SetPresentationClock(IMFMediaSink *iface, IMFPresentationClock *clock)
+ {
+     struct audio_renderer *renderer = impl_from_IMFMediaSink(iface);
+     IMFPresentationTimeSource *time_source = NULL;
++    IMFPresentationClock *old_clock = NULL;
+     HRESULT hr = S_OK;
++    BOOL replaced;
+ 
+     TRACE("%p, %p.\n", iface, clock);
+ 
+     EnterCriticalSection(&renderer->cs);
+-
+     if (renderer->flags & SAR_SHUT_DOWN)
+         hr = MF_E_SHUTDOWN;
+-    else if (!clock || SUCCEEDED(hr = IMFPresentationClock_GetTimeSource(clock, &time_source)))
++    LeaveCriticalSection(&renderer->cs);
++
++    if (FAILED(hr))
++        return hr;
++
++    if (clock)
+     {
+-        if (time_source)
+-            IMFPresentationTimeSource_Release(time_source);
+-        audio_renderer_set_presentation_clock(renderer, clock);
++        if (FAILED(hr = IMFPresentationClock_GetTimeSource(clock, &time_source)))
++            return hr;
++        IMFPresentationTimeSource_Release(time_source);
+     }
+ 
++    EnterCriticalSection(&renderer->cs);
++    if (renderer->flags & SAR_SHUT_DOWN)
++        hr = MF_E_SHUTDOWN;
++    else
++    {
++        old_clock = renderer->clock;
++        if ((renderer->clock = clock))
++            IMFPresentationClock_AddRef(clock);
++    }
+     LeaveCriticalSection(&renderer->cs);
+ 
++    if (FAILED(hr))
++        return hr;
++
++    if (old_clock)
++    {
++        IMFPresentationClock_RemoveClockStateSink(old_clock, &renderer->IMFClockStateSink_iface);
++        IMFPresentationClock_Release(old_clock);
++    }
++
++    if (clock)
++    {
++        IMFPresentationClock_AddClockStateSink(clock, &renderer->IMFClockStateSink_iface);
++
++        /* Shut down or given another clock in between. */
++        EnterCriticalSection(&renderer->cs);
++        replaced = renderer->clock != clock;
++        LeaveCriticalSection(&renderer->cs);
++        if (replaced)
++            IMFPresentationClock_RemoveClockStateSink(clock, &renderer->IMFClockStateSink_iface);
++    }
++
+     return hr;
+ }
+ 
+@@ -475,6 +497,7 @@
+ static HRESULT WINAPI audio_renderer_sink_Shutdown(IMFMediaSink *iface)
+ {
+     struct audio_renderer *renderer = impl_from_IMFMediaSink(iface);
++    IMFPresentationClock *clock = NULL;
+     HRESULT hr = S_OK;
+ 
+     TRACE("%p.\n", iface);
+@@ -488,11 +511,18 @@
+         renderer->flags |= SAR_SHUT_DOWN;
+         IMFMediaEventQueue_Shutdown(renderer->event_queue);
+         IMFMediaEventQueue_Shutdown(renderer->stream_event_queue);
+-        audio_renderer_set_presentation_clock(renderer, NULL);
++        clock = renderer->clock;
++        renderer->clock = NULL;
+         audio_renderer_release_audio_client(renderer);
+     }
+ 
+     LeaveCriticalSection(&renderer->cs);
++
++    if (clock)
++    {
++        IMFPresentationClock_RemoveClockStateSink(clock, &renderer->IMFClockStateSink_iface);
++        IMFPresentationClock_Release(clock);
++    }
+ 
+     return hr;
+ }

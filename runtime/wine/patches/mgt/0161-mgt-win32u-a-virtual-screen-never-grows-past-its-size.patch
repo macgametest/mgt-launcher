@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 29 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt win32u: a virtual screen never grows past its size
+
+On a virtual desktop Wine offered programs every size up to the Mac's own screen, and a virtual desktop takes the size a
+program asks for: a game that picks the largest size, or saved a larger one, opened as large as the display.
+
+The largest size is now the one the virtual desktop was made with, read by the desktop's own name, as explorer.exe does;
+before, only a desktop named "Default" was looked up. Asking for more is refused, as on a monitor of that size; smaller
+sizes work as before. A virtual desktop without a size in the registry, and programs that are not on one: as before.
+---
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -3115,18 +3115,21 @@
+     return !*end;
+ }
+ 
+-/* retrieve the default desktop size from the registry */
++/* retrieve the size of the thread's virtual desktop from the registry, by its name as explorer.exe does */
+ static BOOL get_default_desktop_size( DWORD *width, DWORD *height )
+ {
+-    WCHAR buffer[4096];
++    WCHAR buffer[4096], name[MAX_PATH];
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+     DWORD size;
+     HKEY hkey;
+ 
++    if (!NtUserGetObjectInformation( NtUserGetThreadDesktop( GetCurrentThreadId() ), UOI_NAME, name, sizeof(name), NULL ))
++        return FALSE;
++
+     /* @@ Wine registry key: HKCU\Software\Wine\Explorer\Desktops */
+     if (!(hkey = reg_open_hkcu_key( "Software\\Wine\\Explorer\\Desktops" ))) return FALSE;
+ 
+-    size = query_reg_ascii_value( hkey, "Default", value, sizeof(buffer) );
++    size = query_reg_value( hkey, name, value, sizeof(buffer) );
+     NtClose( hkey );
+     if (!size || value->Type != REG_SZ) return FALSE;
+ 
+@@ -3180,6 +3183,12 @@
+         initial.dmPelsWidth = maximum.dmPelsWidth;
+         initial.dmPelsHeight = maximum.dmPelsHeight;
+     }
++    else
++    {
++        /* the virtual screen is as large as asked for, never larger: a program gets no larger modes */
++        maximum.dmPelsWidth = initial.dmPelsWidth;
++        maximum.dmPelsHeight = initial.dmPelsHeight;
++    }
+ 
+     if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &current ))
+     {

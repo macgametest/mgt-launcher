@@ -1,0 +1,299 @@
+Xodus (https://github.com/icex/xodus, revision 9e7ef3d), GPL-3.0 like Xodus. Applied after 0002 by MGT Launcher.
+- crates/xodus-service: a title's sign-in is tried up to five times, each try with a time limit of its own (10 to 20 s)
+  and a short pause before it. The HTTP client has no limit, so one stalled request used up the 30 s of both tries.
+  After a failure the next request may try again after 5 s, doubling up to 60 s; it was 60 s at once, and a game that
+  got one failure at its start stayed without Xbox services. Each try is in the log with its time; long strings in an
+  error's text are masked.
+
+--- a/crates/xodus-service/src/connection/xml.rs
++++ b/crates/xodus-service/src/connection/xml.rs
+@@ -16,13 +16,31 @@
+ use crate::XML_MAGIC;
+ use crate::simple_context::SimpleContext;
+ 
+-const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
++/// All attempts of one title authentication together. The title's side gives up
++/// on a token request after 65 seconds.
++const AUTH_TIMEOUT: Duration = Duration::from_secs(50);
+ 
++/// How long each authentication attempt may take, and the pause before it. The
++/// HTTP client has no limit of its own, so without these one stalled request
++/// used up the time of every attempt. Later attempts get longer, for a slow line.
++const AUTH_ATTEMPTS: [(Duration, Duration); 5] = [
++    (Duration::ZERO, Duration::from_secs(10)),
++    (Duration::from_millis(500), Duration::from_secs(15)),
++    (Duration::from_secs(1), Duration::from_secs(20)),
++    (Duration::from_secs(2), Duration::from_secs(20)),
++    (Duration::from_secs(3), Duration::from_secs(20)),
++];
++
++/// The longest pause after a failed title authentication.
++const AUTH_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
++
+ enum CachedValue<V> {
+     Ready(V),
+     Failed {
+         message: String,
+         retry_after: tokio::time::Instant,
++        /// Failures in a row, this one included.
++        failures: u32,
+     },
+ }
+ 
+@@ -32,6 +50,7 @@
+     entries: Mutex<HashMap<K, Arc<tokio::sync::Mutex<Option<CachedValue<V>>>>>>,
+     fetch_timeout: Duration,
+     retry_delay: Duration,
++    max_retry_delay: Duration,
+ }
+ 
+ impl<K: Eq + Hash, V: Clone> AsyncCache<K, V> {
+@@ -40,9 +59,23 @@
+             entries: Mutex::new(HashMap::new()),
+             fetch_timeout,
+             retry_delay,
++            max_retry_delay: retry_delay,
+         }
+     }
+ 
++    /// The delay doubles with each failure in a row, up to `max`: a passing
++    /// fault costs seconds, a lasting one does not flood the servers.
++    fn backing_off_to(mut self, max: Duration) -> Self {
++        self.max_retry_delay = max;
++        self
++    }
++
++    fn delay_after(&self, failures: u32) -> Duration {
++        self.retry_delay
++            .saturating_mul(1 << failures.saturating_sub(1).min(16))
++            .min(self.max_retry_delay)
++    }
++
+     async fn get_or_try_init<F, Fut>(
+         &self,
+         key: K,
+@@ -66,9 +99,14 @@
+             Some(CachedValue::Failed {
+                 message,
+                 retry_after,
++                ..
+             }) if *retry_after > tokio::time::Instant::now() => return Err(message.clone()),
+             _ => {}
+         }
++        let failures = match entry.as_ref() {
++            Some(CachedValue::Failed { failures, .. }) => failures.saturating_add(1),
++            _ => 1,
++        };
+         let result = tokio::time::timeout(self.fetch_timeout, fetch())
+             .await
+             .unwrap_or_else(|_| Err("authentication or endpoint discovery timed out".to_string()));
+@@ -76,7 +114,8 @@
+             Ok(value) => CachedValue::Ready(value.clone()),
+             Err(message) => CachedValue::Failed {
+                 message: message.clone(),
+-                retry_after: tokio::time::Instant::now() + self.retry_delay,
++                retry_after: tokio::time::Instant::now() + self.delay_after(failures),
++                failures,
+             },
+         });
+         result
+@@ -105,8 +144,69 @@
+ /// client ID for SISU. Failed attempts are retried after a short backoff.
+ static IDENTITIES: std::sync::LazyLock<
+     AsyncCache<([u8; 32], i64, String), std::sync::Arc<xodus::auth::SisuIdentity>>,
+-> = std::sync::LazyLock::new(|| AsyncCache::new(AUTH_TIMEOUT, Duration::from_secs(60)));
++> = std::sync::LazyLock::new(|| {
++    AsyncCache::new(AUTH_TIMEOUT, Duration::from_secs(5)).backing_off_to(AUTH_MAX_RETRY_DELAY)
++});
+ 
++/// Runs `attempt` until it succeeds or `plan` (pause before, time limit) ends.
++async fn with_attempts<T, F, Fut>(
++    what: &str,
++    plan: &[(Duration, Duration)],
++    mut attempt: F,
++) -> Result<T, String>
++where
++    F: FnMut() -> Fut,
++    Fut: Future<Output = Result<T, String>>,
++{
++    let mut last = String::new();
++    for (index, (pause, limit)) in plan.iter().enumerate() {
++        if !pause.is_zero() {
++            tokio::time::sleep(*pause).await;
++        }
++        let started = tokio::time::Instant::now();
++        let result = tokio::time::timeout(*limit, attempt())
++            .await
++            .unwrap_or_else(|_| Err("no answer in time".to_string()));
++        let number = index + 1;
++        let took = started.elapsed().as_millis();
++        match result {
++            Ok(value) => {
++                tracing::info!("{what}: attempt {number} succeeded after {took} ms");
++                return Ok(value);
++            }
++            Err(error) => {
++                last = without_secrets(&error);
++                tracing::warn!("{what}: attempt {number} failed after {took} ms: {last}");
++            }
++        }
++    }
++    Err(last)
++}
++
++/// An error's text for the log: anything as long as a token or a key is masked
++/// (a parser may quote the reply it could not read), and the text is cut.
++fn without_secrets(error: &str) -> String {
++    fn flush(run: &mut String, out: &mut String) {
++        if run.len() >= 32 {
++            out.push_str("<masked>");
++        } else {
++            out.push_str(run);
++        }
++        run.clear();
++    }
++    let (mut out, mut run) = (String::new(), String::new());
++    for c in error.chars() {
++        if c.is_ascii_alphanumeric() || "+/=_-%".contains(c) {
++            run.push(c);
++        } else {
++            flush(&mut run, &mut out);
++            out.push(c);
++        }
++    }
++    flush(&mut run, &mut out);
++    out.chars().take(600).collect()
++}
++
+ /// Relying parties xsts/authorize refused a title token for.
+ ///
+ /// Rather than carry a list of which audiences accept a title claim -- which
+@@ -120,8 +220,8 @@
+ ///
+ /// The SOAP exchange behind it fails intermittently -- an empty or truncated
+ /// response deserialises as a missing `wst:TokenType` -- and a failure here
+-/// costs the title its multiplayer, so a second attempt is worth more than the
+-/// second or so it takes.
++/// costs the title its multiplayer, so more attempts are worth more than the
++/// seconds they take.
+ async fn identity_for(
+     client: &reqwest::Client,
+     tokens: &xodus::tokens::TokenManager,
+@@ -133,27 +233,16 @@
+         (session, title_id, client_id.to_string()),
+         |id| id.expires_at > chrono::Utc::now().timestamp() + 60,
+         || async {
+-            let mut last = String::new();
+-            for attempt in 1..=2 {
+-                let result = if client_id.is_empty() {
++            let what = format!("title authentication for title {title_id}");
++            with_attempts(&what, &AUTH_ATTEMPTS, || async {
++                if client_id.is_empty() {
+                     xodus::auth::win32_identity_for(client, tokens, title_id).await
+                 } else {
+                     xodus::auth::sisu_identity_for(client, tokens, client_id, title_id).await
+-                };
+-                match result {
+-                    Ok(id) => {
+-                        tracing::info!("issued a token set claiming title {title_id}");
+-                        return Ok(std::sync::Arc::new(id));
+-                    }
+-                    Err(e) => {
+-                        tracing::warn!(
+-                            "title authentication attempt {attempt} for title {title_id} failed: {e}"
+-                        );
+-                        last = e;
+-                    }
+-                }
+-            }
+-            Err(last)
++                }
++            })
++            .await
++            .map(std::sync::Arc::new)
+         },
+     ).await;
+     result
+--- a/crates/xodus-service/src/connection/xml_tests.rs
++++ b/crates/xodus-service/src/connection/xml_tests.rs
+@@ -2,6 +2,7 @@
+ use base64::Engine;
+ use base64::engine::general_purpose::STANDARD;
+ use std::collections::HashMap;
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use xodus::api::xbox::RequestSigner;
+ 
+ fn synthetic_signer(scalar: u8) -> RequestSigner {
+@@ -251,7 +252,6 @@
+ 
+ #[tokio::test]
+ async fn concurrent_requests_for_one_title_share_one_fetch() {
+-    use std::sync::atomic::{AtomicUsize, Ordering};
+     let cache = AsyncCache::new(Duration::from_secs(1), Duration::ZERO);
+     let calls = AtomicUsize::new(0);
+     let started = tokio::sync::Notify::new();
+@@ -812,4 +812,64 @@
+         let message = xsts_token(context, req).await.err().unwrap().to_string();
+         assert_eq!(message, "no signed-in credentials");
+     }
++}
++
++const QUICK: [(Duration, Duration); 3] = [
++    (Duration::ZERO, Duration::from_millis(40)),
++    (Duration::from_millis(5), Duration::from_millis(40)),
++    (Duration::from_millis(5), Duration::from_millis(40)),
++];
++
++#[tokio::test]
++async fn a_failed_and_a_stalled_attempt_are_followed_by_another() {
++    let calls = AtomicUsize::new(0);
++    let result = with_attempts("test", &QUICK, || async {
++        match calls.fetch_add(1, Ordering::SeqCst) {
++            0 => Err("empty reply".to_string()),
++            1 => std::future::pending().await,
++            _ => Ok("identity"),
++        }
++    })
++    .await;
++    assert_eq!(result.unwrap(), "identity");
++    assert_eq!(calls.load(Ordering::SeqCst), 3);
++}
++
++#[tokio::test]
++async fn attempts_end_with_the_last_error() {
++    let calls = AtomicUsize::new(0);
++    let result = with_attempts("test", &QUICK, || async {
++        Err::<(), _>(format!("failure {}", calls.fetch_add(1, Ordering::SeqCst)))
++    })
++    .await;
++    assert_eq!(result.unwrap_err(), "failure 2");
+ }
++
++#[test]
++fn the_retry_delay_doubles_up_to_its_limit() {
++    let cache = AsyncCache::<(), ()>::new(Duration::from_secs(1), Duration::from_secs(5))
++        .backing_off_to(Duration::from_secs(60));
++    let delays = [1, 2, 3, 4, 5, 40, u32::MAX].map(|n| cache.delay_after(n).as_secs());
++    assert_eq!(delays, [5, 10, 20, 40, 60, 60, 60]);
++    let fixed = AsyncCache::<(), ()>::new(Duration::from_secs(1), Duration::from_secs(5));
++    assert_eq!(fixed.delay_after(9), Duration::from_secs(5));
++}
++
++#[test]
++fn the_attempts_fit_in_the_titles_wait() {
++    // The title's side ends a token request after 65 seconds; endpoint
++    // discovery (15 seconds at most) follows the authentication.
++    assert!(AUTH_TIMEOUT + Duration::from_secs(15) <= Duration::from_secs(65));
++    let first_three: Duration = AUTH_ATTEMPTS[..3].iter().map(|(p, l)| *p + *l).sum();
++    assert!(first_three <= AUTH_TIMEOUT);
++}
++
++#[test]
++fn error_texts_hold_no_token() {
++    let token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9".repeat(4);
++    let text = without_secrets(&format!("invalid value: string \"t={token}\", expected a date"));
++    assert!(!text.contains("eyJh"), "{text}");
++    assert!(text.contains("expected a date"));
++    let url = "error sending request for url (https://login.live.com/RST2.srf)";
++    assert_eq!(without_secrets(url), url);
++}

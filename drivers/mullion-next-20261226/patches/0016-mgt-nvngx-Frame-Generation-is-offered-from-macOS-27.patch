@@ -1,0 +1,60 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: nvngx: Frame Generation is offered from macOS 27
+
+Frame Generation is made on MetalFX's frame interpolator from macOS 27 only (SupportsFrameInterpolation), but the NGX core
+offered it wherever the game ships nvngx_dlssg.dll: on macOS 26 a game could turn it on and then fail to create it. The
+capability and the feature's requirements now say no before macOS 27. The system is asked, not the device NGX started
+with, because the requirements are asked for before there is one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/nvngx/nvngx_d3d12.cpp b/src/nvngx/nvngx_d3d12.cpp
+index 276ad82a6bd47b2cec3eb81aa7a0e321b0b3a645..6db7dc3626d714c3abe6ad705f2aced0c7bee392 100644
+--- a/src/nvngx/nvngx_d3d12.cpp
++++ b/src/nvngx/nvngx_d3d12.cpp
+@@ -8,6 +8,7 @@
+ #include "nvngx_feature.hpp"
+ #include "nvngx_parameter.hpp"
+ #include "../d3d12/d3d12_interfaces.hpp"
++#include "winemetal.h"
+ #include <algorithm>
+ #include <atomic>
+ #include <cmath>
+@@ -45,6 +46,19 @@ GetExt(ID3D12GraphicsCommandList *list) {
+ // of its own says
+ static std::atomic<bool> denoising = false;
+ 
++// MGT: MetalFX's frame interpolation is used from macOS 27 (SupportsFrameInterpolation), so Frame Generation is not
++// offered before it: a game could turn it on and then fail to make it. Asked of the system and not of the device NGX
++// started with: the feature's requirements are asked for before there is one.
++static bool
++FrameGenerationOnThisSystem() {
++  static const bool supported = [] {
++    uint64_t major = 0;
++    WMTGetOSVersion(&major, nullptr, nullptr);
++    return major >= 27;
++  }();
++  return supported;
++}
++
+ static NVNGX_RESULT
+ Start(ID3D12Device *device) {
+   Com<ID3D12CommandAllocator> allocator;
+@@ -267,7 +281,7 @@ NVSDK_NGX_D3D12_GetCapabilityParameters(NVNGXParameter **out_params) {
+   params->Set("DLSSDOptimalSettingsCallback", optimal);
+   params->Set("DLSSDGetStatsCallback", stats);
+   // Frame Generation, as the game's Streamline (sl.dlss_g) reads it: one frame between two, no Reflex frame warp
+-  unsigned frame_generation = HasFeatureLibrary(L"nvngx_dlssg.dll");
++  unsigned frame_generation = FrameGenerationOnThisSystem() && HasFeatureLibrary(L"nvngx_dlssg.dll");
+   params->Set("FrameGeneration.Available", frame_generation);
+   params->Set("FrameInterpolation.Available", frame_generation);
+   params->Set("FrameGeneration.NeedsUpdatedDriver", 0);
+@@ -297,7 +311,7 @@ NVSDK_NGX_D3D12_GetFeatureRequirements(
+   if (discovery_info->FeatureID == NVNGX_FEATURE_SUPERSAMPLING ||
+       (discovery_info->FeatureID == NVNGX_FEATURE_RAYRECONSTRUCTION && denoising &&
+        HasFeatureLibrary(L"nvngx_dlssd.dll", discovery_info->FeatureInfo)) ||
+-      (discovery_info->FeatureID == NVNGX_FEATURE_FRAMEGENERATION &&
++      (discovery_info->FeatureID == NVNGX_FEATURE_FRAMEGENERATION && FrameGenerationOnThisSystem() &&
+        HasFeatureLibrary(L"nvngx_dlssg.dll", discovery_info->FeatureInfo))) {
+     requirement->FeatureSupported = NVNGX_FEATURE_SUPPORT_RESULT_SUPPORTED;
+     requirement->MinHWArchitecture = 0;

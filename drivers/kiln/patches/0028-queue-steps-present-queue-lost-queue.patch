@@ -1,0 +1,440 @@
+kiln (on patches/0027): what the queues are given, logged; the present on a queue of
+its own; a queue that is stuck is given up instead of freezing the game. For the Great Circle's freeze.
+- rn_mtl.m: a second Metal 4 queue for the copy into the drawable (as DOOM The Dark Ages Recomp, MIT, has one), behind an
+  event the game's queue signals (RT_RN_PRESENT_QUEUE=0: the game's queue, as before); every GPU error a commit's
+  feedback carries is logged with the command buffer's number (it was dropped); a ring of the last 1,024 queue steps
+  (commits, event signals and waits, drawable waits and signals, presents, sparse mappings, residency set commits) with
+  times; the signals queued and not come yet; a watch that gives the game's queue up when nothing has finished for
+  RT_RN_LOST_MS (15000; 0: never) while a signal waits, or macOS refuses the process's command buffers: the signals
+  come from the CPU, later command buffers are dropped (rn_lost), the driver answers VK_ERROR_DEVICE_LOST.
+  RT_RN_LOST_TEST=<n>: nothing after commit n reaches the queue (the test of that).
+- rn_resource.m, rn_device.m: sparse mapping updates and residency set commits as queue steps.
+- rn_rt.m: what the top level's instances of no structure named (reference 0, hidden by the game, or the last other
+  address and what is there now), in the log line that counts them.
+--- a/src/render/rn_device.m	2026-12-21 23:32:23
++++ b/src/render/rn_device.m	2026-12-21 23:35:37
+@@ -521,7 +521,8 @@
+ void rn_resident_commit(void) {
+     if (!__atomic_load_n(&resident_dirty, __ATOMIC_ACQUIRE)) return;   // (a plain read could miss another thread's add)
+     pthread_mutex_lock(&resident_mu);
+-    if (resident_dirty) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); [resident commit]; resident_dirty = false; resident_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; resident_commits++; }
++    if (resident_dirty) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); [resident commit]; resident_dirty = false; resident_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; resident_commits++;
++                          rn_qstep(RN_QS_RESIDENCY, 0, resident.allocationCount, 0); }   // (Metal 4)
+     pthread_mutex_unlock(&resident_mu);
+ }
+ 
+--- a/src/render/rn_mtl.h	2026-12-21 23:32:23
++++ b/src/render/rn_mtl.h	2026-12-21 23:35:01
+@@ -59,3 +59,25 @@
+ uint64_t rn_cb_oldest_unsubmitted_ms(uint32_t *count);   // The memory line        // Objects waiting in the deferred release queue
+ void rn_resident_commit_stats(uint64_t out[2]);   // Commits of the residency set, ns spent
+ void rn_resident_stats(uint64_t out[2]); // The residency set's allocations and bytes
++
++// ---- Metal 4 ----
++// The present's own queue (RT_RN_PRESENT_QUEUE=0: none, the copy into the drawable goes to the game's queue as before).
++// Its copy waits for everything committed to the game's queue so far (an event); the game's queue never waits for it.
++void *rn_mtl_present_queue(void);                    // id<MTL4CommandQueue> or NULL
++void rn_present_after_game(void);                    // queues that wait on the present's queue
++void rn_cb_commit_present(void *cb);                 // commits to the present's queue (the game's when there is none)
++uint64_t rn_present_copy_done(void);                 // queues a signal behind the copy; its value (0: no present queue)
++bool rn_present_wait(uint64_t value, uint32_t ms);   // waits on the CPU until that copy has run; false: not within ms
++int rn_cb_which(void *cb);                           // 0 the game's queue, 1 the present's
++uint64_t rn_cb_cseq(void *cb);                       // its number in commit order (0: not committed)
++// The last steps given to the queues, with their times: logged with a GPU error, a hang watch report and a lost queue.
++enum { RN_QS_COMMIT, RN_QS_SIGNAL, RN_QS_WAIT_EVENT, RN_QS_WAIT_DRAWABLE, RN_QS_SIGNAL_DRAWABLE, RN_QS_PRESENT, RN_QS_MAP,
++       RN_QS_RESIDENCY, RN_QS_ERROR, RN_QS_NO_DRAWABLE, RN_QS_N };
++void rn_qstep(int kind, int queue, uint64_t a, uint64_t b);
++void rn_qstep_dump(const char *why, uint32_t most);
++// The game's queue is given up: nothing it was given has finished for RT_RN_LOST_MS (15000; 0: never) while a signal is
++// waited for, or macOS refuses its command buffers. Every signal queued comes at once (from the CPU), later command
++// buffers are dropped, and the driver answers VK_ERROR_DEVICE_LOST: an end instead of a freeze.
++extern _Atomic bool rn_lost;
++extern void (*rn_lost_hook)(const char *why);        // the hang watch's last report
++void rn_wall(char out[16]);                          // the time of day, HH:MM:SS.mmm (to set beside the system log)
+--- a/src/render/rn_mtl.m	2026-12-21 23:32:23
++++ b/src/render/rn_mtl.m	2026-12-21 23:37:31
+@@ -1,6 +1,8 @@
+ // Metal 3 / Metal 4 (see rn_mtl.h)
+ #import <Metal/Metal.h>
+ #include <pthread.h>
++#include <stdatomic.h>
++#include <sys/time.h>
+ #include "rn.h"
+ #include "rn_objects.h"
+ #include "rn_pipeline.h"
+@@ -8,7 +10,9 @@
+ 
+ bool rn_m4;
+ static id<MTL4CommandQueue> q4;
++static id<MTL4CommandQueue> pq4;   // The present's own queue
+ static id<MTLDevice> dev(void) { return RN_OBJ(id<MTLDevice>, rn_gpu.mtl); }
++static void lost_watch_start(void);
+ 
+ void rn_mtl_init(void) {
+     static bool done; if (done) return; done = true;
+@@ -17,11 +21,132 @@
+     if (rn_m4) {
+         q4 = [d newMTL4CommandQueue];
+         if (!q4) rn_m4 = false;
++        const char *e = getenv("RT_RN_PRESENT_QUEUE");
++        if (rn_m4 && !(e && *e == '0')) {   // Metal 4 (after DOOM The Dark Ages Recomp, MIT: its present has a queue of its own)
++            MTL4CommandQueueDescriptor *qd = [MTL4CommandQueueDescriptor new]; qd.label = @"present";
++            NSError *err = nil;
++            pq4 = [d newMTL4CommandQueueWithDescriptor:qd error:&err];
++            if (!pq4) RN_LOG("Metal 4: no queue for the present (%s): it stays on the game's\n", err.localizedDescription.UTF8String ?: "?");
++        }
++        if (rn_m4) lost_watch_start();
+     }
+-    RN_LOG("Metal: %s\n", rn_m4 ? "Metal 4" : can ? "Metal 3 (RT_RN_METAL3)" : "Metal 3 (the GPU has no Metal 4)");
++    RN_LOG("Metal: %s%s\n", rn_m4 ? "Metal 4" : can ? "Metal 3 (RT_RN_METAL3)" : "Metal 3 (the GPU has no Metal 4)",
++           !rn_m4 ? "" : pq4 ? "; the present has a queue of its own (RT_RN_PRESENT_QUEUE=0: the game's)" : "; the present is on the game's queue");
+ }
+ void *rn_mtl_queue4(void) { return (__bridge void *)q4; }
+-void rn_mtl_residency(void *set) { if (q4 && set) [q4 addResidencySet:RN_OBJ(id<MTLResidencySet>, set)]; }
++void *rn_mtl_present_queue(void) { return (__bridge void *)pq4; }
++void rn_mtl_residency(void *set) {
++    if (q4 && set) [q4 addResidencySet:RN_OBJ(id<MTLResidencySet>, set)];
++    if (pq4 && set) [pq4 addResidencySet:RN_OBJ(id<MTLResidencySet>, set)];
++}
++
++// ---------------- queue steps, GPU errors, a lost queue ----------------
++void rn_wall(char out[16]) {
++    struct timeval tv; gettimeofday(&tv, NULL);
++    struct tm tm; localtime_r(&tv.tv_sec, &tm);
++    snprintf(out, 16, "%02d:%02d:%02d.%03d", tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000));
++}
++#define QS_RING 1024
++typedef struct { uint64_t t, a, b; uint32_t tid; uint8_t kind, q; } QStep;
++static QStep qs[QS_RING]; static _Atomic uint64_t qs_next;
++void rn_qstep(int kind, int queue, uint64_t a, uint64_t b) {
++    if (!rn_m4) return;
++    uint64_t th = 0; pthread_threadid_np(NULL, &th);
++    qs[atomic_fetch_add(&qs_next, 1) % QS_RING] = (QStep){rn_now(), a, b, (uint32_t)th, (uint8_t)kind, (uint8_t)queue};
++}
++// the last steps, oldest first; a run of commits by one thread to one queue is one line
++void rn_qstep_dump(const char *why, uint32_t most) {
++    static const char *name[RN_QS_N] = {"commit", "signal event", "wait for event", "wait for drawable of present", "signal drawable of present",
++        "present", "sparse mapping, pages", "residency set commit, allocations", "GPU error on command buffer", "no drawable for present"};
++    uint64_t end = atomic_load(&qs_next), n = end < most ? end : most, now = rn_now();
++    if (n > QS_RING - 16) n = QS_RING - 16;
++    char w[16]; rn_wall(w);
++    RN_LOG("queue steps before %s (%s; the last %llu: ms before now, thread, queue, step):\n", why, w, (unsigned long long)n);
++    for (uint64_t i = end - n; i < end;) {
++        QStep s = qs[i % QS_RING]; uint64_t j = i + 1;
++        const char *q = s.q ? "present" : "game";
++        if (s.kind == RN_QS_COMMIT) {
++            QStep l = s;
++            for (; j < end; j++) { QStep x = qs[j % QS_RING]; if (x.kind != RN_QS_COMMIT || x.q != s.q || x.tid != s.tid || x.a != l.a + 1) break; l = x; }
++            if (l.a != s.a) RN_LOG("  -%.1f to -%.1f t%u %s: commits #%llu to #%llu\n", (now - s.t) / 1e6, (now - l.t) / 1e6, s.tid % 100000, q, (unsigned long long)s.a, (unsigned long long)l.a);
++            else RN_LOG("  -%.1f t%u %s: commit #%llu\n", (now - s.t) / 1e6, s.tid % 100000, q, (unsigned long long)s.a);
++        } else if (s.kind == RN_QS_SIGNAL || s.kind == RN_QS_WAIT_EVENT)
++            RN_LOG("  -%.1f t%u %s: %s %04llx value %llu\n", (now - s.t) / 1e6, s.tid % 100000, q, name[s.kind], (unsigned long long)(s.a >> 4 & 0xffff), (unsigned long long)s.b);
++        else if (s.kind == RN_QS_ERROR)
++            RN_LOG("  -%.1f t%u %s: %s #%llu, code %lld\n", (now - s.t) / 1e6, s.tid % 100000, q, name[s.kind], (unsigned long long)s.a, (long long)s.b);
++        else RN_LOG("  -%.1f t%u %s: %s %llu\n", (now - s.t) / 1e6, s.tid % 100000, q, s.kind < RN_QS_N ? name[s.kind] : "?", (unsigned long long)s.a);
++        i = j;
++    }
++}
++
++// The signals queued on the game's queue that have not come yet, oldest first (a queue signals in order). When the
++// queue is given up they are signaled from the CPU, so no thread of the game waits for ever.
++typedef struct { void *ev; uint64_t v, t; } PSig;
++static PSig *psq; static uint32_t ps_head, ps_n, ps_cap;
++static pthread_mutex_t ps_mu = PTHREAD_MUTEX_INITIALIZER;
++_Atomic bool rn_lost;
++void (*rn_lost_hook)(const char *why);
++static _Atomic uint64_t progress_ns;       // when a command buffer of the game's queue last finished
++static _Atomic uint32_t gpu_errors, err_run;
++static _Atomic uint64_t err_run_t0;
++static uint64_t lost_ns = 15000000000ull, lost_test;   // RT_RN_LOST_MS; RT_RN_LOST_TEST=<n>: nothing after commit n reaches the queue (a test)
++static void ps_prune(void) {   // (ps_mu held)
++    while (ps_n && RN_OBJ(id<MTLSharedEvent>, psq[ps_head].ev).signaledValue >= psq[ps_head].v) { CFRelease(psq[ps_head].ev); ps_head = (ps_head + 1) % ps_cap; ps_n--; }
++}
++static void ps_add(void *ev, uint64_t v) {
++    pthread_mutex_lock(&ps_mu);
++    ps_prune();
++    if (ps_n == ps_cap) {
++        uint32_t cap = ps_cap ? ps_cap * 2 : 256; PSig *n = malloc(cap * sizeof *n);
++        for (uint32_t i = 0; i < ps_n; i++) n[i] = psq[(ps_head + i) % ps_cap];
++        free(psq); psq = n; ps_cap = cap; ps_head = 0;
++    }
++    psq[(ps_head + ps_n++) % ps_cap] = (PSig){(void *)CFRetain(ev), v, rn_now()};
++    pthread_mutex_unlock(&ps_mu);
++}
++static void queue_lost(const char *why) {
++    if (atomic_exchange(&rn_lost, true)) return;
++    char w[16]; rn_wall(w);
++    RN_LOG("the GPU queue is given up at %s: %s. Every signal still queued comes now, later command buffers are dropped and the game is told "
++           "the device is lost (VK_ERROR_DEVICE_LOST): an end instead of a freeze (RT_RN_LOST_MS=0: never)\n", w, why);
++    if (rn_lost_hook) rn_lost_hook(why);   // (the hang watch's report ends with the queue steps)
++    else rn_qstep_dump("the queue was given up", 200);
++    pthread_mutex_lock(&ps_mu);
++    uint32_t n = 0;
++    for (; ps_n; ps_head = (ps_head + 1) % ps_cap, ps_n--) {
++        id<MTLSharedEvent> e = RN_OBJ(id<MTLSharedEvent>, psq[ps_head].ev);
++        if (e.signaledValue < psq[ps_head].v) { e.signaledValue = psq[ps_head].v; n++; }
++        CFRelease(psq[ps_head].ev);
++    }
++    pthread_mutex_unlock(&ps_mu);
++    RN_LOG("the GPU queue is given up: %u signals given from the CPU\n", n);
++}
++static void *lost_watch(void *arg) {
++    (void)arg;
++    for (;;) {
++        usleep(250000);
++        if (rn_lost || !lost_ns) continue;
++        pthread_mutex_lock(&ps_mu);
++        ps_prune();
++        uint64_t waited = ps_n ? rn_now() - psq[ps_head].t : 0; uint32_t n = ps_n;
++        pthread_mutex_unlock(&ps_mu);
++        uint64_t quiet = rn_now() - atomic_load(&progress_ns);
++        if (waited > lost_ns && quiet > lost_ns) {
++            char why[200];
++            snprintf(why, sizeof why, "no command buffer of the game's queue has finished for %.1f s, and %u signals wait, the oldest for %.1f s", quiet / 1e9, n, waited / 1e9);
++            queue_lost(why);
++        }
++    }
++    return NULL;
++}
++static void lost_watch_start(void) {
++    const char *e = getenv("RT_RN_LOST_MS");
++    if (e && *e) lost_ns = (uint64_t)atoll(e) * 1000000ull;
++    e = getenv("RT_RN_LOST_TEST");
++    if (e && atoll(e) > 0) { lost_test = (uint64_t)atoll(e); RN_LOG("RT_RN_LOST_TEST=%llu: nothing after that commit reaches the queue (a test of the lost queue)\n", (unsigned long long)lost_test); }
++    atomic_store(&progress_ns, rn_now());
++    pthread_t t; pthread_create(&t, NULL, lost_watch, NULL); pthread_detach(t);
++}
+ static id<MTLCommandQueue> q3(void) { return RN_OBJ(id<MTLCommandQueue>, rn_gpu.queues[0].mtl); }
+ 
+ // ---------------- command buffers ----------------
+@@ -33,6 +158,7 @@
+     NSMutableArray<Done> *done;
+     uint64_t serial;
+     uint64_t cseq;   // Its place in commit order (0: not committed)
++    int q;           // 0 the game's queue, 1 the present's
+     void *watch;     // The hang watch's record of it
+ }
+ @end
+@@ -162,6 +288,8 @@
+ void (*rn_cbw_made)(void *cb), (*rn_cbw_encoder)(void *cb, int kind, MTLRenderPassDescriptor *rp), (*rn_cbw_commit)(void *cb),
+      (*rn_cbw_finished)(void *cb, NSError *err), (*rn_cbw_dropped)(void *cb);
+ void **rn_cb_watch(void *cb) { return rn_m4 && cb ? &((__bridge RnCB4 *)cb)->watch : NULL; }
++int rn_cb_which(void *cb) { return rn_m4 && cb ? ((__bridge RnCB4 *)cb)->q : 0; }
++uint64_t rn_cb_cseq(void *cb) { return rn_m4 && cb ? ((__bridge RnCB4 *)cb)->cseq : 0; }
+ void rn_cb_done(void *cb, void (^h)(double, double, NSError *)) {
+     if (!cb) return;
+     if (!rn_m4) {
+@@ -187,28 +315,72 @@
+     w->alloc = nil; w->cb = nil;
+ }
+ void (*rn_cb_hook)(void *cb, bool committed);   // rn_rt.m: a command buffer is committed (in queue order) or dropped
+-void rn_cb_commit(void *cb) {
++// A GPU error is always logged, with the command buffer's number (the hang watch adds its
++// encoders) and, for the first ones, the steps the queues were given before it.
++static void gpu_error(RnCB4 *w, NSError *err, double t0, double t1) {
++    uint32_t n = ++gpu_errors;
++    rn_qstep(RN_QS_ERROR, w->q, w->cseq, (uint64_t)err.code);
++    if (n <= 24 || n % 200 == 0) {
++        char wl[16]; rn_wall(wl);
++        RN_LOG("GPU error %u at %s: command buffer #%llu of the %s queue: %s (%s %ld); GPU time %.1f ms\n", n, wl, (unsigned long long)w->cseq,
++               w->q ? "present's" : "game's", err.localizedDescription.UTF8String ?: "?", err.domain.UTF8String ?: "?", (long)err.code, (t1 - t0) * 1e3);
++    }
++    if (n <= 3) rn_qstep_dump("the GPU error", 160);
++}
++static void game_feedback(NSError *err) {   // a command buffer of the game's queue has finished
++    atomic_store(&progress_ns, rn_now());
++    if (!err) { atomic_store(&err_run, 0); return; }
++    if (err_run++ == 0) atomic_store(&err_run_t0, rn_now());
++    bool refused = [err.domain isEqualToString:MTL4CommandQueueErrorDomain] &&
++                   (err.code == MTL4CommandQueueErrorAccessRevoked || err.code == MTL4CommandQueueErrorNotPermitted);
++    if (!lost_ns) return;
++    if (refused) queue_lost("macOS has taken the GPU from this process (too many GPU errors)");
++    else if (err_run >= 200 && rn_now() - atomic_load(&err_run_t0) > 2000000000ull) queue_lost("every command buffer has come back with an error for 2 s");
++}
++static void commit_on(void *cb, int which) {
+     if (!cb) return;
++    if (rn_m4 && rn_lost) {   // nothing more goes to the queue: its handlers run with an error, off this thread (it may hold locks)
++        if (rn_cb_hook) rn_cb_hook(cb, false);
++        if (rn_cbw_dropped) rn_cbw_dropped(cb);
++        RnCB4 *w = (__bridge_transfer RnCB4 *)cb;
++        [w->cb endCommandBuffer];
++        NSArray<Done> *hs = w->done;
++        if (hs.count) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++            NSError *e = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorInternal userInfo:nil];
++            for (Done h in hs) h(0, 0, e);
++        });
++        recycle(w);
++        return;
++    }
+     if (rn_cb_hook) rn_cb_hook(cb, true);
+     rn_resident_commit();   // what it uses that was made while it recorded
+     if (!rn_m4) { [RN_OBJ(id<MTLCommandBuffer>, cb) commit]; CFRelease(cb); return; }
+-    if (rn_cbw_commit) rn_cbw_commit(cb);   // (before it is ended: the watch's last mark)
+     RnCB4 *w = (__bridge_transfer RnCB4 *)cb;
++    w->q = which && pq4 ? 1 : 0;
++    pthread_mutex_lock(&live_mu);   // (before the commit: its feedback may come at once)
++    w->cseq = commit_next++; if (nflight < 1024) flight[nflight++] = w->cseq;
++    rec_remove(w->serial);
++    pthread_mutex_unlock(&live_mu);
++    if (rn_cbw_commit) rn_cbw_commit((__bridge void *)w);   // (before it is ended: the watch's last mark; it has its number and queue)
+     [w->cb endCommandBuffer];
+     MTL4CommitOptions *o = [MTL4CommitOptions new];
+     NSArray<Done> *hs = w->done;
++    int q = w->q; uint64_t cseq = w->cseq;
+     [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+-        for (Done h in hs) h(fb.GPUStartTime, fb.GPUEndTime, fb.error);
+-        if (rn_cbw_finished) rn_cbw_finished((__bridge void *)w, fb.error);
++        NSError *err = fb.error;
++        if (!q) game_feedback(err);
++        if (err) gpu_error(w, err, fb.GPUStartTime, fb.GPUEndTime);
++        for (Done h in hs) h(fb.GPUStartTime, fb.GPUEndTime, err);
++        if (rn_cbw_finished) rn_cbw_finished((__bridge void *)w, err);
+         recycle(w);
+     }];
+     id<MTL4CommandBuffer> one = w->cb;
+-    pthread_mutex_lock(&live_mu);   // (before the commit: its feedback may come at once)
+-    w->cseq = commit_next++; if (nflight < 1024) flight[nflight++] = w->cseq;
+-    rec_remove(w->serial);
+-    pthread_mutex_unlock(&live_mu);
+-    [q4 commit:&one count:1 options:o];
++    if (lost_test && !q && cseq > lost_test) { CFBridgingRetain(w); CFBridgingRetain(o); return; }   // (the test: it never reaches the queue)
++    [(q ? pq4 : q4) commit:&one count:1 options:o];
++    rn_qstep(RN_QS_COMMIT, q, cseq, 0);
+ }
++void rn_cb_commit(void *cb) { commit_on(cb, 0); }
++void rn_cb_commit_present(void *cb) { commit_on(cb, 1); }
+ // for the memory line: allocators made, released (pool full), idle in the pool, bytes those idle ones hold; command
+ // buffers made, recording or in flight now
+ void rn_mtl_stats(uint64_t out[6]) {
+@@ -235,8 +407,43 @@
+         [cb commit];
+         return;
+     }
+-    [q4 signalEvent:RN_OBJ(id<MTLSharedEvent>, event) value:value];
++    id<MTLSharedEvent> ev = RN_OBJ(id<MTLSharedEvent>, event);
++    if (rn_lost) { if (ev.signaledValue < value) ev.signaledValue = value; return; }   // (from the CPU)
++    ps_add(event, value);
++    if (lost_test && commit_next > lost_test + 1) return;   // (the test)
++    [q4 signalEvent:ev value:value];
++    rn_qstep(RN_QS_SIGNAL, 0, (uint64_t)(uintptr_t)event, value);
+ }
++// The present's queue goes on once everything committed to the game's queue so far has run
++void rn_present_after_game(void) {
++    if (!pq4) return;
++    static id<MTLSharedEvent> ev; static uint64_t v;
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    pthread_mutex_lock(&mu);
++    if (!ev) ev = [dev() newSharedEvent];
++    uint64_t value = ++v;
++    rn_queue_signal((__bridge void *)ev, value);
++    [pq4 waitForEvent:ev value:value];
++    rn_qstep(RN_QS_WAIT_EVENT, 1, (uint64_t)(uintptr_t)(__bridge void *)ev, value);
++    pthread_mutex_unlock(&mu);
++}
++// a signal behind the copy just committed to the present's queue, and the wait for it (acquiring the image again)
++static id<MTLSharedEvent> copy_ev;
++uint64_t rn_present_copy_done(void) {
++    if (!pq4) return 0;
++    static uint64_t v; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    pthread_mutex_lock(&mu);
++    if (!copy_ev) copy_ev = [dev() newSharedEvent];
++    uint64_t value = ++v;
++    [pq4 signalEvent:copy_ev value:value];
++    rn_qstep(RN_QS_SIGNAL, 1, (uint64_t)(uintptr_t)(__bridge void *)copy_ev, value);
++    pthread_mutex_unlock(&mu);
++    return value;
++}
++bool rn_present_wait(uint64_t value, uint32_t ms) {
++    if (!value || !copy_ev || copy_ev.signaledValue >= value) return true;
++    return [copy_ev waitUntilSignaledValue:value timeoutMS:ms];
++}
+ 
+ // ---------------- encoders and bindings ----------------
+ static id<MTL4ArgumentTable> new_table(void) {
+@@ -410,11 +617,12 @@
+ void rn_wait_idle(void) {
+     static id<MTLSharedEvent> ev; static uint64_t v;
+     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    if (rn_lost) return;   // (Metal 4)
+     pthread_mutex_lock(&mu);
+     if (!ev) ev = [dev() newSharedEvent];
+     rn_queue_signal((__bridge void *)ev, ++v);
+     uint64_t t0 = rn_now();
+-    if (![ev waitUntilSignaledValue:v timeoutMS:5000]) RN_LOG("device wait idle: timed out\n");
++    if (![ev waitUntilSignaledValue:v timeoutMS:5000]) { char w[16]; rn_wall(w); RN_LOG("device wait idle: timed out (at %s)\n", w); }
+     static uint64_t total; total += rn_now() - t0;
+     rn_defer_drain();   // (Metal 4)
+     if (v <= 5 || v % 100 == 0) RN_LOG("device wait idle: %llu calls, %.1f ms waited in all\n", (unsigned long long)v, total / 1e6);
+--- a/src/render/rn_resource.m	2026-12-21 23:32:23
++++ b/src/render/rn_resource.m	2026-12-21 23:35:37
+@@ -85,6 +85,7 @@
+         }
+         MTL4UpdateSparseBufferMappingOperation op = { .mode = MTLSparseTextureMappingModeMap, .bufferRange = NSMakeRange(p, 1), .heapOffset = o->heap_used++ };
+         [q updateBufferMappings:RN_OBJ(id<MTLBuffer>, b->mtl) heap:RN_OBJ(id<MTLHeap>, o->heaps[o->nheap - 1]) operations:&op count:1];
++        rn_qstep(RN_QS_MAP, 0, 1, 0);   // (Metal 4)
+         o->mapped[p] = 1; o->nmapped++; rn_mem_sparse_mapped += RN_SPARSE_PAGE;
+         if (o->nmapped == 1 || o->nmapped % 64 == 0) RN_LOG("sparse: the %llu MB buffer has %.1f MB mapped\n", (unsigned long long)(b->size >> 20), o->nmapped * (double)RN_SPARSE_PAGE / 1048576.0);
+     }
+@@ -399,6 +400,7 @@
+                     .heapOffset = m ? mo / RN_SPARSE_PAGE : 0,
+                 };
+                 [q updateBufferMappings:RN_OBJ(id<MTLBuffer>, b->mtl) heap:m ? RN_OBJ(id<MTLHeap>, m->heap) : nil operations:&op count:1];
++                rn_qstep(RN_QS_MAP, 0, op.bufferRange.length, 0);   // (Metal 4)
+                 pthread_mutex_lock(&sparse_mu);
+                 SparseMap *sm = sparse_map(b->mtl);
+                 for (NSUInteger p = op.bufferRange.location; sm && p < op.bufferRange.location + op.bufferRange.length && p < sm->pages; p++) sm->bound[p] = m != NULL;
+--- a/src/render/rn_rt.m	2026-12-21 23:32:23
++++ b/src/render/rn_rt.m	2026-12-21 23:36:31
+@@ -997,6 +997,13 @@
+ "    dst[i].as = rid;\n"
+ "    dst[i].mask = found ? s.ci_mask >> 24 : 0u;\n"
+ "    atomic_fetch_add_explicit(&stat[found ? 0 : 1], 1u, memory_order_relaxed);\n"
++"    if (!found) {\n"   // (what the reference was: none, or the last one seen, with its place)
++"        if (s.ref == 0ul) atomic_fetch_add_explicit(&stat[4], 1u, memory_order_relaxed);\n"
++"        else { atomic_store_explicit(&stat[5], uint(s.ref), memory_order_relaxed); atomic_store_explicit(&stat[6], uint(s.ref >> 32), memory_order_relaxed);\n"
++"               atomic_store_explicit(&stat[7], i, memory_order_relaxed); atomic_store_explicit(&stat[8], n, memory_order_relaxed);\n"
++"               atomic_store_explicit(&stat[10], nref, memory_order_relaxed); }\n"
++"        if ((s.ci_mask >> 24) == 0u) atomic_fetch_add_explicit(&stat[9], 1u, memory_order_relaxed);\n"
++"    }\n"
+ "    if (dbg.x != 0ul && i < uint(dbg.y)) {\n"   // (RT_RN_RT_TIME=1, a sampled build: what it read, for rt_inst_sample)
+ "        device VkInst *d = reinterpret_cast<device VkInst *>(dbg.x) + i;\n"
+ "        *d = s; d->sbt_flags = found ? 1u : 0u;\n"
+@@ -1013,8 +1020,8 @@
+     return p;
+ }
+ static id<MTLBuffer> inst_stat(void) {   // {instances resolved, instances of no structure}, logged with the build counts
+-    static id<MTLBuffer> b; static dispatch_once_t once;
+-    dispatch_once(&once, ^{ b = [dev() newBufferWithLength:16 options:MTLResourceStorageModeShared]; rn_resident((__bridge void *)b, true); });
++    static id<MTLBuffer> b; static dispatch_once_t once;   // (4 the references that were 0, 5-8 and 10 the last other one, 9 those the game hid)
++    dispatch_once(&once, ^{ b = [dev() newBufferWithLength:64 options:MTLResourceStorageModeShared]; rn_resident((__bridge void *)b, true); });
+     return b;
+ }
+ 
+@@ -1735,7 +1742,26 @@
+                (unsigned long long)builds, (unsigned long long)tlas_builds, (unsigned long long)refits, nslot, as_bytes / 1048576.0, scratch_bytes / 1048576.0,
+                (unsigned long long)regrown, (unsigned long long)compacted, compact_saved / 1048576.0, sv[0], sv[1]);
+         RN_LOG("rt: guard: %llu triangles with impossible coordinates kept out of builds so far\n", (unsigned long long)rn_rt_guard_collapsed());
+-        sv[0] = sv[1] = 0;
++        if (sv[1]) {   // What the instances of no structure named
++            uint64_t ref = (uint64_t)sv[6] << 32 | sv[5]; char what[200] = "none seen";
++            if (ref) {
++                pthread_mutex_lock(&rt_mu);
++                RtSlot *sl = slot_find(ref);
++                if (sl) snprintf(what, sizeof what, "a structure is at that address now (built %d, in the table %s, %u handles)", sl->built, sl->listed ? "yes" : "no: its build is not committed", sl->handles);
++                pthread_mutex_unlock(&rt_mu);
++                if (!sl) {
++                    uint64_t len = 0; bool in = false;
++                    pthread_rwlock_rdlock(&bda_mu);
++                    for (uint32_t i = 0; i < nbda && !in; i++) if (ref >= bda[i].base && ref < bda[i].end) { in = true; len = bda[i].end - bda[i].base; }
++                    pthread_rwlock_unlock(&bda_mu);
++                    if (in) snprintf(what, sizeof what, "no structure is at that address; it is inside a live buffer of %.1f MB", len / 1048576.0);
++                    else snprintf(what, sizeof what, "no structure is at that address, and no live buffer handed out holds it");
++                }
++            }
++            RN_LOG("rt: of the %u instances of no structure: %u named none (reference 0), %u were hidden by the game (mask 0); the last other reference 0x%llx "
++                   "(instance %u of %u, table of %u): %s\n", sv[1], sv[4], sv[9], (unsigned long long)ref, sv[7], sv[8], sv[10], what);
++        }
++        sv[0] = sv[1] = 0; sv[4] = sv[9] = 0; sv[5] = sv[6] = sv[7] = sv[8] = sv[10] = 0;
+         // where the structures' memory is: by kind, and how much of it the last build there does not need
+         uint64_t n[5] = {0}, by[5] = {0}, slack = 0;   // 0 TLAS / no address, 1 updatable, 2 compacted, 3 left as is, 4 waiting
+         struct { uint64_t sz, need; uint32_t gen; int k; } big[8] = {{0}};

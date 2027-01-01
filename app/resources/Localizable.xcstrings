@@ -1,0 +1,667 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "" : {
+
+    },
+    "%arg" : {
+
+    },
+    "%arg of %arg lines" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$arg of %2$arg lines"
+          }
+        }
+      }
+    },
+    "%arg theme" : {
+
+    },
+    "%arg=%arg" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$arg=%2$arg"
+          }
+        }
+      }
+    },
+    "(%arg)" : {
+
+    },
+    "=" : {
+
+    },
+    "About %arg GB in total, a few minutes, only once." : {
+
+    },
+    "About MGT Launcher" : {
+
+    },
+    "Actions for %arg" : {
+
+    },
+    "Add" : {
+
+    },
+    "Add Driver File…" : {
+
+    },
+    "Add Game" : {
+
+    },
+    "Add Game (.exe)…" : {
+
+    },
+    "Add a Game" : {
+
+    },
+    "Allow 4 GB of memory" : {
+
+    },
+    "Already added" : {
+
+    },
+    "Analyze" : {
+
+    },
+    "Analyze %arg" : {
+
+    },
+    "Analyze…" : {
+
+    },
+    "Appearance" : {
+
+    },
+    "Apple Developer Downloads" : {
+
+    },
+    "Apply These Settings" : {
+
+    },
+    "Apply visual fixes" : {
+
+    },
+    "Automatic (recommended)" : {
+
+    },
+    "Automatic uses %arg" : {
+
+    },
+    "Automatic — %arg" : {
+
+    },
+    "Back Up Now" : {
+
+    },
+    "Back Up Saves Now" : {
+
+    },
+    "Back Up Shader Cache…" : {
+
+    },
+    "Before %arg can run on a Mac, it has to prepare its graphics (shaders). This happens once:" : {
+
+    },
+    "Before this first start, MGT Launcher moves the game's own ShaderCache folder to the Trash once, so the game prepares its shaders for this driver." : {
+
+    },
+    "Browse…" : {
+
+    },
+    "Built on Wine, FEX, MGT DXMT, DXVK, MTLd3D, WineMetalGL, MoltenVK, KosmicKrisp, GStreamer, Legendary and nile. Full credits in Settings > About." : {
+
+    },
+    "Cancel" : {
+
+    },
+    "Cancel Download" : {
+
+    },
+    "Cancel Install" : {
+
+    },
+    "Changes are saved when you press Done." : {
+
+    },
+    "Change…" : {
+
+    },
+    "Check Again" : {
+
+    },
+    "Check for Update on %arg…" : {
+
+    },
+    "Check for Updates…" : {
+
+    },
+    "Checks the .exe and its folder and suggests settings" : {
+
+    },
+    "Choose image…" : {
+
+    },
+    "Choose the game's .exe or drop it here. MGT Launcher uses the files where they are." : {
+
+    },
+    "Choose…" : {
+
+    },
+    "Clear" : {
+
+    },
+    "Close" : {
+
+    },
+    "Compatibility Notes" : {
+
+    },
+    "Continue" : {
+
+    },
+    "Continue in Background" : {
+
+    },
+    "Copy" : {
+
+    },
+    "Credits & Licenses" : {
+
+    },
+    "Custom Vulkan Driver…" : {
+
+    },
+    "DLL overrides" : {
+
+    },
+    "Delete Profile…" : {
+
+    },
+    "Delete Shader Cache…" : {
+
+    },
+    "Delete…" : {
+
+    },
+    "Direct3D & OpenGL" : {
+
+    },
+    "Done" : {
+
+    },
+    "Drop an image here to use it as the cover" : {
+
+    },
+    "Duplicate as Custom" : {
+
+    },
+    "Edit Game…" : {
+
+    },
+    "Files not found" : {
+
+    },
+    "Fix…" : {
+
+    },
+    "Follow new lines" : {
+
+    },
+    "Force quit every game and Windows program started by MGT Launcher. Option-click skips the question." : {
+
+    },
+    "Found" : {
+
+    },
+    "From the game's profile" : {
+
+    },
+    "From this game's profile" : {
+
+    },
+    "GRAPHICS DRIVERS" : {
+
+    },
+    "Game" : {
+
+    },
+    "Game Settings" : {
+
+    },
+    "Game name" : {
+
+    },
+    "Game's setting" : {
+
+    },
+    "Games Heroic installed. MGT Launcher uses the files where they are; nothing is copied or moved." : {
+
+    },
+    "Good to know" : {
+
+    },
+    "Graphics" : {
+
+    },
+    "Graphics are picked automatically after installing" : {
+
+    },
+    "Heroic Games Launcher was not found on this Mac." : {
+
+    },
+    "Import %arg Game%arg" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Import %1$arg Game%2$arg"
+          }
+        }
+      }
+    },
+    "Import from Folder…" : {
+
+    },
+    "Import from Heroic" : {
+
+    },
+    "Import from Heroic…" : {
+
+    },
+    "In library" : {
+
+    },
+    "Include DLC" : {
+
+    },
+    "Install" : {
+
+    },
+    "Install from %arg" : {
+
+    },
+    "Install from Amazon" : {
+
+    },
+    "Install from Amazon…" : {
+
+    },
+    "Install from Epic" : {
+
+    },
+    "Install from Epic…" : {
+
+    },
+    "Install from GOG" : {
+
+    },
+    "Install from GOG…" : {
+
+    },
+    "Install from a store, or add an .exe" : {
+
+    },
+    "Install to" : {
+
+    },
+    "Install…" : {
+
+    },
+    "Launch arguments" : {
+
+    },
+    "Launch with Epic login" : {
+
+    },
+    "Log" : {
+
+    },
+    "Look up the game on PCGamingWiki (internet)" : {
+
+    },
+    "MGT" : {
+
+    },
+    "MGT Launcher" : {
+
+    },
+    "MGT Launcher (setup, stores, saves)" : {
+
+    },
+    "MGT Launcher Help" : {
+
+    },
+    "MGT Launcher reads the game's .exe and its folder: 32- or 64-bit, graphics, engine, store files, and whether it's a launcher. Nothing is changed until you apply the results." : {
+
+    },
+    "MGT Launcher saves the prepared graphics so they don't have to be made again. For that, your Mac needs Apple's free Metal compiler:" : {
+
+    },
+    "MGT Launcher uses the bundled Vulkan drivers as they are. When a game quits with shader or pipeline errors, try other graphics in the game's window." : {
+
+    },
+    "MacGameTest Launcher" : {
+
+    },
+    "MacGameTest on YouTube" : {
+
+    },
+    "Manage…" : {
+
+    },
+    "May not work: uses anti-cheat" : {
+
+    },
+    "Metal Toolchain" : {
+
+    },
+    "More actions" : {
+
+    },
+    "More display options" : {
+
+    },
+    "Move to Trash…" : {
+
+    },
+    "NAME" : {
+
+    },
+    "Name" : {
+
+    },
+    "New games use" : {
+
+    },
+    "No backups yet" : {
+
+    },
+    "Not affiliated with or endorsed by Apple, Microsoft, GOG, Epic Games, Amazon or NVIDIA. You need your own copies of the games. Provided as is, without warranty." : {
+
+    },
+    "Not used only" : {
+
+    },
+    "Nothing to change: the current settings fit what was found." : {
+
+    },
+    "Open" : {
+
+    },
+    "Open App Store" : {
+
+    },
+    "Open C Drive" : {
+
+    },
+    "Open Logs Folder" : {
+
+    },
+    "Open Release" : {
+
+    },
+    "Open Xcode" : {
+
+    },
+    "PCGamingWiki: %arg" : {
+
+    },
+    "Pause" : {
+
+    },
+    "Play" : {
+
+    },
+    "Please let it finish. After that, the game starts in about a minute every time." : {
+
+    },
+    "Presets" : {
+
+    },
+    "Ready" : {
+
+    },
+    "Rebuild Shader Cache" : {
+
+    },
+    "Rebuild…" : {
+
+    },
+    "Recent" : {
+
+    },
+    "Refresh" : {
+
+    },
+    "Reload the list from %arg" : {
+
+    },
+    "Remove from Library…" : {
+
+    },
+    "Remove…" : {
+
+    },
+    "Report a Problem…" : {
+
+    },
+    "Reset to Profile Defaults" : {
+
+    },
+    "Restore Saves…" : {
+
+    },
+    "Restore Shader Cache…" : {
+
+    },
+    "Restore…" : {
+
+    },
+    "Resume" : {
+
+    },
+    "Run an Installer…" : {
+
+    },
+    "Running" : {
+
+    },
+    "Runs an .exe, .msi or .bat in this game's Windows setup" : {
+
+    },
+    "Runs with these settings without saving them. Test Run settings are never used by Play." : {
+
+    },
+    "Save…" : {
+
+    },
+    "Search" : {
+
+    },
+    "Search your %arg games" : {
+
+    },
+    "Searches by the game's name and checks the page by its GOG or Steam id when there is one. Only the name and id are sent." : {
+
+    },
+    "Separate setups" : {
+
+    },
+    "Session" : {
+
+    },
+    "Settings for %arg" : {
+
+    },
+    "Shader Cache Fix…" : {
+
+    },
+    "Shader Cache Info…" : {
+
+    },
+    "Shader cache incomplete" : {
+
+    },
+    "Show Log" : {
+
+    },
+    "Show Welcome" : {
+
+    },
+    "Show in Finder" : {
+
+    },
+    "Sign In…" : {
+
+    },
+    "Sign Out" : {
+
+    },
+    "Sign in to %arg" : {
+
+    },
+    "Sign in to %arg to see the games you own." : {
+
+    },
+    "Signed in as %arg" : {
+
+    },
+    "Skipped ones are prepared automatically when you start your first 64-bit or 32-bit game (a few minutes, only once)." : {
+
+    },
+    "Sort" : {
+
+    },
+    "Sort by" : {
+
+    },
+    "Start" : {
+
+    },
+    "Start Playing" : {
+
+    },
+    "Status" : {
+
+    },
+    "Step %arg of %arg" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Step %1$arg of %2$arg"
+          }
+        }
+      }
+    },
+    "Stop" : {
+
+    },
+    "Stop All" : {
+
+    },
+    "Stopped. Nothing was changed." : {
+
+    },
+    "Store" : {
+
+    },
+    "Suggested settings" : {
+
+    },
+    "Syncing saves…" : {
+
+    },
+    "Test Run" : {
+
+    },
+    "Test Run settings" : {
+
+    },
+    "Tested" : {
+
+    },
+    "The first start takes a while — that's normal." : {
+
+    },
+    "The icon in Finder and Launchpad always stays Ember." : {
+
+    },
+    "Theme" : {
+
+    },
+    "This Mac: %arg" : {
+
+    },
+    "Try Again" : {
+
+    },
+    "Uninstall…" : {
+
+    },
+    "Untested with MGT Launcher. Try a Test Run first." : {
+
+    },
+    "Update Windows Setup" : {
+
+    },
+    "Verify and Repair Files" : {
+
+    },
+    "Vulkan" : {
+
+    },
+    "Waiting" : {
+
+    },
+    "Waiting for Xcode from the App Store. The App Store shows its progress; this window notices when Xcode is installed. Then open Xcode once to accept Apple's licence." : {
+
+    },
+    "What you need for quick starts" : {
+
+    },
+    "Will finish at the first game" : {
+
+    },
+    "Windows setup" : {
+
+    },
+    "Without these the game still works, but every start repeats part of the preparation (5–10 minutes or more)." : {
+
+    },
+    "Your variables for this game" : {
+
+    },
+    "dinput8=n,b;xinput1_3=n" : {
+
+    },
+    "value" : {
+
+    },
+    "·" : {
+
+    },
+    "· %arg" : {
+
+    },
+    "· Untested" : {
+
+    },
+    "—" : {
+
+    },
+    "— %arg" : {
+
+    },
+    "•" : {
+
+    }
+  },
+  "version" : "1.0"
+}

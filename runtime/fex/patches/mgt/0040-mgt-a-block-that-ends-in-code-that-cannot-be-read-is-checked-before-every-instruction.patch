@@ -1,0 +1,42 @@
+Subject: mgt: a block that ends in code that cannot be read is checked before every instruction
+
+In the mode that checks a block's bytes once, where the block starts, the check covered the block's last instruction
+also when the decoder could read it only in part (an instruction that runs across the end of a page into a page that
+is closed). The decoder puts zero for the bytes it could not read, so the check compared memory with a made-up byte
+and failed on every entry, before the block's first instruction ran. The thread translated the same block without
+end: a protected game did not start (about 90,000 failed checks a second on one entry address).
+
+Such a block now gets the check before every instruction, as in the mode without block checks: its readable
+instructions run, and the instruction that cannot be read starts a block of its own, which raises the fault to the
+program. These blocks are rare, so the block mode's gain stays.
+
+---
+diff -ruN a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 22:21:38
++++ b/FEXCore/Source/Interface/Core/Core.cpp	2026-12-06 22:21:38
+@@ -910,7 +910,15 @@
+           EmitChangedExit(Thread->OpDispatcher->CondJump(CodeChanged), ResumeAddress);
+         };
+ 
+-        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
++        // MGT (trial): a block checked at its start whose decode did not end well (its last instruction runs into code
++        // that cannot be read, or is invalid) keeps a check before every instruction instead. The decoder has such an
++        // instruction's bytes only in part and puts zero for the rest; a check of the whole block where it starts
++        // compared memory with that zero and failed on every entry, before the block's first instruction ran: the
++        // thread translated the same block again without end (a protected game whose code crosses into a page that
++        // is still closed: about 90,000 failed checks a second, no start). With a check before every instruction the
++        // instructions before it run, and the failed one starts a block of its own, as it does without this mode.
++        const bool MGTCheckEach = !HbInlineUnit && Block.CheckAtBlockStart && Block.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS;
++        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection || MGTCheckEach) {
+           EmitCodeCheck(InstAddress, DecodedInfo->InstSize, InstAddress);
+         } else if ((HbInlineUnit || Block.CheckAtBlockStart) && i == 0) {
+           // Highball HB_FEX_SMC_INLINE: an inline unit checks each of its blocks once, where the block starts, over
+@@ -989,7 +997,7 @@
+           const uint64_t HbWritesBefore = Thread->OpDispatcher->GuestMemoryWrites;
+           std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
+           HbCheckAfterWrite = HbInlineUnit && Thread->OpDispatcher->GuestMemoryWrites != HbWritesBefore;
+-          MGTCheckAfterStore = !HbInlineUnit && Block.CheckAtBlockStart && !Block.ForceFullSMCDetection &&
++          MGTCheckAfterStore = !HbInlineUnit && Block.CheckAtBlockStart && !Block.ForceFullSMCDetection && !MGTCheckEach &&
+                                Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL && Thread->OpDispatcher->GuestMemoryWrites != HbWritesBefore;
+           HbSingleWrite = Thread->OpDispatcher->GuestMemoryWrites == HbWritesBefore + 1;
+           if (Thread->OpDispatcher->HadDecodeFailure()) {

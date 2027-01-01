@@ -1,0 +1,114 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: the shared code store grows, by variable
+
+The store all threads translate into holds 128 MB; full, it is emptied and everything is translated again. A game whose
+code does not fit (ARC Raiders: blocks of 16 instructions with a check before each, about 1.8 GB written in 10 seconds,
+1.7 million of 2 million translations made again) never comes to rest. With MGT_FEX_SHARED_GROW_MB=<MB> (up to 2048; not
+set or 128 and less: as before) the shared store takes that much address space and doubles in place when it is full, so
+every translation stays; only at the end of it it is emptied. Pages nobody wrote to take no memory. Blocks further apart
+than a branch reaches link through their own address, as in a thread's own store, which can be this big already.
+---
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -888,6 +888,10 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+       if (IsPrivateCodeBuffer() && MGTDiag::On()) {
+         MGTDiag::Event(fextl::fmt::format("own store full at {} MB: all of it dropped", CurrentCodeBuffer->SizeInUse() >> 20));
+       }
++      // MGT: and the shared one, if it may (MGT_FEX_SHARED_GROW_MB)
++      if (!IsPrivateCodeBuffer() && SharedCodeBuffers.GrowLatest(CurrentCodeBuffer.get(), Size)) {
++        continue;
++      }
+       // If it didn't fit then clear the buffer and try again.
+       // This has the possibility of migrating the SharedCodeBuffer. See above in `Arm64JITCore::ClearCache()`
+       MGTDiag::Count(IsPrivateCodeBuffer() ? MGTDiag::Counter::PrivateFull : MGTDiag::Counter::SharedFull);
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -54,6 +54,37 @@ bool CodeBuffer::Grow() {
+   return true;
+ }
+ 
++bool CodeBuffer::GrowShared(size_t Size) {
++  if (static_cast<size_t>(CodeBufferEnd.load() - CodeBufferOffset.load()) > Size && CodeBufferOffset.load() < CodeBufferEnd.load()) {
++    return true; // another thread made the room
++  }
++  const size_t More = std::min(UsedSize, AllocatedSize - UsedSize);
++  if (More < Size + FEXCore::Utils::FEX_PAGE_SIZE) {
++    return false;
++  }
++  UsedSize += More;
++  CodeBufferEnd = Ptr + UsedSize - FEXCore::Utils::FEX_PAGE_SIZE;
++  return true;
++}
++
++// MGT: MGT_FEX_SHARED_GROW_MB, see GrowShared; 0: the shared buffer is replaced by one of twice the size, up to 128 MB
++static size_t SharedGrowLimit() {
++  static const size_t Size = [] {
++    const char* Setting = std::getenv("MGT_FEX_SHARED_GROW_MB");
++    const size_t MB = Setting && Setting[0] ? std::strtoull(Setting, nullptr, 10) : 0;
++    return MB > 128 ? std::min<size_t>(MB, 2048) << 20 : 0;
++  }();
++  return Size;
++}
++
++bool SharedCodeBufferManager::GrowLatest(const CodeBuffer* Full, size_t Size) {
++  if (!SharedGrowLimit()) {
++    return false;
++  }
++  std::scoped_lock lk {LatestLock};
++  return Latest && Latest.get() == Full && Latest->GrowShared(Size);
++}
++
+ void CodeBuffer::GiveBackGrowth() {
+   GrownByAll.fetch_sub(std::exchange(Grown, 0));
+ }
+@@ -128,7 +159,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+   }
+ #endif
+ 
+-  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
++  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers, SharedGrowLimit());
+ 
+   Latest = Buffer;
+ 
+@@ -184,7 +215,7 @@ static size_t HbPrivateCodeBufferSize() {
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocatePrivateCodeBuffer() {
+   // MGT: a size that was asked for stays that size; without one the buffer starts as big as the shared one is and grows
+   const size_t Asked = HbPrivateCodeBufferSize();
+-  auto Buffer = fextl::make_shared<CodeBuffer>(std::max(GetLatest()->TotalAllocationSize(), Asked), NameJITBuffers, Asked ? 0 : GrowLimit());
++  auto Buffer = fextl::make_shared<CodeBuffer>(std::max(std::min(GetLatest()->TotalAllocationSize(), MAX_CODE_SIZE), Asked), NameJITBuffers, Asked ? 0 : GrowLimit());
+   OnCodeBufferAllocated(Buffer);
+   return Buffer;
+ }
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -88,6 +88,8 @@ struct CodeBuffer {
+   // MGT: uses twice as much of the reserved space, in place, so every translation stays. Only for a buffer of one
+   // thread's own, by that thread. False: nothing left of this buffer's space or of what all of them may grow by.
+   bool Grow();
++  // MGT: the same for the shared one, under LatestLock, not counted with the threads' own. More than Size bytes free: true.
++  bool GrowShared(size_t Size);
+   // MGT: the buffer is on its way out: what it grew by is free for the others now, not when its last user is gone
+   void GiveBackGrowth();
+   // MGT: how much of the space is filled before the buffer counts as full
+@@ -107,7 +109,7 @@ struct CodeBuffer {
+ 
+ private:
+   uint8_t* Ptr;
+-  uint8_t* CodeBufferEnd;
++  std::atomic<uint8_t*> CodeBufferEnd {}; // MGT: atomic, GrowShared moves it while other threads allocate
+   size_t AllocatedSize; // including guard page; see UsableSize()
+   size_t UsedSize;      // MGT: how much of AllocatedSize is filled before the buffer counts as full, guard page included
+   size_t Grown {};      // MGT: by how much Grow raised UsedSize, taken from what all buffers may grow by
+@@ -139,6 +141,9 @@ public:
+   // MGT: Full is the buffer that had no room. If another thread replaced it already, that newer one is returned.
+   fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(const CodeBuffer* Full);
+ 
++  // MGT: makes room for Size bytes in Full, if it is still the newest one and may grow (MGT_FEX_SHARED_GROW_MB)
++  bool GrowLatest(const CodeBuffer* Full, size_t Size);
++
+   // Allocate a new CodeBuffer with maximum internal size.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();

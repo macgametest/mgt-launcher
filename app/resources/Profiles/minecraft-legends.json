@@ -1,0 +1,31 @@
+{
+  "id": "minecraft-legends",
+  "name": "Minecraft Legends",
+  "titles": [
+    "Minecraft Legends - Windows"
+  ],
+  "order": 62,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9N98Z825TNFW"
+    }
+  ],
+  "exeNames": [
+    "MinecraftLegends.Windows.exe"
+  ],
+  "folderNames": [
+    "Minecraft Legends"
+  ],
+  "defaultDriver": "d3dmetal",
+  "nvidiaDLSS": true,
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit, from the Xbox store. It runs on FEX; on CrossArchitecture it crashed.",
+  "shortNote": "On FEX: it crashed on CrossArchitecture.",
+  "checkedByDefault": false
+}

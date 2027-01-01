@@ -1,0 +1,21 @@
+The Metal HUD's line names this driver and its version (src/dxmt/mgt_version.h, written by build.sh).
+
+MGT: the Metal HUD's line names our build and its version (mgt_version.h, written by build.sh).
+--- a/src/dxmt/dxmt_info.cpp
++++ b/src/dxmt/dxmt_info.cpp
+@@ -1,5 +1,5 @@
+ #include "util_string.hpp"
+-#include <version.h>
++#include "mgt_version.h"
+ 
+ namespace dxmt {
+ 
+@@ -35,7 +35,7 @@
+     feature_level_text = "12_1";
+     break;
+   }
+-  return str::format("DXMT D3D", ApiVersion, " FL_", feature_level_text, " ", DXMT_VERSION);
++  return str::format(MGT_DRIVER_VERSION, " D3D", ApiVersion);
+ }
+ 
+ } // namespace dxmt

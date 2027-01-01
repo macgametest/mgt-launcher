@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: ARM64EC: a hooked KiUserExceptionDispatcher finds the stack of an x64 PC
+
+A program that hooks KiUserExceptionDispatcher in its x64 form finds the context at the stack pointer, the exception
+record 0x4f0 bytes above it and the machine frame at 0x590, as on Windows and in Wine on x86-64. Before, it was called
+like a function, with a return address and other distances. The function has its unwind data too.
+---
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -47,6 +47,21 @@ struct xcontext
+ 
+ C_ASSERT( sizeof(struct xcontext) == 0x670 );
+ 
++/* stack of an x64 exception dispatcher, as Windows and signal_x86_64.c have it; programs that hook the dispatcher rely on it */
++struct x64_exception_frame
++{
++    ARM64EC_NT_CONTEXT c;            /* 000 */
++    CONTEXT_EX         c_ex;         /* 4d0 */
++    EXCEPTION_RECORD   rec;          /* 4f0 */
++    ULONG64            align;        /* 588 */
++    ULONG64            rip, cs, eflags, rsp, ss;  /* 590 machine frame */
++    ULONG64            align2;       /* 5b8 */
++    char               xs[sizeof(XSTATE) + 64];   /* 5c0 */
++};
++C_ASSERT( offsetof( struct x64_exception_frame, rec ) == 0x4f0 );
++C_ASSERT( offsetof( struct x64_exception_frame, rip ) == 0x590 );
++C_ASSERT( sizeof(struct x64_exception_frame) == 0x740 );
++
+ static void init_xcontext_flags( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx, ULONG flags );
+ static void init_x64_stubs(void);
+ static void set_x64_capture(void);
+@@ -85,6 +100,7 @@ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX] = { [PF_AVX_IN
+ 
+ static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
+ extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
++extern void KiUserExceptionDispatcher_enter(void) asm("mgt_enter_x64_exception_dispatcher");  /* signal_x86_64.c */
+ 
+ /* (Highball 0027's union ARM64EC_NT_XCONTEXT, init_x64_xcontext and context_arm_to_x64_ex: replaced by 11.22's
+  * struct xcontext and init_xcontext_flags, see docs/XBOX-WINE-BASE.md 0027) */
+@@ -2425,6 +2441,26 @@ static void fix_x64_exception( EXCEPTION_RECORD *rec, CONTEXT *context, NTSTATUS
+     if (fault) context->EFlags |= 0x10000;  /* the resume flag, as the processor sets it for a fault */
+ }
+ 
++/* the frame is right below the xcontext, see KiUserExceptionDispatcher */
++static void init_x64_exception_frame( const EXCEPTION_RECORD *rec, const struct xcontext *context )
++{
++    struct x64_exception_frame *frame = (struct x64_exception_frame *)context - 1;
++    const XSTATE *src = (const XSTATE *)(((ULONG_PTR)context->xs + 63) & ~63ull);
++    XSTATE *xs = (XSTATE *)(((ULONG_PTR)frame->xs + 63) & ~63ull);
++
++    frame->c = context->c;
++    frame->c_ex = context->c_ex;
++    frame->c_ex.XState.Offset = (char *)xs - (char *)&frame->c_ex;
++    frame->c_ex.All.Length = sizeof(CONTEXT) + frame->c_ex.XState.Offset + frame->c_ex.XState.Length;
++    *xs = *src;
++    frame->rec    = *rec;
++    frame->rip    = frame->c.AMD64_Context.Rip;
++    frame->cs     = frame->c.AMD64_Context.SegCs;
++    frame->eflags = frame->c.AMD64_Context.EFlags;
++    frame->rsp    = frame->c.AMD64_Context.Rsp;
++    frame->ss     = frame->c.AMD64_Context.SegSs;
++}
++
+ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, struct xcontext *context, ARM64_NT_CONTEXT *arm_ctx )
+ {
+     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+@@ -2438,7 +2474,10 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
+     /* call x64 dispatcher if the thunk or the function pointer was modified */
+     if (pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
+                                              sizeof(KiUserExceptionDispatcher_orig) ))
+-        return KiUserExceptionDispatcher_thunk;
++    {
++        init_x64_exception_frame( rec, context );
++        return KiUserExceptionDispatcher_enter;
++    }
+     return NULL;
+ }
+ 
+@@ -2449,12 +2488,13 @@ void __attribute__((naked)) KiUserExceptionDispatcher( EXCEPTION_RECORD *rec, CO
+ {
+     asm( ".seh_proc \"#KiUserExceptionDispatcher\"\n\t"
+          ".seh_context\n\t"
+-         "sub sp, sp, #0x670\n\t"       /* sizeof(xcontext) */
+-         ".seh_stackalloc 0x670\n\t"
++         "sub sp, sp, #0xdb0\n\t"       /* sizeof(x64_exception_frame) + sizeof(xcontext) */
++         ".seh_stackalloc 0xdb0\n\t"
+          ".seh_endprologue\n\t"
+-         "add x0, sp, #0x3b0+0x670\n\t" /* rec */
+-         "mov x1, sp\n\t"               /* context */
+-         "add x2, sp, #0x670\n\t"       /* arm_ctx (context + 1) */
++         "add x0, sp, #0xdb0\n\t"
++         "add x0, x0, #0x3b0\n\t"       /* rec */
++         "add x1, sp, #0x740\n\t"       /* context */
++         "add x2, sp, #0xdb0\n\t"       /* arm_ctx (context + 1) */
+          "bl \"#prepare_exception_arm64ec\"\n\t"
+          "cbz x0, 1f\n\t"
+          /* bypass exit thunk to avoid messing up the stack */
+@@ -2462,8 +2502,9 @@ void __attribute__((naked)) KiUserExceptionDispatcher( EXCEPTION_RECORD *rec, CO
+          "ldr x16, [x16, #:lo12:__os_arm64x_dispatch_call_no_redirect]\n\t"
+          "mov x9, x0\n\t"
+          "blr x16\n"
+-         "1:\tadd x0, sp, #0x3b0+0x670\n\t" /* rec */
+-         "mov x1, sp\n\t"                   /* context */
++         "1:\tadd x0, sp, #0xdb0\n\t"
++         "add x0, x0, #0x3b0\n\t"           /* rec */
++         "add x1, sp, #0x740\n\t"           /* context */
+          "bl #dispatch_exception\n\t"
+          "brk #1\n\t"
+          ".seh_endproc" );
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -178,16 +178,33 @@ __ASM_GLOBAL_FUNC( invoke_arm64ec_syscall,
+  *		KiUserExceptionDispatcher (NTDLL.@)
+  */
+ __ASM_GLOBAL_FUNC( "EXP+#KiUserExceptionDispatcher",
++                   ".seh_pushframe\n\t"
++                   ".seh_stackalloc 0x590\n\t"
++                   ".seh_savereg %rbx,0x90\n\t"
++                   ".seh_savereg %rbp,0xa0\n\t"
++                   ".seh_savereg %rsi,0xa8\n\t"
++                   ".seh_savereg %rdi,0xb0\n\t"
++                   ".seh_savereg %r12,0xd8\n\t"
++                   ".seh_savereg %r13,0xe0\n\t"
++                   ".seh_savereg %r14,0xe8\n\t"
++                   ".seh_savereg %r15,0xf0\n\t"
++                   ".seh_endprologue\n\t"
+                    "cld\n\t"
+                    "mov pWow64PrepareForException(%rip),%rax\n\t"
+                    "test %rax,%rax\n\t"
+                    "jz 1f\n\t"
+-                   "subq $0x28,%rsp\n\t"
+-                   "leaq 0x30+0x3b0+0x670(%rsp),%rcx\n\t" /* rec: after the xcontext (0x670), as in signal_arm64ec.c */
+-                   "leaq 0x30(%rsp),%rdx\n\t"             /* context */
++                   "mov %rsp,%rdx\n\t"           /* context */
++                   "lea 0x4f0(%rsp),%rcx\n\t"    /* rec, see x64_exception_frame in signal_arm64ec.c */
+                    "call *%rax\n"
+-                   "addq $0x28,%rsp\n"
+-                   "1:\tret" )
++                   "1:\tmov %rsp,%rdx\n\t"
++                   "lea 0x4f0(%rsp),%rcx\n\t"
++                   "call \"#dispatch_exception\"\n\t"
++                   "int3" )
++
++/* the emulator enters x64 code with a return address on the stack, the dispatcher has none */
++__ASM_GLOBAL_FUNC( mgt_enter_x64_exception_dispatcher,
++                   "lea 8(%rsp),%rsp\n\t"
++                   "jmp \"EXP+#KiUserExceptionDispatcher\"" )
+ 
+ #else  /* __arm64ec_x64__ */
+ 

@@ -1,0 +1,36 @@
+Subject: base/0005-0023-loader-arm64-macos-4k-pages.patch
+
+base/0005-0023-loader-arm64-macos-4k-pages.patch
+reworked: 11.23's preloader_exec does the 4 KB exec; ours adds only the off switch (MGT_NO_4K_PAGES, HB_NO_4K_PAGES) and the failure line. ASLR stays on, as in 11.23
+---
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 4f0a5e490996a94e9f1baf18a27181b225da5023..8eb1491081caed82fca3e76bf1484a0235495705 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -469,12 +469,20 @@ static void preloader_exec( char **argv )
+     execv( argv[0], argv );
+     free( argv[0] );
+ #elif defined(__APPLE__) && defined(__aarch64__)
+-    posix_spawnattr_t attr;
+-    posix_spawnattr_init( &attr );
+-    posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC );
+-    posix_spawnattr_set_4k_page_size_np( &attr );
+-    posix_spawn( NULL, argv[1], NULL, &attr, argv + 1, *_NSGetEnviron() );
+-    posix_spawnattr_destroy( &attr );
++    /* MGT_NO_4K_PAGES=1 (or HB_NO_4K_PAGES=1) keeps the host's 16 KB pages, for diagnosis */
++    if (!getenv( "MGT_NO_4K_PAGES" ) && !getenv( "HB_NO_4K_PAGES" ))
++    {
++        posix_spawnattr_t attr;
++        int ret;
++
++        posix_spawnattr_init( &attr );
++        posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC );
++        if (!(ret = posix_spawnattr_set_4k_page_size_np( &attr )))
++            ret = posix_spawn( NULL, argv[1], NULL, &attr, argv + 1, *_NSGetEnviron() );  /* returns only on failure */
++        posix_spawnattr_destroy( &attr );
++        fprintf( stderr, "wine: 4 KB page exec of %s failed: %d (%s), continuing with host pages\n",
++                 argv[1], ret, strerror(ret) );
++    }
+ #endif
+     execv( argv[1], argv + 1 );
+ }

@@ -1,0 +1,227 @@
+Subject: base/0032-0052-ntdll-arm64-macos-map-jit-and-direct-continue.patch reworked for 11.23
+
+base/0032-0052-ntdll-arm64-macos-map-jit-and-direct-continue.patch reworked for 11.23
+MAP_JIT on 11.23's own W^X (write_exec_disallowed, mprotect_exec) instead of Highball's jit ranges; the direct
+continue re-enables Apple's x18 ABI and loads the TEB into x18 before entering the emulator. Both on unless
+MGT_FEX_PROTECTED_CODE=0 (mgt_protected_code_enabled); HB_DIRECT_CONTINUE and HB_FEX_MAPJIT are no longer read.
+Integration: if a debug-register patch adds x64_debug_to_emulator to usr2_handler, the direct path calls it too.
+---
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 5f38185310196f002758134d3f9c029e5f7f4605..a40fe139d53c0cf6560105ef16ba3571ab936570 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1878,12 +1878,53 @@ void signal_init_process( TEB *teb )
+ /***********************************************************************
+  *           syscall_dispatcher_return_slowpath
+  */
+-void syscall_dispatcher_return_slowpath(void)
++#ifdef __APPLE__
++/* Programs that continue emulated code from a syscall (NtContinue from an x64 exception handler, some copy
++ * protections thousands of times a second) restored that context through raise(SIGUSR2) and usr2_handler. The emulator
++ * reloads every register from the context the dispatcher finds on its stack, so the switch needs only the stack
++ * pointer, the entry point, the floating-point control registers and x18 (the TEB): made here directly, without the
++ * signal round trip. On unless MGT_FEX_PROTECTED_CODE=0. */
++extern void enter_emulation_dispatcher( void *sp, void *pc, ULONG_PTR fpcr, ULONG_PTR fpsr, ULONG_PTR teb );
++__ASM_GLOBAL_FUNC( enter_emulation_dispatcher,
++                   "msr fpcr, x2\n\t"
++                   "msr fpsr, x3\n\t"
++                   "mov x18, x4\n\t"
++                   "mov sp, x0\n\t"
++                   "br x1" )
++#endif
++
++/* Returns its argument (the syscall's x0) when the dispatcher can finish the return itself. */
++ULONG_PTR syscall_dispatcher_return_slowpath( ULONG_PTR x0 )
+ {
+ #ifdef __APPLE__
++    struct thread_data *data = get_thread_data();
++    struct syscall_frame *frame = get_syscall_frame( data );
++
+     os_set_custom_x18_abi_enabled( false );
++
++    if (frame && (frame->restore_flags & RESTORE_FLAGS_EMULATION) && mgt_protected_code_enabled())
++    {
++        /* a plain return into a native thunk (x16 == pc, x17 == sp): the dispatcher restores it, no signal needed */
++        if (!is_emulated_code( frame->pc ) && frame->x[16] == frame->pc && frame->x[17] == frame->sp)
++        {
++            os_set_custom_x18_abi_enabled( true );
++            return x0;
++        }
++        if (is_emulated_code( frame->pc ))
++        {
++            CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
++
++            data->teb->ChpeV2CpuAreaInfo->InSimulation = 1;
++            user_context->ContextFlags = CONTEXT_FULL;
++            NtGetContextThread( GetCurrentThread(), user_context );
++            x64_debug_to_emulator( data, user_context );
++            os_set_custom_x18_abi_enabled( true );
++            enter_emulation_dispatcher( user_context, pKiUserEmulationDispatcher, frame->fpcr, frame->fpsr, frame->x[18] );
++        }
++    }
+ #endif
+     raise( SIGUSR2 );
++    return x0;
+ }
+ 
+ /***********************************************************************
+@@ -2099,14 +2140,16 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+ #endif
+                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
+                    "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
+-                   "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
++                   "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n\t"
++                   "ldr w16, [sp, #0x10c]\n"   /* the slow path may return (x0 kept): reload the flags */
+                    "1:\ttbz x16, #1, 2f\n"      /* CONTEXT_INTEGER */
+                    "ldp x12, x13, [sp, #0x80]\n\t" /* frame->x[16..17] */
+                    "ldp x14, x15, [sp, #0xf8]\n\t" /* frame->sp, frame->pc */
+                    "cmp x12, x15\n\t"              /* frame->x16 == frame->pc? */
+                    "ccmp x13, x14, #0, eq\n\t"     /* frame->x17 == frame->sp? */
+                    "beq 1f\n\t"                    /* take slowpath if unequal */
+-                   "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
++                   "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n\t"
++                   "ldr w16, [sp, #0x10c]\n"
+                    "1:\tldp x0, x1, [sp, #0x00]\n\t"
+                    "ldp x2, x3, [sp, #0x10]\n\t"
+                    "ldp x4, x5, [sp, #0x20]\n\t"
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 23e2263ea47a05c2a0061e3b63f2be22ea502e14..f99171940445a53cf6e6b91d025bf24569f99bd4 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2691,6 +2691,16 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+         return status;
+     }
+ 
++#ifdef __APPLE__
++    case 0x7fe: /* the calling thread writes (1) or executes (0) MAP_JIT memory (the emulator's code buffers) */
++    {
++        if (length != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
++        if (handle != GetCurrentThread()) return STATUS_INVALID_PARAMETER;
++        pthread_jit_write_protect_np( !*(const ULONG *)data );
++        return STATUS_SUCCESS;
++    }
++#endif
++
+     case ThreadWineNativeThreadName:
+     {
+         const THREAD_NAME_INFORMATION *info = data;
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 81b54718fff44f947df152ff7880da5fe83b0c53..075980b2f3bd6d6f54b0408c86aad3185abbedab 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -345,6 +345,7 @@ extern void virtual_fill_image_information( const struct pe_image_info *pe_info,
+ extern void *get_builtin_so_handle( void *module );
+ extern NTSTATUS set_builtin_unixlib_name( void *module, const char *name );
+ extern BOOL is_emulated_code( ULONG_PTR ptr );
++extern BOOL mgt_protected_code_enabled(void);
+ 
+ extern NTSTATUS get_thread_ldt_entry( HANDLE handle, THREAD_DESCRIPTOR_INFORMATION *info, ULONG len );
+ extern void *get_native_context( CONTEXT *context );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index d91f2b0d69c43a785d8c2a7fccd98f80193f0bc9..e8c18f0a988596b05f7dceffbc6e1735e58028c2 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -293,6 +293,50 @@ static inline BOOL is_write_exec_fault( const void *addr, BYTE vprot )
+     return needs_force_exec( addr ) && (vprot & VPROT_READ); /* forced exec */
+ }
+ 
++/* Settings for programs that rewrite their own code, on unless MGT_FEX_PROTECTED_CODE=0 (the emulator reads the same
++ * switch): MAP_JIT code buffers for the emulator (below) and the direct continue (signal_arm64.c). */
++BOOL mgt_protected_code_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *env = getenv( "MGT_FEX_PROTECTED_CODE" );
++        enabled = !(env && !strcmp( env, "0" ));
++    }
++    return enabled;
++}
++
++#ifdef __APPLE__
++/* The emulator's own code buffers (allocations carrying MEM_EXTENDED_PARAMETER_EC_CODE with PAGE_EXECUTE_READWRITE) are
++ * mapped MAP_JIT and kept read-write-execute; the emulator flips its own thread between writing and executing with
++ * NtSetInformationThread class 0x7fe (pthread_jit_write_protect_np), so W^X never flips these pages here. */
++#define VPROT_MAPJIT      0x2000  /* an emulator code buffer that wants MAP_JIT */
++#define VPROT_MAPJIT_DONE 0x4000  /* and is mapped so */
++
++/* MAP_JIT refuses MAP_FIXED on macOS, and every view lives in a reserved area, so the fresh (still zero) view is
++ * unmapped and mapped again with its address as a hint; the kernel keeps the hint for a range that is free. */
++static int remap_jit( struct file_view *view )
++{
++    void *base = view->base;
++    size_t size = ROUND_SIZE( 0, view->size, host_page_mask );
++    void *ptr;
++
++    munmap( base, size );
++    ptr = mmap( base, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0 );
++    if (ptr == base)
++    {
++        view->protect |= VPROT_MAPJIT_DONE;
++        return 0;
++    }
++    WARN( "MAP_JIT remap of %p-%p gave %p\n", base, (char *)base + size, ptr );
++    if (ptr != MAP_FAILED) munmap( ptr, size );
++    view->protect &= ~VPROT_MAPJIT;
++    if (mmap( base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0 ) == MAP_FAILED)
++        ERR( "could not map %p-%p back: %s\n", base, (char *)base + size, strerror(errno) );
++    return -1;
++}
++#endif
++
+ /* mmap() anonymous memory at a fixed address */
+ void *anon_mmap_fixed( void *start, size_t size, int prot, int flags )
+ {
+@@ -1773,6 +1817,17 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image
+  */
+ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
+ {
++#ifdef __APPLE__
++    if (write_exec_disallowed && (unix_prot & PROT_WRITE) && (unix_prot & PROT_EXEC))
++    {
++        struct file_view *view = find_view( base, 0 );
++        if (view && (view->protect & VPROT_MAPJIT))
++        {
++            if (view->protect & VPROT_MAPJIT_DONE) return mprotect( base, size, unix_prot ); /* MAP_JIT: RWX is real */
++            if (!remap_jit( view )) return 0;                                             /* fresh view: now MAP_JIT */
++        }
++    }
++#endif
+     if (write_exec_disallowed && (unix_prot & PROT_WRITE))
+         return mprotect( base, size, unix_prot & ~PROT_EXEC );
+ 
+@@ -4620,6 +4675,20 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+ 
+     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+     vprot = get_host_page_vprot( page );
++#ifdef __APPLE__
++    if (write_exec_disallowed && (err == EXCEPTION_WRITE_FAULT || err == EXCEPTION_EXECUTE_FAULT))
++    {
++        struct file_view *view = find_view( addr, 0 );
++        if (view && (view->protect & VPROT_MAPJIT_DONE))
++        {
++            /* a write from a thread in execute mode or the other way round: the emulator's fault, not ours */
++            WARN( "fault %lx at %p in a MAP_JIT buffer\n", (unsigned long)err, addr );
++            mutex_unlock( &virtual_mutex );
++            rec->ExceptionCode = STATUS_ACCESS_VIOLATION;
++            return STATUS_ACCESS_VIOLATION;
++        }
++    }
++#endif
+ 
+ #if defined(__APPLE__) && defined(__x86_64__)
+     /* Rosetta on Apple Silicon misreports certain write faults as read faults. */
+@@ -5145,6 +5214,13 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+             else status = map_view_ex( &view, base, size, type, vprot, limit_low, limit_high,
+                                        align ? align - 1 : granularity_mask, TRUE );
+ 
++#ifdef __APPLE__
++            /* mapped without execute: the protection pass below remaps it MAP_JIT (remap_jit) */
++            if (status == STATUS_SUCCESS && write_exec_disallowed && mgt_protected_code_enabled() &&
++                (attributes & MEM_EXTENDED_PARAMETER_EC_CODE) && (vprot & VPROT_EXEC) && (vprot & VPROT_WRITE) &&
++                (type & MEM_COMMIT))
++                view->protect |= VPROT_MAPJIT;
++#endif
+             if (status == STATUS_SUCCESS)
+             {
+                 base = view->base;

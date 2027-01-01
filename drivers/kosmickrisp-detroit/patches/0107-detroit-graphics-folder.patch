@@ -1,0 +1,39 @@
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -124,11 +124,15 @@
+ {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+-      const char *dir = getenv("KK_DETROIT_STORE");
++      /* MGT_GRAPHICS_DIR is the one override for both Detroit drivers (KK_DETROIT_STORE still read); without it the
++       * store is MGT-Graphics/kosmickrisp-detroit in the game's folder (the working folder) when it is there. */
++      const char *dir = getenv("MGT_GRAPHICS_DIR");
++      if (dir == NULL || dir[0] == 0)
++         dir = getenv("KK_DETROIT_STORE");
+       if (dir == NULL) {
+          BOOL is_dir = NO;
+          NSString *beside = [[[NSFileManager defaultManager] currentDirectoryPath]
+-            stringByAppendingPathComponent:@"MGT-KosmicKrisp-Store.noindex"];
++            stringByAppendingPathComponent:@"MGT-Graphics/kosmickrisp-detroit"];
+          if ([[NSFileManager defaultManager] fileExistsAtPath:beside isDirectory:&is_dir] && is_dir)
+             dir = strdup(beside.fileSystemRepresentation);
+       }
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -873,12 +873,15 @@
+  * handles a size of 2 GB or more wrongly (it stops at 98%); above 4 GB it
+  * saves only a part. A compiled shader is found by its key without them; only
+  * a shader that is not in the cache is preprocessed again. */
++bool mtl_store_enabled(void);
++
+ bool
+ vk_pipeline_cache_object_left_out(const struct vk_pipeline_cache_object *obj)
+ {
++   /* Whether the store is in use, wherever its folder came from (a variable or the default next to the game). */
+    static int left_out = -1;
+    if (left_out < 0)
+-      left_out = getenv("KK_DETROIT_STORE") != NULL;
++      left_out = mtl_store_enabled();
+    return left_out && obj->ops == &pipeline_precomp_shader_cache_ops;
+ }
+ 

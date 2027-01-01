@@ -1,0 +1,54 @@
+{
+  "id": "doometernal",
+  "name": "DOOM Eternal",
+  "order": 1,
+  "engineProfile": "doometernal",
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1344230395",
+      "catalogId": "1344230395",
+      "url": "https://www.gog.com/game/doom_eternal"
+    },
+    {
+      "store": "epic",
+      "id": "Brant",
+      "namespace": "b5ac16dc12f3478e99dcfea07c13865c",
+      "url": "https://store.epicgames.com/p/doom-eternal"
+    }
+  ],
+  "exeNames": [
+    "DOOMEternalx64vk.exe"
+  ],
+  "defaultDriver": "kiln",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "saveHints": [
+    "Saved Games/id Software/DOOMEternal"
+  ],
+  "status": "tested",
+  "note": "Runs directly from Vulkan to Metal on MGT Kiln, with DLSS and ray tracing (ray tracing needs an M3 or later).",
+  "checkedByDefault": false,
+  "argPresets": [
+    {
+      "title": "Skip intro",
+      "args": "+com_skipIntroVideo 1"
+    },
+    {
+      "title": "Developer mode",
+      "args": "+devMode_enable 1"
+    }
+  ],
+  "extras": [],
+  "testedResults": [
+    {
+      "backend": "kiln",
+      "result": "Tested"
+    }
+  ],
+  "releaseGraphics": [
+    "kiln"
+  ],
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true
+}

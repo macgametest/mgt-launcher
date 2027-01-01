@@ -1,0 +1,128 @@
+From ac4466e183eb81c34b94eb0c73233e3cf9545bf5 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:37:12 +0300
+Subject: [PATCH 55/80] main Wine
+ 1081-mgt-stable-computer-name-volume-serials-system-serial
+
+Carried unchanged from our earlier Wine series, patch 1081-mgt-stable-computer-name-volume-serials-system-serial.patch.
+---
+ dlls/mountmgr.sys/device.c   | 32 ++++++++++++++++++++++++++++++--
+ dlls/ntdll/unix/system.c     | 18 ++++++++++++++++++
+ programs/wineboot/wineboot.c |  8 ++++++++
+ 3 files changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+index c972498c..0ba67f30 100644
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -178,6 +178,34 @@ static void get_filesystem_label( struct volume *volume )
+         volume->label[ARRAY_SIZE(volume->label) - 1] = 0;
+ }
+ 
++/* MGT Launcher: volume serials that stay the same on every Mac. With WINE_MGT_VOLUME_SEED set (hex), a volume's
++ * serial comes from the seed and the folder it is mounted at (/ for Z:, /Volumes/<name> for a drive), not from the
++ * Mac's disk, so a game folder on the same drive keeps its serial on another Mac. */
++static DWORD mgt_stable_serial( const char *mount, DWORD serial )
++{
++    WCHAR buffer[32];
++    UNICODE_STRING name, value;
++    DWORD seed = 0, hash;
++    const WCHAR *p;
++
++    if (!mount) return serial;
++    RtlInitUnicodeString( &name, L"WINE_MGT_VOLUME_SEED" );
++    value.Buffer = buffer;
++    value.Length = 0;
++    value.MaximumLength = sizeof(buffer) - sizeof(WCHAR);
++    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) || !value.Length) return serial;
++    buffer[value.Length / sizeof(WCHAR)] = 0;
++    for (p = buffer; *p; p++)
++    {
++        if (*p >= '0' && *p <= '9') seed = seed * 16 + (*p - '0');
++        else if ((*p | 0x20) >= 'a' && (*p | 0x20) <= 'f') seed = seed * 16 + ((*p | 0x20) - 'a' + 10);
++        else break;
++    }
++    hash = seed ^ 2166136261u;
++    for (; *mount; mount++) hash = (hash ^ (unsigned char)*mount) * 16777619u;
++    return hash ? hash : 1;
++}
++
+ /* get the serial number by reading it from a file at the root of the filesystem */
+ static void get_filesystem_serial( struct volume *volume )
+ {
+@@ -1515,7 +1543,7 @@ NTSTATUS query_unix_drive( void *buff, SIZE_T insize, SIZE_T outsize, IO_STATUS_
+     output->letter = letter;
+     output->type = type;
+     output->fs_type = fs_type;
+-    output->serial = serial;
++    output->serial = mgt_stable_serial( mount_point, serial );
+     output->mount_point_offset = 0;
+     output->device_offset = 0;
+     output->label_offset = 0;
+@@ -1713,7 +1741,7 @@ static NTSTATUS WINAPI disk_query_volume( DEVICE_OBJECT *device, IRP *irp )
+         }
+ 
+         info->VolumeCreationTime.QuadPart = 0; /* FIXME */
+-        info->VolumeSerialNumber = volume->serial;
++        info->VolumeSerialNumber = mgt_stable_serial( volume->unix_mount, volume->serial );
+         info->VolumeLabelLength = min( lstrlenW(volume->label) * sizeof(WCHAR),
+                                        length - offsetof( FILE_FS_VOLUME_INFORMATION, VolumeLabel ) );
+         info->SupportsObjects = (get_mountmgr_fs_type(volume->fs_type) == MOUNTMGR_FS_TYPE_NTFS);
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 5da7cbc1..6ecb0f18 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -2587,6 +2587,24 @@ static struct smbios_prologue *create_smbios_data(void)
+ 
+     IOObjectRelease(platform_expert);
+ 
++    /* MGT Launcher: a serial number and system UUID of the launcher's own (the same on every Mac) instead of this
++     * Mac's, when it sets them; maker and model stay this Mac's. */
++    {
++        const char *mgt_serial = getenv( "WINE_MGT_SYSTEM_SERIAL" ), *mgt_uuid = getenv( "WINE_MGT_SYSTEM_UUID" );
++        unsigned int d1, d2, d3, b[8];
++
++        if (mgt_serial && *mgt_serial) snprintf( serial_number, sizeof(serial_number), "%s", mgt_serial );
++        if (mgt_uuid && sscanf( mgt_uuid, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x", &d1, &d2, &d3, &b[0], &b[1], &b[2],
++                                &b[3], &b[4], &b[5], &b[6], &b[7] ) == 11)
++        {
++            int i;
++            system_uuid.Data1 = d1;
++            system_uuid.Data2 = d2;
++            system_uuid.Data3 = d3;
++            for (i = 0; i < 8; i++) system_uuid.Data4[i] = b[i];
++        }
++    }
++
+     append_smbios_bios( &buf, manufacturer, "1.0", "01/01/2021" );
+     append_smbios_system( &buf, manufacturer, model, "1.0", serial_number, "", model, &system_uuid );
+     chassis = append_smbios_chassis( &buf, 0, manufacturer, "", serial_number, "" );
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index 1b1e4068..a5d3365f 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -836,6 +836,13 @@ static void create_computer_name_keys(void)
+     char *dot, buffer[256], *name = buffer;
+     HKEY key, subkey;
+ 
++    /* MGT Launcher: the same computer name on every Mac (WINE_MGT_COMPUTER_NAME, set by the launcher). */
++    if (GetEnvironmentVariableA( "WINE_MGT_COMPUTER_NAME", buffer, sizeof(buffer) ) && buffer[0])
++    {
++        SetComputerNameExA( ComputerNamePhysicalDnsDomain, "" );
++        SetComputerNameExA( ComputerNamePhysicalDnsHostname, buffer );
++        goto active;
++    }
+     if (gethostname( buffer, sizeof(buffer) )) return;
+     hints.ai_flags = AI_CANONNAME | AI_DNS_ONLY;
+     if (getaddrinfo( buffer, NULL, &hints, &res ) != 0)
+@@ -849,6 +856,7 @@ static void create_computer_name_keys(void)
+     SetComputerNameExA( ComputerNamePhysicalDnsHostname, name );
+     if (res) freeaddrinfo( res );
+ 
++active:
+     if (RegOpenKeyW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\ComputerName", &key ))
+         return;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

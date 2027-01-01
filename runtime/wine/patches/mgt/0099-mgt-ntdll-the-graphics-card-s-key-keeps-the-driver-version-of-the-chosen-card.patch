@@ -1,0 +1,92 @@
+From: MacGameTest <contact@macgametest.com>
+Subject: [PATCH] mgt: ntdll: the graphics card's key keeps the driver version of the chosen card
+
+Apple's D3DMetal writes a driver version and a maker of its own into the display class key when a program opens DXGI
+(NVIDIA 616.56; for an AMD card 31.0.14051.5006, a driver of 2023). win32u writes the card of MGT_GPU_IDENTITY again a
+moment later, so a program that looked at its start read another and older driver than one that looked before or after.
+A game that checks its driver there can warn about an old one. For the first card's key these two values now stay the
+identity's, whoever writes them. Without an identity, or with "none", nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -567,18 +567,78 @@
+     return STATUS_SUCCESS;
+ }
+ 
++
++/* MGT: the first graphics card's class key keeps the driver version and the maker of the program's card
++ * (MGT_GPU_IDENTITY, the text win32u fills the device list from). Apple's D3DMetal writes its own into the key when a
++ * program opens DXGI, so for about a second, until win32u writes the list again, a program read another driver than
++ * before and after, and an old one for an AMD card. Returns the data to write: the caller's for every other value. */
++static const void *mgt_card_value( HANDLE key, const UNICODE_STRING *name, ULONG type, const void *data,
++                                   ULONG *count, WCHAR *value, unsigned int size )
++{
++    static const char class_key[] = "\\control\\class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
++    static const struct { const char *name; unsigned int field; } values[] =
++    {
++        { "driverversion", 5 },
++        { "providername", 8 },
++    };
++    char buffer[offsetof( KEY_NAME_INFORMATION, Name[256] )];
++    KEY_NAME_INFORMATION *info = (KEY_NAME_INFORMATION *)buffer;
++    unsigned int i, j, len = name->Length / sizeof(WCHAR), field;
++    const char *str, *end;
++    const WCHAR *path;
++    DWORD ret_len;
+ 
++    if (type != REG_SZ) return data;
++    for (i = 0; i < ARRAY_SIZE(values); i++)
++    {
++        if (strlen( values[i].name ) != len) continue;
++        for (j = 0; j < len; j++)
++            if (name->Buffer[j] > 0x7f || (name->Buffer[j] | 0x20) != values[i].name[j]) break;
++        if (j == len) break;
++    }
++    if (i == ARRAY_SIZE(values) || !(str = getenv( "MGT_GPU_IDENTITY" ))) return data;
++
++    /* 1|vendor|device|subsystem|revision|driver version|driver date|Direct3D 9 driver file|provider|name; "none" and a
++     * text that is not complete change nothing */
++    if (strncmp( str, "1|", 2 )) return data;
++    for (field = 0; field < values[i].field; field++) if (!(str = strchr( str, '|' ))) return data; else str++;
++    if (!(end = strchr( str, '|' )) || end == str || end - str >= size) return data;
++
++    if (NtQueryKey( key, KeyNameInformation, info, sizeof(buffer), &ret_len )) return data;
++    len = strlen( class_key );
++    if (info->NameLength / sizeof(WCHAR) < len) return data;
++    path = info->Name + info->NameLength / sizeof(WCHAR) - len;
++    for (j = 0; j < len; j++)
++    {
++        WCHAR ch = path[j];
++        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
++        if (ch != class_key[j]) return data;
++    }
++
++    for (j = 0; str + j < end; j++)
++    {
++        if (str[j] & 0x80) return data;
++        value[j] = str[j];
++    }
++    value[j++] = 0;
++    *count = j * sizeof(WCHAR);
++    return value;
++}
++
++
+ /******************************************************************************
+  *              NtSetValueKey  (NTDLL.@)
+  */
+ NTSTATUS WINAPI NtSetValueKey( HANDLE key, const UNICODE_STRING *name, ULONG index,
+                                ULONG type, const void *data, ULONG count )
+ {
++    WCHAR value[64];
+     unsigned int ret;
+ 
+     TRACE( "(%p,%s,%d,%p,%d)\n", key, debugstr_us(name), type, data, count );
+ 
+     if (name->Length > MAX_VALUE_LENGTH) return STATUS_INVALID_PARAMETER;
++    data = mgt_card_value( key, name, type, data, &count, value, ARRAY_SIZE(value) );
+ 
+     SERVER_START_REQ( set_key_value )
+     {

@@ -1,0 +1,30 @@
+{
+  "id": "star-wars-battlefront-2015",
+  "name": "STAR WARS Battlefront",
+  "titles": [
+    "STAR WARS Battlefront (2015)"
+  ],
+  "order": 67,
+  "stores": [],
+  "launcherGames": [
+    "ea-app/{E402D891-4E45-4ce9-B41F-DD35864EF170}"
+  ],
+  "exeNames": [
+    "starwarsbattlefront.exe"
+  ],
+  "folderNames": [
+    "STAR WARS Battlefront"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": false,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "The 2015 game, 64-bit, Direct3D 11 or 12, from the EA app: install it there and start it from the EA app's tab. With the High-end NVIDIA PC.",
+  "shortNote": "Direct3D 11 or 12, through the EA app.",
+  "checkedByDefault": false
+}

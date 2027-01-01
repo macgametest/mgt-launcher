@@ -1,0 +1,33 @@
+{
+  "id": "shadow-of-the-tomb-raider",
+  "name": "Shadow of the Tomb Raider: Definitive Edition",
+  "titles": [
+    "Shadow of the Tomb Raider"
+  ],
+  "order": 77,
+  "stores": [
+    {
+      "store": "epic",
+      "id": "890d9cf396d04922a1559333df419fed"
+    }
+  ],
+  "exeNames": [
+    "SOTTR.exe"
+  ],
+  "folderNames": [
+    "ShadowoftheTombRaider",
+    "Shadow of the Tomb Raider"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12 (Direct3D 11 can be chosen in its options), on D3DMetal. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings.",
+  "shortNote": "Direct3D 12, with DLSS.",
+  "checkedByDefault": false
+}

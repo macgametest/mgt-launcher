@@ -1,0 +1,35 @@
+{
+  "id": "007-first-light",
+  "name": "007 First Light",
+  "order": 44,
+  "stores": [
+    {
+      "store": "xbox",
+      "id": "9PN198B459VB"
+    }
+  ],
+  "exeNames": [
+    "007FirstLight.exe"
+  ],
+  "defaultDriver": "d3dmetal",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, from the Xbox store, with DLSS, on D3DMetal. MGT DXMT works too, but is much slower.",
+  "shortNote": "Direct3D 12, with DLSS. MGT DXMT works too, but is much slower.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "XGR_STRICT_MANUAL_QUEUES",
+      "value": "1"
+    }
+  ],
+  "folderNames": [
+    "007 First Light"
+  ],
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture"
+}

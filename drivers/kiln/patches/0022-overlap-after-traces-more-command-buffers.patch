@@ -1,0 +1,31 @@
+Kiln: the game's dispatches after a ray trace overlap, and more command buffers in flight
+
+A compute encoder made for a ray trace is a concurrent one while IDM_OVERLAP is on (cmd.m, idm_overlap_on): the game's
+dispatches that follow the trace join that encoder, and their own barriers order them. And a queue holds 2,048 command
+buffers instead of 256: with compute work, count lists and passes ahead of each other (cmd.m) a frame of DOOM: The Dark
+Ages has more of them waiting than 256.
+
+--- a/src/render/rn_device.m
++++ b/src/render/rn_device.m
+@@ -470,7 +470,7 @@
+     uint32_t nq = 0;
+     for (uint32_t i = 0; i < ci->queueCreateInfoCount; i++) nq += ci->pQueueCreateInfos[i].queueCount;
+     for (uint32_t i = 0; i < RN_QUEUES; i++) if (!rn_gpu.queues[i].mtl) {
+-        id<MTLCommandQueue> q = [d newCommandQueueWithMaxCommandBufferCount:256];
++        id<MTLCommandQueue> q = [d newCommandQueueWithMaxCommandBufferCount:2048];
+         q.label = [NSString stringWithFormat:@"engine queue %u", i];
+         rn_gpu.queues[i].mtl = RN_RETAIN(q); rn_gpu.queues[i].index = i;
+     }
+--- a/src/render/rn_rt.m
++++ b/src/render/rn_rt.m
+@@ -264,7 +264,10 @@
+     return rt_t_on;
+ }
+ // an encoder on cb (+1 retained, as rn_cb_encoder), timed into bucket `what` while RT_RN_RT_TIME is on
++bool idm_overlap_on(void);   // the game's dispatches after a trace join its encoder and may overlap (its barriers order them)
+ static void *rt_encoder(void *cb, int kind, void **at, int what) {
++    bool together = !rn_m4 && kind == RN_ENC_COMPUTE && what == RT_T_TRACE && idm_overlap_on();
++    if ((rn_m4 || !rt_time_on()) && together) return RN_RETAIN([RN_OBJ(id<MTLCommandBuffer>, cb) computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]);
+     if (rn_m4 || !rt_time_on()) return rn_cb_encoder(cb, kind, nil, at);
+     uint32_t i = rt_t_next++ % RT_T_SLOTS;
+     id<MTLCounterSampleBuffer> sb = rt_t_sb[i / RT_T_PER_SB]; NSUInteger j = 2 * (i % RT_T_PER_SB);

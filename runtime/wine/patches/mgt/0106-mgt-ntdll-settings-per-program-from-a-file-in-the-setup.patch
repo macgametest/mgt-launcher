@@ -1,0 +1,320 @@
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -32,6 +32,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <time.h>
+ #include <sys/socket.h>
+ #include <sys/time.h>
+@@ -436,19 +437,171 @@
+ static BOOL is_unix_console_handle( HANDLE handle )
+ {
+     return !sync_ioctl( handle, IOCTL_CONDRV_IS_UNIX, NULL, 0, NULL, 0 );
++}
++
++
++/***********************************************************************
++ *           get_program_settings
++ *
++ * MGT: settings per program inside one session (docs/proposals/2026-11-27-per-program-settings.md).
++ * <the setup's folder>/mgt-programs.conf, when it is there, holds sections "[/host/folder]" followed by lines
++ * "NAME=value" (set) and "-NAME" (remove). The section whose folder contains the new program (the longest such
++ * folder; "[/]" matches every program) is returned as a NULL-terminated array of allocated strings, which
++ * spawn_process() applies to the new program's environment just before it starts. The file is read at every
++ * program creation, so a changed file counts from the next start. Without the file or a matching section nothing
++ * changes. Paths are compared after resolving links, without regard to the case of ASCII letters.
++ * The settings reach both sides of the new program: the host environment (spawn_process) and, packed in
++ * MGT_PROGRAM_SETTINGS, the Windows environment (init_startup_info in env.c).
++ */
++static char **get_program_settings( const char *unix_name )
++{
++    static const char file_name[] = "/mgt-programs.conf";
++    char *path, *data, *program = NULL, *line, *next, *folder, **ret = NULL, **grown;
++    size_t size, len, i, best_len = 0, count = 0;
++    BOOL found = FALSE, in_best = FALSE, valid;
++    FILE *f;
++
++    if (!config_dir || !unix_name) return NULL;
++    if (asprintf( &path, "%s%s", config_dir, file_name ) == -1) return NULL;
++    f = fopen( path, "r" );
++    free( path );
++    if (!f) return NULL;
++    if (!(data = malloc( 65536 )))  /* a larger file is cut off here */
++    {
++        fclose( f );
++        return NULL;
++    }
++    size = fread( data, 1, 65535, f );
++    fclose( f );
++    data[size] = 0;
++    if (!(program = realpath( unix_name, NULL ))) goto done;
++
++    for (line = data; line && *line; line = next)
++    {
++        if ((next = strchr( line, '\n' ))) *next++ = 0;
++        len = strlen( line );
++        if (len && line[len - 1] == '\r') line[--len] = 0;
++        if (!len || line[0] == '#') continue;
++
++        if (line[0] == '[')
++        {
++            in_best = FALSE;
++            if (line[len - 1] != ']') continue;
++            line[len - 1] = 0;
++            if (!(folder = realpath( line + 1, NULL ))) continue;
++            len = strlen( folder );
++            while (len && folder[len - 1] == '/') len--;
++            if (!strncasecmp( program, folder, len ) && (program[len] == '/' || !program[len]) &&
++                (!found || len > best_len))
++            {
++                for (i = 0; i < count; i++) free( ret[i] );
++                count = 0;
++                found = in_best = TRUE;
++                best_len = len;
++            }
++            free( folder );
++            continue;
++        }
++        if (!in_best) continue;
++
++        /* "NAME=value" or "-NAME"; NAME is letters, digits and '_' */
++        i = (line[0] == '-');
++        valid = line[i] && line[i] != '=';
++        for ( ; line[i] && line[i] != '='; i++)
++            if (!(line[i] == '_' || (line[i] >= '0' && line[i] <= '9') ||
++                  (line[i] >= 'A' && line[i] <= 'Z') || (line[i] >= 'a' && line[i] <= 'z'))) valid = FALSE;
++        if (!valid || (line[0] == '-') == (line[i] == '=')) continue;
++        /* the new program's link to its session is not this file's business */
++        if (!strncmp( line + (line[0] == '-'), "WINESERVER", 10 ) ||
++            !strncmp( line + (line[0] == '-'), "WINEPREFIX", 10 )) continue;
++        if (!(grown = realloc( ret, (count + 2) * sizeof(*ret) ))) break;
++        ret = grown;
++        if (!(ret[count] = strdup( line ))) break;
++        count++;
++    }
++    if (count)
++    {
++        /* the same list for the Windows side of the new program's environment, which it takes from the creating
++         * program and not from the host: init_startup_info() applies MGT_PROGRAM_SETTINGS and removes it */
++        static const char packed_name[] = "MGT_PROGRAM_SETTINGS=";
++        char *packed;
++
++        for (size = sizeof(packed_name), i = 0; i < count; i++) size += strlen( ret[i] ) + 1;
++        if ((packed = malloc( size )) && (grown = realloc( ret, (count + 2) * sizeof(*ret) )))
++        {
++            ret = grown;
++            strcpy( packed, packed_name );
++            for (i = 0; i < count; i++)
++            {
++                if (i) strcat( packed, "\n" );
++                strcat( packed, ret[i] );
++            }
++            ret[count++] = packed;
++        }
++        else free( packed );
++    }
++    if (ret) ret[count] = NULL;
++    TRACE( "%s: %u settings (folder match of %u bytes)\n", debugstr_a(program), (unsigned int)count,
++           (unsigned int)best_len );
++
++done:
++    free( program );
++    free( data );
++    return ret;
+ }
+ 
+ 
+ /***********************************************************************
++ *           program_log_name
++ *
++ * MGT: a program's own Wine log, for a game inside a store app (MGT_WINE_LOG_FILE=1 on its tile). When the new
++ * program's settings name MGT_PROGRAM_LOG_DIR=<folder>, this is the start of its log file's name,
++ * "<folder>/<program>-<YYYYMMDD>-<HHMMSS>-"; the new process adds its pid and ".log" and puts the file on its stderr
++ * (spawn_process). Made before the fork: localtime_r() and malloc() are not for the forked child.
++ */
++static char *program_log_name( char **program_env, const UNICODE_STRING *image )
++{
++    static const char variable[] = "MGT_PROGRAM_LOG_DIR=";
++    const char *folder = NULL;
++    char program[65], stamp[32], *ret;
++    size_t i, len = 0;
++    time_t now = time( NULL );
++    struct tm tm;
++
++    for (i = 0; program_env && program_env[i]; i++)
++        if (!strncmp( program_env[i], variable, sizeof(variable) - 1 ))
++            folder = program_env[i] + sizeof(variable) - 1;
++    if (!folder || !*folder) return NULL;
++    if (image && image->Buffer)
++    {
++        const WCHAR *start = image->Buffer, *end = image->Buffer + image->Length / sizeof(WCHAR), *p;
++
++        for (p = start; p < end; p++) if (*p == '\\' || *p == '/') start = p + 1;
++        for (p = start; p < end && len < sizeof(program) - 1; p++)
++            program[len++] = ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
++                              *p == '.' || *p == '-' || *p == '_') ? (char)*p : '_';
++    }
++    if (!len) program[len++] = '_';
++    program[len] = 0;
++    if (!localtime_r( &now, &tm ) || !strftime( stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm ))
++        strcpy( stamp, "0-0" );
++    if (asprintf( &ret, "%s/%s-%s-", folder, program, stamp ) == -1) return NULL;
++    return ret;
++}
++
++
++/***********************************************************************
+  *           spawn_process
+  */
+ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
+-                               int unixdir, char *winedebug, const struct pe_image_info *pe_info )
++                               int unixdir, char *winedebug, char **program_env,
++                               const struct pe_image_info *pe_info )
+ {
+     NTSTATUS status = STATUS_SUCCESS;
+     int stdin_fd = -1, stdout_fd = -1;
+     pid_t pid;
+     char **argv;
++    char *log_name = program_log_name( program_env, &params->ImagePathName );
+ 
+     if (wine_server_handle_to_fd( params->hStdInput, FILE_READ_DATA, &stdin_fd, NULL ) &&
+         isatty(0) && is_unix_console_handle( params->hStdInput ))
+@@ -477,6 +630,41 @@
+             if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
+ 
+             if (winedebug) putenv( winedebug );
++            if (program_env)  /* MGT: this program's own settings, see get_program_settings() */
++            {
++                char **entry;
++
++                for (entry = program_env; *entry; entry++)
++                {
++                    if ((*entry)[0] == '-') unsetenv( *entry + 1 );
++                    else putenv( *entry );
++                }
++                unsetenv( "MGT_PROGRAM_LOG_DIR" );  /* this program's own; what it starts gets its own */
++            }
++            if (log_name)  /* MGT: this program's own log file on its stderr, see program_log_name() */
++            {
++                static const char failed[] = "wine: MGT_PROGRAM_LOG_DIR: the log file cannot be made there; "
++                                             "the output stays here\n";
++                char path[4096], digits[16];
++                size_t len = strlen( log_name ), count = 0;
++                unsigned int number = (unsigned int)getpid();
++                int fd = -1;
++
++                do digits[count++] = '0' + number % 10; while ((number /= 10) && count < sizeof(digits));
++                if (len + count + sizeof(".log") <= sizeof(path))
++                {
++                    memcpy( path, log_name, len );
++                    while (count) path[len++] = digits[--count];
++                    memcpy( path + len, ".log", sizeof(".log") );
++                    fd = open( path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644 );
++                }
++                if (fd != -1)
++                {
++                    dup2( fd, 2 );
++                    close( fd );
++                }
++                else if (write( 2, failed, sizeof(failed) - 1 ) < 0) { /* nothing to do */ }
++            }
+             if (unixdir != -1)
+             {
+                 fchdir( unixdir );
+@@ -503,6 +691,7 @@
+ 
+     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
+     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
++    free( log_name );
+     return status;
+ }
+ 
+@@ -737,6 +926,7 @@
+     data_size_t attr_len;
+     char *winedebug = NULL;
+     char *unix_name = NULL;
++    char **program_env = NULL;
+     struct startup_info_data *startup_info = NULL;
+     ULONG startup_info_size, env_size;
+     int unixdir, socketfd[2] = { -1, -1 };
+@@ -927,7 +1117,8 @@
+ 
+     /* create the child process */
+ 
+-    if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info ))) goto done;
++    program_env = get_program_settings( unix_name );
++    if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, program_env, &pe_info ))) goto done;
+ 
+     close( socketfd[0] );
+     socketfd[0] = -1;
+@@ -998,6 +1189,11 @@
+     free( startup_info );
+     free( winedebug );
+     free( unix_name );
++    if (program_env)
++    {
++        for (i = 0; program_env[i]; i++) free( program_env[i] );
++        free( program_env );
++    }
+     free( nt_name.Buffer );
+     return status;
+ }
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -2107,6 +2107,46 @@
+ /*************************************************************************
+  *		init_startup_info
+  */
++/* MGT: this program's own settings, chosen by the program that created it (get_program_settings() in process.c,
++ * docs/proposals/2026-11-27-per-program-settings.md). The host side already has them; the Windows side of the
++ * environment comes from the creating program, so the same list ("NAME=value" sets, "-NAME" removes, one per
++ * line in MGT_PROGRAM_SETTINGS) is applied to it here, for readers such as DXVK. Names can be longer than
++ * append_envW()'s buffer, so set_env_var() is used directly. */
++static void apply_program_settings( WCHAR **env, SIZE_T *pos, SIZE_T *size )
++{
++    const char *packed = getenv( "MGT_PROGRAM_SETTINGS" );
++    char *copy, *item, *next, *value;
++    WCHAR *nameW, *valueW;
++    SIZE_T i, namelen, len;
++
++    if (!packed || !(copy = strdup( packed ))) return;
++    for (item = copy; item && *item; item = next)
++    {
++        if ((next = strchr( item, '\n' ))) *next++ = 0;
++        value = NULL;
++        if (item[0] == '-') item++;
++        else if ((value = strchr( item, '=' ))) *value++ = 0;
++        else continue;
++        if (!strcmp( item, "MGT_PROGRAM_LOG_DIR" )) continue;  /* the host side's only (spawn_process) */
++        if (!(namelen = strlen( item )) || !(nameW = malloc( (namelen + 1) * sizeof(WCHAR) ))) continue;
++        for (i = 0; i <= namelen; i++) nameW[i] = (unsigned char)item[i];
++        if (!value) set_env_var( env, pos, size, nameW, namelen, NULL );
++        else
++        {
++            len = strlen( value ) + 1;
++            if ((valueW = malloc( len * sizeof(WCHAR) )))
++            {
++                ntdll_umbstowcs( value, len, valueW, len );
++                set_env_var( env, pos, size, nameW, namelen, valueW );
++                free( valueW );
++            }
++        }
++        free( nameW );
++    }
++    free( copy );
++    unsetenv( "MGT_PROGRAM_SETTINGS" );  /* this program's own; what it starts gets its own list */
++}
++
+ void init_startup_info(void)
+ {
+     WCHAR *src, *dst, *env;
+@@ -2144,6 +2184,7 @@
+     memcpy( env, (char *)info + info_size, env_size * sizeof(WCHAR) );
+     env_pos = env_size - 1;
+     add_dynamic_environment( &env, &env_pos, &env_size );
++    apply_program_settings( &env, &env_pos, &env_size );
+     is_prefix_bootstrap = !!find_env_var( env, env_pos, bootstrapW, ARRAY_SIZE(bootstrapW) );
+     env[env_pos++] = 0;
+ 

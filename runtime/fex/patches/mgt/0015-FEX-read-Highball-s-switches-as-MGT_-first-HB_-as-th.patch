@@ -1,0 +1,401 @@
+Subject: 0015-FEX-read-Highball-s-switches-as-MGT_-first-HB_-as-th.patch
+
+0015-FEX-read-Highball-s-switches-as-MGT_-first-HB_-as-th.patch
+---
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 9b817674d80719389b99001c7cfe4e8c03a124a2..a8257c1df3d20fa8bcf2e1dd2af82156ea7b44f1 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include <FEXCore/Utils/SHMStats.h>
++#include <FEXCore/Utils/MGTEnv.h>
+ #include <array>
+ 
+ #include "Common/JitSymbols.h"
+@@ -275,7 +276,7 @@ public:
+   // left on pages that never joined under the first cap of 4096)
+   static size_t SMCInlineMaxPages() {
+     static const size_t Max = [] {
+-      const char* Setting = std::getenv("HB_FEX_SMC_INLINE_MAX");
++      const char* Setting = FEXCore::MGTEnv("HB_FEX_SMC_INLINE_MAX");
+       return Setting && Setting[0] ? static_cast<size_t>(strtoull(Setting, nullptr, 10)) : size_t {65536};
+     }();
+     return Max;
+@@ -289,7 +290,7 @@ public:
+   bool SMCInlineEnabled() const {
+ #ifdef ARCHITECTURE_arm64ec
+     static const bool Enabled = [] {
+-      const char* Setting = std::getenv("HB_FEX_SMC_INLINE");
++      const char* Setting = FEXCore::MGTEnv("HB_FEX_SMC_INLINE");
+       return Setting && Setting[0] == '1';
+     }();
+     // Code from the disk cache carries no byte checks, so it may not land on an inline page
+@@ -300,14 +301,14 @@ public:
+   }
+   static uint64_t HbPrivateChurnThreshold() {
+     static const uint64_t Threshold = [] {
+-      const char* Setting = std::getenv("HB_FEX_PRIVATE_CHURN");
++      const char* Setting = FEXCore::MGTEnv("HB_FEX_PRIVATE_CHURN");
+       return Setting && Setting[0] ? strtoull(Setting, nullptr, 10) : 0ULL;
+     }();
+     return Threshold;
+   }
+   static uint64_t SMCInlineWindow() {
+     static const uint64_t Window = [] {
+-      const char* Setting = std::getenv("HB_FEX_SMC_INLINE_MS");
++      const char* Setting = FEXCore::MGTEnv("HB_FEX_SMC_INLINE_MS");
+       const uint64_t Ms = Setting && Setting[0] ? strtoull(Setting, nullptr, 10) : 2000ULL;
+       return FEXCore::Utils::SpinWaitLock::CycleCounterFrequency * (Ms ? Ms : 1) / 1000;
+     }();
+@@ -317,7 +318,7 @@ public:
+   bool HbRemovePrivateBlockEntries(FEXCore::Core::InternalThreadState* Thread, uint64_t Entry, uint64_t Block) override;
+   bool SMCInlineBlockRemoveEnabled() const {
+     static const bool Enabled = [] {
+-      const char* Setting = std::getenv("HB_FEX_SMC_INLINE_BLOCK_REMOVE");
++      const char* Setting = FEXCore::MGTEnv("HB_FEX_SMC_INLINE_BLOCK_REMOVE");
+       return Setting && Setting[0] == '1';
+     }();
+     return Enabled && SMCInlineEnabled();
+@@ -497,7 +498,7 @@ public:
+   bool CallRetEpochEnabled() const {
+ #ifdef ARCHITECTURE_arm64ec
+     static const bool Enabled = [] {
+-      const char* Setting = std::getenv("HB_FEX_CALLRET_EPOCH");
++      const char* Setting = FEXCore::MGTEnv("HB_FEX_CALLRET_EPOCH");
+       return Setting && Setting[0] == '1';
+     }();
+     return Enabled;
+@@ -509,7 +510,7 @@ public:
+   bool FastLegacyUDEnabled() const {
+ #ifdef ARCHITECTURE_arm64ec
+     static const bool Enabled = [] {
+-      const char* Setting = std::getenv("HB_FEX_FAST_LEGACY_UD");
++      const char* Setting = FEXCore::MGTEnv("HB_FEX_FAST_LEGACY_UD");
+       return Setting && Setting[0] == '1';
+     }();
+     return Enabled && Config.Is64BitMode;
+@@ -521,7 +522,7 @@ public:
+   bool FastPrefixUDEnabled() const {
+ #ifdef ARCHITECTURE_arm64ec
+     static const bool Enabled = [] {
+-      const char* Setting = std::getenv("HB_FEX_FAST_PREFIX_UD");
++      const char* Setting = FEXCore::MGTEnv("HB_FEX_FAST_PREFIX_UD");
+       return Setting && Setting[0] == '1';
+     }();
+     return Enabled && Config.Is64BitMode;
+@@ -533,8 +534,8 @@ public:
+   bool RetireFaultBlocksEnabled() const {
+ #ifdef ARCHITECTURE_arm64ec
+     static const bool Enabled = [] {
+-      const char* Faults = std::getenv("HB_FEX_SMC_RETIRE_FAULTS");
+-      const char* Retire = std::getenv("HB_FEX_SMC_RETIRE");
++      const char* Faults = FEXCore::MGTEnv("HB_FEX_SMC_RETIRE_FAULTS");
++      const char* Retire = FEXCore::MGTEnv("HB_FEX_SMC_RETIRE");
+       return Faults && Faults[0] == '1' && Retire && Retire[0] == '1';
+     }();
+     return Enabled && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_NONE;
+@@ -546,7 +547,7 @@ public:
+   bool CompiledRangesEnabled() const {
+ #ifdef ARCHITECTURE_arm64ec
+     static const bool Enabled = [] {
+-      const char* Setting = std::getenv("HB_FEX_SMC_COMPILED_RANGES");
++      const char* Setting = FEXCore::MGTEnv("HB_FEX_SMC_COMPILED_RANGES");
+       return Setting && Setting[0] == '1';
+     }();
+     return Enabled && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_NONE;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index a867abcf637146b2b674cdd26f54f3b576a7c533..1bbb9e4199a7d8ea2e890b4eb5f70094111e945f 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -9,6 +9,7 @@ $end_info$
+ */
+ 
+ #include <cstdint>
++#include <FEXCore/Utils/MGTEnv.h>
+ #ifdef ZYDIS_DISASSEMBLER
+ #include <Zydis/Zydis.h>
+ #endif
+@@ -1724,7 +1725,7 @@ uintptr_t ContextImpl::ReinstateRetired(FEXCore::Core::InternalThreadState* Thre
+   // HB_FEX_SMC_REINSTATE (diagnosis, 2026-10-18): 0 keeps retiring blocks but never puts one back, 2 puts one back only
+   // where every page still holds live code, so reinstating changes no page protection; 1 (default) puts them back.
+   static const int Mode = [] {
+-    const char* Env = getenv("HB_FEX_SMC_REINSTATE");
++    const char* Env = FEXCore::MGTEnv("HB_FEX_SMC_REINSTATE");
+     return Env && Env[0] ? atoi(Env) : 1;
+   }();
+   if (Mode == 0) {
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 3e79984fd7f3f466e3b513253e1fe5393c355560..39988bbd8a2273c55db201a8302995483d121391 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -7,6 +7,7 @@ $end_info$
+ */
+ 
+ #include <FEXCore/Utils/SpinWaitLock.h>
++#include <FEXCore/Utils/MGTEnv.h>
+ #include <cstdlib>
+ #include "Interface/Context/Context.h"
+ #include "Interface/Core/Frontend.h"
+@@ -1173,7 +1174,7 @@ void Decoder::BranchTargetInMultiblockRange() {
+   if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
+     // Highball (2026-10-19): HB_FEX_RWX_NOCALLS=1 stops at calls for any code in read-write-execute memory
+     static const bool RwxNoCalls = [] {
+-      const char* Env = getenv("HB_FEX_RWX_NOCALLS");
++      const char* Env = FEXCore::MGTEnv("HB_FEX_RWX_NOCALLS");
+       return Env && Env[0] == '1';
+     }();
+     if (ExecutableRangeWritable && (CTX->AreMonoHacksActive() || RwxNoCalls || EntryHot)) {
+@@ -1855,18 +1856,18 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   // each rewrite translates again the whole compile unit holding it, on the thread that runs it next.
+   // HB_FEX_RWX_MAXINST caps the instructions of a unit that starts there (0, the default, leaves it as it is).
+   static const uint64_t RwxMaxInst = [] {
+-    const char* Env = getenv("HB_FEX_RWX_MAXINST");
++    const char* Env = FEXCore::MGTEnv("HB_FEX_RWX_MAXINST");
+     return Env && Env[0] ? strtoull(Env, nullptr, 10) : 0ULL;
+   }();
+   EntryWritable = Thread && CTX->SyscallHandler && CTX->SyscallHandler->QueryGuestExecutableRange(Thread, PC).Writable;
+   // Highball (2026-10-19): HB_FEX_SMC_HOT_MAXINST caps a unit starting on a page a write fault invalidated within
+   // HB_FEX_SMC_HOT_SECONDS (default 5); such units also end at calls
+   static const uint64_t HotMaxInst = [] {
+-    const char* Env = getenv("HB_FEX_SMC_HOT_MAXINST");
++    const char* Env = FEXCore::MGTEnv("HB_FEX_SMC_HOT_MAXINST");
+     return Env && Env[0] ? strtoull(Env, nullptr, 10) : 0ULL;
+   }();
+   static const uint64_t HotWindow = [] {
+-    const char* Env = getenv("HB_FEX_SMC_HOT_SECONDS");
++    const char* Env = FEXCore::MGTEnv("HB_FEX_SMC_HOT_SECONDS");
+     const uint64_t Seconds = Env && Env[0] ? strtoull(Env, nullptr, 10) : 5ULL;
+     return FEXCore::Utils::SpinWaitLock::CycleCounterFrequency * (Seconds ? Seconds : 1);
+   }();
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 249d61275ef1dac704fafa0220f8d807eb16b3ca..9b2779fe62d9d10029868cbde5fcffc03b877584 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -7,6 +7,7 @@ $end_info$
+ */
+ 
+ #include <FEXCore/Utils/Allocator.h>
++#include <FEXCore/Utils/MGTEnv.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ 
+@@ -23,8 +24,8 @@ GuestToHostMap::GuestToHostMap()
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+   // Highball smc-retire: opt-in (HB_FEX_SMC_RETIRE=1, see smc-precise's HB_FEX_SMC_REPLAY). Preallocated here so the
+   // write fault path never allocates (about 2 MB per code buffer).
+-  if (const char* Retire = getenv("HB_FEX_SMC_RETIRE"); Retire && Retire[0] == '1') {
+-    if (const char* Sets = getenv("HB_FEX_SMC_GRAVE_SETS"); Sets && Sets[0]) {
++  if (const char* Retire = FEXCore::MGTEnv("HB_FEX_SMC_RETIRE"); Retire && Retire[0] == '1') {
++    if (const char* Sets = FEXCore::MGTEnv("HB_FEX_SMC_GRAVE_SETS"); Sets && Sets[0]) {
+       GraveSets = std::max<size_t>(1, strtoull(Sets, nullptr, 10));
+     }
+     Retired.resize(GraveSets * GRAVE_WAYS);
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 71ca8e4abd7611106878bbaff714f2d503511900..5ee18cbb6919b79f3e488e66d4251f1367c9c3fa 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include <algorithm>
++#include <FEXCore/Utils/MGTEnv.h>
+ #include "Interface/Context/Context.h"
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/SHMStats.h>
+@@ -701,7 +702,7 @@ private:
+   static bool CachePageFilterEnabled() {
+ #ifdef ARCHITECTURE_arm64ec
+     static const bool Enabled = [] {
+-      const char* Setting = std::getenv("HB_FEX_SMC_CACHE_FILTER");
++      const char* Setting = FEXCore::MGTEnv("HB_FEX_SMC_CACHE_FILTER");
+       return Setting && Setting[0] == '1';
+     }();
+     return Enabled;
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index 49282ebd8189b443007f10c3020bc3c654efa28b..503d58942f8faef911840b6f102a3d398ffb7ed6 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "Interface/Core/LookupCache.h"
++#include <FEXCore/Utils/MGTEnv.h>
+ #include "Interface/Core/SharedCodeBufferManager.h"
+ 
+ #include <FEXCore/fextl/memory.h>
+@@ -117,7 +118,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer()
+ // long sweeps keeps a whole sweep. Branches out of the 128 MB range link through the dispatcher (ExitFunctionLink).
+ static size_t HbPrivateCodeBufferSize() {
+   static const size_t Size = [] {
+-    const char* Setting = std::getenv("HB_FEX_PRIVATE_MB");
++    const char* Setting = FEXCore::MGTEnv("HB_FEX_PRIVATE_MB");
+     const size_t MB = Setting ? std::strtoull(Setting, nullptr, 10) : 0;
+     return std::min<size_t>(MB, 2048) << 20;
+   }();
+diff --git a/FEXCore/Source/Utils/SpinWaitLock.cpp b/FEXCore/Source/Utils/SpinWaitLock.cpp
+index 729e512d596af04a8753b529ab0da8901bf7cd03..1860e5f30cf1f7d3dfd00f553f379c7ce4d64506 100644
+--- a/FEXCore/Source/Utils/SpinWaitLock.cpp
++++ b/FEXCore/Source/Utils/SpinWaitLock.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include <FEXCore/Utils/SpinWaitLock.h>
++#include <FEXCore/Utils/MGTEnv.h>
+ 
+ namespace FEXCore::Utils::SpinWaitLock {
+ #ifdef ARCHITECTURE_arm64
+@@ -32,7 +33,7 @@ uint64_t CyclesPerNanosecond = CalculateCyclesPerNanosecond();
+ namespace FEXCore::Utils::WritePriorityMutex {
+ uint64_t HbSpinCycles = 0;
+ uint64_t HbComputeSpinCycles() {
+-  const char* Env = getenv("HB_FEX_WFE_US");
++  const char* Env = FEXCore::MGTEnv("HB_FEX_WFE_US");
+   uint64_t Us = Env && Env[0] ? strtoull(Env, nullptr, 10) : 10;
+   const uint64_t Cycles = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency * (Us ? Us : 1) / 1'000'000ULL;
+   return Cycles ? Cycles : 1;
+diff --git a/FEXCore/include/FEXCore/Utils/MGTEnv.h b/FEXCore/include/FEXCore/Utils/MGTEnv.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d92b087c9534e8774dc4abca356f222c8089a1e
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/MGTEnv.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace FEXCore {
++// MGT: our own names for the switches that came with Highball's FEX patches (owner, 2026-11-25: "HB_ ile başlayanları
++// MGT_ ile başlatalım"). A switch written HB_X in the source is read as MGT_X first; the old HB_X name is still read
++// when MGT_X is not set (for one release, so existing game records keep working).
++inline const char* MGTEnv(const char* Name) {
++  char Ours[128];
++  if (std::strncmp(Name, "HB_", 3) == 0 && std::strlen(Name) + 2 < sizeof(Ours)) {
++    std::snprintf(Ours, sizeof(Ours), "MGT_%s", Name + 3);
++    if (const char* Value = std::getenv(Ours)) {
++      return Value;
++    }
++  }
++  return std::getenv(Name);
++}
++} // namespace FEXCore
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 13cb7073c0ecd0d048bddce41c3c0b9c56e00c56..53dc988e5326bd1655abd7fb6435aa5539816d84 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -7,6 +7,7 @@ $end_info$
+ */
+ 
+ #include <FEXCore/fextl/fmt.h>
++#include <FEXCore/Utils/MGTEnv.h>
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/Core/SignalDelegator.h>
+ #include <FEXCore/Core/Context.h>
+@@ -213,7 +214,7 @@ std::atomic<int> HbVMFastPathState {-1};
+ bool HbVMFastPath() {
+   int State = HbVMFastPathState.load(std::memory_order_relaxed);
+   if (State < 0) {
+-    const char* Env = getenv("HB_FEX_VM_FASTPATH");
++    const char* Env = FEXCore::MGTEnv("HB_FEX_VM_FASTPATH");
+     State = Env && Env[0] == '1';
+     HbVMFastPathState.store(State, std::memory_order_relaxed);
+   }
+@@ -900,7 +901,7 @@ NTSTATUS ProcessInit() {
+ 
+   FEX::Windows::InitCRTProcess();
+   // After the CRT: the environment is not readable before it
+-  if (const char* Setting = std::getenv("HB_FEX_MAPJIT"); Setting && Setting[0] == '1') {
++  if (const char* Setting = FEXCore::MGTEnv("HB_FEX_MAPJIT"); Setting && Setting[0] == '1') {
+     FEXCore::Context::HbJitWriteFn = HbJitWriteToggle;
+   }
+   FEX::Windows::SetupThreadHandlers();
+@@ -928,7 +929,7 @@ NTSTATUS ProcessInit() {
+   FEX::Windows::Allocator::SetupHooks(NtDll);
+   FEX::Windows::UnixLib::Init(NtDll);
+   // Highball HB_FEX_HOST_ZERO=1: FEX's own memory cleared by the unix library (see FEXCore::Allocator::HbZeroPagesHook)
+-  if (const char* HostZero = getenv("HB_FEX_HOST_ZERO"); HostZero && HostZero[0] == '1' && FEX::Windows::UnixLib::Available()) {
++  if (const char* HostZero = FEXCore::MGTEnv("HB_FEX_HOST_ZERO"); HostZero && HostZero[0] == '1' && FEX::Windows::UnixLib::Available()) {
+     FEXCore::Allocator::HbZeroPagesHook = [](void* Ptr, size_t Size, uint32_t WinProt) -> bool {
+       uint32_t HostProt;
+       if (WinProt == PAGE_READWRITE) {
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 15afcebfd5d20818cf670b7ea1afeddc40aa7ced..e688592408beb98bb1c632b154256c1dd607fa7c 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ 
+ #include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/MGTEnv.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Core/Context.h>
+@@ -28,25 +29,25 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
+   // Simulator 2024 hung 45 s into every flight on 2026-10-18 (its main thread ran into an unmapped page and Wine's
+   // unwinder recursed until the stack ran out), cause not yet found. HB_FEX_SMC_SAME=0 writes stores that change nothing
+   // anyway, HB_FEX_SMC_VERIFY=1 reads every replayed store back through the program's own address (diagnosis).
+-  if (const char* Replay = getenv("HB_FEX_SMC_REPLAY"); Replay && Replay[0] == '1') {
++  if (const char* Replay = FEXCore::MGTEnv("HB_FEX_SMC_REPLAY"); Replay && Replay[0] == '1') {
+     ReplayEnabled = true;
+   }
+-  if (const char* Skip = getenv("HB_FEX_SMC_SKIP_SAME"); Skip && Skip[0] == '1') {
++  if (const char* Skip = FEXCore::MGTEnv("HB_FEX_SMC_SKIP_SAME"); Skip && Skip[0] == '1') {
+     SkipSameEnabled = true;
+   }
+-  if (const char* SkipBurst = getenv("HB_FEX_SMC_SKIP_BURST"); SkipBurst && SkipBurst[0]) {
++  if (const char* SkipBurst = FEXCore::MGTEnv("HB_FEX_SMC_SKIP_BURST"); SkipBurst && SkipBurst[0]) {
+     SkipBurstLimit = static_cast<uint32_t>(strtoul(SkipBurst, nullptr, 0));
+   }
+-  if (const char* Defer = getenv("HB_FEX_SMC_DEFER_CALLRET"); Defer && Defer[0] == '1') {
++  if (const char* Defer = FEXCore::MGTEnv("HB_FEX_SMC_DEFER_CALLRET"); Defer && Defer[0] == '1') {
+     DeferCallRet = true;
+   }
+-  if (const char* Same = getenv("HB_FEX_SMC_SAME"); Same && Same[0] == '0') {
++  if (const char* Same = FEXCore::MGTEnv("HB_FEX_SMC_SAME"); Same && Same[0] == '0') {
+     ReplaySkipUnchanged = false;
+   }
+-  if (const char* Verify = getenv("HB_FEX_SMC_VERIFY"); Verify && Verify[0] == '1') {
++  if (const char* Verify = FEXCore::MGTEnv("HB_FEX_SMC_VERIFY"); Verify && Verify[0] == '1') {
+     ReplayVerify = true;
+   }
+-  if (const char* Burst = getenv("HB_FEX_SMC_BURST"); Burst && Burst[0]) {
++  if (const char* Burst = FEXCore::MGTEnv("HB_FEX_SMC_BURST"); Burst && Burst[0]) {
+     ReplayBurstLimit = static_cast<uint32_t>(strtoul(Burst, nullptr, 0));
+   }
+ 
+@@ -69,7 +70,7 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
+ // reallocates it, and translated the same blocks again ~18,000 times a second.
+ static bool HbRetireOnProtectionChange() {
+   static const bool Enabled = [] {
+-    const char* Setting = getenv("HB_FEX_SMC_INLINE_RETIRE_PROT");
++    const char* Setting = FEXCore::MGTEnv("HB_FEX_SMC_INLINE_RETIRE_PROT");
+     return Setting && Setting[0] == '1';
+   }();
+   return Enabled;
+@@ -78,7 +79,7 @@ static bool HbRetireOnProtectionChange() {
+ // inline pages (they check their own bytes); the read's untracked-write window (P5R path) does the same
+ static bool HbKeepInlineOnRead() {
+   static const bool Enabled = [] {
+-    const char* Setting = getenv("HB_FEX_SMC_INLINE_KEEP_READ");
++    const char* Setting = FEXCore::MGTEnv("HB_FEX_SMC_INLINE_KEEP_READ");
+     return Setting && Setting[0] == '1';
+   }();
+   return Enabled;
+@@ -88,14 +89,14 @@ static bool HbKeepInlineOnRead() {
+ // bytes, so the next map's first run reinstates the blocks instead of translating ~7,000 of them again.
+ static bool HbRetireOnUnmap() {
+   static const bool Enabled = [] {
+-    const char* Setting = getenv("HB_FEX_SMC_INLINE_RETIRE_UNMAP");
++    const char* Setting = FEXCore::MGTEnv("HB_FEX_SMC_INLINE_RETIRE_UNMAP");
+     return Setting && Setting[0] == '1';
+   }();
+   return Enabled;
+ }
+ static bool HbRetireOnFree() {
+   static const bool Enabled = [] {
+-    const char* Setting = getenv("HB_FEX_SMC_INLINE_RETIRE_FREE");
++    const char* Setting = FEXCore::MGTEnv("HB_FEX_SMC_INLINE_RETIRE_FREE");
+     return Setting && Setting[0] == '1';
+   }();
+   return Enabled;

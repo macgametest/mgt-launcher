@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Thu, 24 Dec 2026 01:10:00 +0300
+Subject: [PATCH] mgt server: a program that is gone already may be woken by its completion port
+
+add_completion() wakes the threads that wait on the port. When such a thread's program was killed from outside
+(SIGKILL) and the server has not seen that yet, writing its wake-up fails and the server ends the thread there and then:
+its completion wait is freed while wake_up() and add_completion() still walk over it, and the server crashes. Every
+other program of the setup is then left without a server.
+
+A job with a completion port gets there at once: the program that watches a job and a program in the job are killed
+together, the server sees the one in the job first and tells the watcher. MGT's starter is such a watcher, and Stop
+kills both.
+
+The port and the wait are now held during the wake-up, and the queue is walked from its start again when a wait left it.
+---
+--- a/server/completion.c	2026-12-24 01:00:29
++++ b/server/completion.c	2026-12-24 01:00:29
+@@ -234,7 +234,11 @@
+         close_handle( thread->process, thread->completion_wait->handle );
+         thread->completion_wait->handle = 0;
+     }
+-    if (thread->completion_wait->completion) list_remove( &thread->completion_wait->wait_queue_entry );
++    if (thread->completion_wait->completion)
++    {
++        list_remove( &thread->completion_wait->wait_queue_entry );
++        thread->completion_wait->completion = NULL;  /* MGT: add_completion sees that it has left the queue */
++    }
+     release_object( &thread->completion_wait->obj );
+     thread->completion_wait = NULL;
+ }
+@@ -274,14 +278,26 @@
+     msg->status = status;
+     msg->information = information;
+ 
++    grab_object( completion );
+     list_add_tail( &completion->queue, &msg->queue_entry );
+     completion->depth++;
++    /* MGT: a thread whose program is gone already (SIGKILL) ends inside wake_up, and with it its wait and perhaps the
++     * last handle of the port: both are held here, and the queue is walked from its start again. */
++restart:
+     LIST_FOR_EACH_ENTRY( wait, &completion->wait_queue, struct completion_wait, wait_queue_entry )
+     {
++        int gone;
++
++        grab_object( &wait->obj );
+         wake_up( &wait->obj, 1 );
+-        if (list_empty( &completion->queue )) return;
++        gone = !wait->completion;
++        release_object( &wait->obj );
++        if (list_empty( &completion->queue )) goto done;
++        if (gone) goto restart;
+     }
+     if (!list_empty( &completion->queue )) signal_sync( completion->sync );
++done:
++    release_object( completion );
+ }
+ 
+ /* create a completion */

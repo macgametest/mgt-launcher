@@ -1,0 +1,55 @@
+{
+  "id": "amnesiarebirth",
+  "name": "Amnesia: Rebirth",
+  "order": 31,
+  "stores": [
+    {
+      "store": "epic",
+      "id": "f59de18db4dc445f88ffeff24d081234",
+      "namespace": "b2df9b20c72446d690718965da41c7ad"
+    }
+  ],
+  "exeNames": [
+    "AmnesiaRebirth.exe"
+  ],
+  "defaultDriver": "winemetalgl",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "status": "tested",
+  "checkedByDefault": false,
+  "displayModeNote": "Window mode is set in the game's own settings file before each start; resolution in the game's options.",
+  "saveHints": [
+    "Documents/My Games/Amnesia Rebirth"
+  ],
+  "note": "OpenGL game; runs on WineMetalGL only. Needs the whole OpenGL extension list (WINEMETALGL_EXTENSIONS_LENGTH=0): WineMetalGL shortens it for this engine's old-style context and hides multi-bind, and the game then crashes after the main menu loads. Not needed once WineMetalGL keeps those extensions in the short list.",
+  "folderNames": [
+    "AmnesiaRebirth"
+  ],
+  "environment": [
+    {
+      "name": "WINEMETALGL_EXTENSIONS_LENGTH",
+      "value": "0",
+      "whenDriver": "wined3d"
+    }
+  ],
+  "shortNote": "OpenGL; WineMetalGL only. Needs the whole OpenGL extension list.",
+  "testedResults": [
+    {
+      "backend": "wined3d",
+      "result": "Tested"
+    }
+  ],
+  "settingsFile": {
+    "path": "Documents/My Games/Amnesia Rebirth/Main/Default_user_settings.cfg",
+    "element": "Screen",
+    "modeAttribute": "FullScreen",
+    "modes": {
+      "windowed": "false",
+      "borderless": "borderless",
+      "fullscreen": "true"
+    },
+    "widthAttribute": "Width",
+    "heightAttribute": "Height"
+  }
+}

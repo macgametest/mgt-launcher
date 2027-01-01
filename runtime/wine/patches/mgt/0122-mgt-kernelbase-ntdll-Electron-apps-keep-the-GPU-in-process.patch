@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Fri, 18 Dec 2026 22:30:00 +0300
+Subject: [PATCH] mgt kernelbase, ntdll: Electron apps keep the GPU in process
+
+Patch 1088 gives a Chromium browser started by a program (kernelbase) or directly (ntdll) --in-process-gpu, found by
+libcef.dll, chrome_elf.dll or msedge_elf.dll beside its exe. An Electron app has none of them, so its separate GPU
+process failed to start ("GPU process launch failed") and the app quit. resources\app.asar beside the exe marks an
+Electron app too. Child processes (--type=) are left alone, as before.
+
+---
+--- a/dlls/kernelbase/launchers.c
++++ b/dlls/kernelbase/launchers.c
+@@ -126,7 +126,8 @@
+ /* MetalSharp: a Chromium browser (CEF, Chrome, Edge/WebView2) has one of these next to its exe */
+ static BOOL is_chromium_browser( const WCHAR *app_name )
+ {
+-    static const WCHAR *const markers[] = { L"libcef.dll", L"chrome_elf.dll", L"msedge_elf.dll" };
++    /* MGT: resources\app.asar marks an Electron app (a Chromium browser too) */
++    static const WCHAR *const markers[] = { L"libcef.dll", L"chrome_elf.dll", L"msedge_elf.dll", L"resources\\app.asar" };
+     const WCHAR *name = app_name, *p;
+     WCHAR path[MAX_PATH];
+     unsigned int i, dir_len;
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1938,7 +1938,8 @@
+  * directly gets --in-process-gpu. kernelbase does the same for one started by CreateProcess. */
+ static WCHAR **chromium_in_process_gpu( WCHAR **wargv )
+ {
+-    static const char *const markers[] = { "libcef.dll", "chrome_elf.dll", "msedge_elf.dll" };
++    /* MGT: resources\app.asar marks an Electron app (a Chromium browser too) */
++    static const char *const markers[] = { "libcef.dll", "chrome_elf.dll", "msedge_elf.dll", "resources\\app.asar" };
+     static const char flag[] = "--in-process-gpu";
+     const WCHAR *name = wargv[0], *p;
+     WCHAR path[MAX_PATH], **ret;
+-- 
+2.50.1
+

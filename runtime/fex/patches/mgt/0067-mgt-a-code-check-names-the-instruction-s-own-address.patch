@@ -1,0 +1,142 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: a check of the code bytes that faults names the instruction's own address
+
+A translation that compares the program's code before it runs it reads the bytes in several steps. When another thread
+closed the page between two of them, the program got an execute fault at the instruction with an address inside it. A
+processor names the instruction's own address (or the start of the page its end lies in). A protected game that opens
+its pages at their first use did not know such a fault, and its thread was lost. A block that is checked once where it
+starts also ends before an instruction that reaches another page: its check raised that page's fault too early.
+The decoder did the same when a page was closed while it read an instruction: it named the address behind the bytes it
+meant to read, up to 7 further on. It remembers the first byte that it could not read now. A translation that starts
+again because of such a page does not compare a kept copy first: that read ran into the closed page once more.
+---
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index bae173d2ae..f657a7a974 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -935,6 +935,17 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           break;
+         }
+ 
++        // MGT: such a block also ends where an instruction reaches another page: that page may be closed, and the check
++        // at the block's start would raise its fault before the instructions in front of it ran.
++        const auto OnOtherPage = [&Block](uint64_t LastByte) {
++          return ((Block.Entry ^ LastByte) & FEXCore::Utils::FEX_PAGE_MASK) != 0;
++        };
++        if (!HbInlineUnit && Block.CheckAtBlockStart && !Block.ForceFullSMCDetection && !MGTCheckEach && i != 0 && DecodedInfo->InstSize &&
++            OnOtherPage(InstAddress + DecodedInfo->InstSize - 1)) {
++          Thread->OpDispatcher->ExitFunction(Thread->OpDispatcher->_InlineEntrypointOffset(GPRSize, InstAddress - GuestRIP));
++          break;
++        }
++
+         // Ends the current block with the given conditional jump: taken, the unit's entry is removed and the thread
+         // resumes at ResumeAddress through the dispatcher; not taken, the instructions go on in a new block.
+         auto EmitChangedExit = [&](auto InvalidateCodeCond, uint64_t ResumeAddress) {
+@@ -1004,6 +1015,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           // running block finish.
+           uint64_t BlockBytes = 0;
+           for (uint64_t k = 0; k < InstsInBlock && Block.DecodedInstructions[k].InstSize; ++k) {
++            if (!HbInlineUnit && k != 0 && OnOtherPage(Block.Entry + BlockBytes + Block.DecodedInstructions[k].InstSize - 1)) {
++              break;  // the block ends before it, see above
++            }
+             BlockBytes += Block.DecodedInstructions[k].InstSize;
+           }
+           if (!BlockBytes) {
+@@ -1456,7 +1470,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+                                 (MGTKeepOwnTranslations() && Thread->CPUBackend->IsPrivateCodeBuffer() && !Thread->DebugBreakpoints.NumWatch);
+   const bool Reinstatable =
+     MaxInst == 0 && BreakpointsAllow && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+-  if (Reinstatable) {
++  // MGT: not when this translation started again because a read of code raised an exception: comparing a kept copy reads its
++  // bytes up to the last one, and would run into the closed page once more.
++  if (Reinstatable && !Thread->MGTDecodeEnd) {
+     if (auto HostCode = ReinstateRetired(Thread, GuestRIP)) {
+       // Highball (diagnosis v13): oncode = reinstated
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCStoresOnCode, 1);
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index a71a565257..d8dbf55cef 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -139,6 +139,9 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+ uint8_t Decoder::ReadByte() {
+   std::optional<uint8_t> Byte = PeekByte(0);
+   if (!Byte || InstructionSize == MAX_INST_SIZE) {
++    if (!HitNonExecutableRange) {
++      NonExecutableAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + (Byte ? 0 : InstructionSize));
++    }
+     HitNonExecutableRange = true;
+     // Pretend we read 0, the main decode loop will see HitNonExecutableRange and rollback the instruction.
+     return 0;
+@@ -169,6 +172,9 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+   if (ReadableSize == Size) {
+     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+   } else {
++    if (!HitNonExecutableRange) {
++      NonExecutableAddress = Address + std::abs(ReadableSize);
++    }
+     HitNonExecutableRange = true;
+     // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+     Res = 0;
+@@ -1137,9 +1143,11 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+       // MGT: cut inside the opcode, before the decoder set the size: the bytes that could be read. The fault address is the
+       // first one that could not, as on a PC; with 0 it was the start of the instruction, on a page that is open, and a
+       // program that opens its code page by page went round for good.
+-      if (!DecodeInst->InstSize && InstructionSize < MAX_INST_SIZE) {
+-        DecodeInst->InstSize = InstructionSize;
+-      }
++      // The size set by then counts bytes the decoder meant to read. Only the page of the first read that failed counts: in the
++      // page the instruction starts in, the fault is at the instruction itself; else it is at the start of the next page.
++      // (The page may have been closed by another thread between two of the decoder's reads.)
++      const uint64_t NextPage = (PC | (FEXCore::Utils::FEX_PAGE_SIZE - 1)) + 1;
++      DecodeInst->InstSize = NonExecutableAddress >= NextPage && NextPage - PC < MAX_INST_SIZE ? NextPage - PC : 0;
+       return DecodeInst->InstSize ? DecodedBlockStatus::PARTIAL_DECODE_INST : DecodedBlockStatus::NOEXEC_INST;
+     }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 48ffec6dfb..9e9e1b5c04 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -197,6 +197,8 @@ private:
+   bool EntryWritable {};
+   bool EntryHot {};
+   bool HitNonExecutableRange {};
++  // MGT: the first byte of the instruction that could not be read (HitNonExecutableRange)
++  uint64_t NonExecutableAddress {};
+   bool HitBadRelocation {};
+   uint32_t HitBreakpoint {~0U};
+ 
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 362ca28b2e..b82a222c3c 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1283,6 +1283,14 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+       FEX::Windows::IsCodeCheckRead(reinterpret_cast<const uint32_t*>(NativeContext->Pc))) {
+     // MGT: the translation read the program's code to compare it, the program itself was about to run it
+     Exception->ExceptionInformation[0] = EXCEPTION_EXECUTE_FAULT;
++    // The comparison reads the bytes in several steps, and another thread may close the page between two of them. A processor
++    // names the first byte it cannot fetch: the instruction's own address, or the start of the page its end lies in.
++    const uint64_t RIP = CTX->RestoreRIPFromHostPC(Thread, NativeContext->Pc);
++    const uint64_t ReadAt = Exception->ExceptionInformation[1];
++    if (RIP && ReadAt > RIP && ReadAt - RIP < FEXCore::Utils::FEX_PAGE_SIZE) {
++      const uint64_t ReadPage = ReadAt & FEXCore::Utils::FEX_PAGE_MASK;
++      Exception->ExceptionInformation[1] = ReadPage == (RIP & FEXCore::Utils::FEX_PAGE_MASK) ? RIP : ReadPage;
++    }
+   }
+   if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT)) {
+     FEXCore::MGTDiag::Count(FEXCore::MGTDiag::Counter::Unaligned);
+@@ -1325,7 +1333,13 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+       const bool MemoryFault = (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Exception->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION ||
+                                 Exception->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
+                                Exception->NumberParameters >= 2;
+-      const uint64_t FaultAt = MemoryFault ? Exception->ExceptionInformation[1] : 0;
++      uint64_t FaultAt = MemoryFault ? Exception->ExceptionInformation[1] : 0;
++      // A byte further on in the page the thread is about to run in: that page was closed between two reads, so the thread's
++      // instruction cannot be fetched either and the fault is at its address.
++      if (FaultAt > RIP && (FaultAt & FEXCore::Utils::FEX_PAGE_MASK) == (RIP & FEXCore::Utils::FEX_PAGE_MASK)) {
++        FaultAt = RIP;
++        Exception->ExceptionInformation[1] = RIP;
++      }
+       // The thread's state is the one stored before the translation was asked for (the dispatcher and the block
+       // linker both store the registers first); the linker does not store the address the thread goes to, so it is
+       // set here.

@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<!-- MGT Orbit's add-on: one library, which .NET starts with the game (DOTNET_STARTUP_HOOKS). KsaDir: the game's assemblies,
+	     Harmony: 0Harmony.dll; both references only. ../build-addon.sh passes them. -->
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<AssemblyName>MgtOrbit</AssemblyName>
+		<RootNamespace>MgtOrbit</RootNamespace>
+		<ImplicitUsings>disable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+		<GenerateDependencyFile>false</GenerateDependencyFile>
+		<DebugType>none</DebugType>
+		<PathMap>$(MSBuildProjectDirectory)=/addon</PathMap>
+		<EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+	</PropertyGroup>
+	<ItemGroup>
+		<Compile Include="*.cs;port/*.cs" />
+		<Reference Include="$(KsaDir)/KSA.dll" Private="false" />
+		<Reference Include="$(KsaDir)/Brutal.*.dll" Private="false" />
+		<Reference Include="$(KsaDir)/Planet.*.dll" Private="false" />
+		<Reference Include="$(KsaDir)/Bepu*.dll" Private="false" />
+		<Reference Include="$(KsaDir)/CommunityToolkit.HighPerformance.dll" Private="false" />
+		<Reference Include="$(KsaDir)/MathNet.Numerics.dll" Private="false" />
+		<Reference Include="$(HarmonyDll)" Private="false" />
+	</ItemGroup>
+</Project>

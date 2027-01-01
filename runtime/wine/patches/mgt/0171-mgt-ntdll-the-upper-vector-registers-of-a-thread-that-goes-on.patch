@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt ntdll: a thread that goes on after a stop keeps its upper vector registers
+
+V16 to V31, which hold the upper halves of the YMM registers, are not part of an x64 context. A context from the server
+without vector registers means "as they were", but they were cleared, so a thread that was paused and went on had zeros
+there. They are cleared only in a copy for a caller that asked for them. The same fault is mended in Wine's 42f7a5125
+(2026-12-17); this one goes when we are past it.
+---
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 43aad55aa5..5df023afdc 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2032,6 +2032,9 @@ NTSTATUS get_thread_context( HANDLE handle, void *context, BOOL *self, USHORT ma
+     }
+     if (!ret && count)
+     {
++        if (machine == IMAGE_FILE_MACHINE_ARM64 && native_machine == IMAGE_FILE_MACHINE_ARM64 &&
++            (((ARM64_NT_CONTEXT *)context)->ContextFlags & ~CONTEXT_ARM64 & CONTEXT_ARM64_FLOATING_POINT))
++            memset( &((ARM64_NT_CONTEXT *)context)->V[16], 0, 16 * sizeof(((ARM64_NT_CONTEXT *)context)->V[0]) );
+         ret = context_from_server( context, &server_contexts[0], machine );
+         if (!ret && count > 1) ret = context_from_server( context, &server_contexts[1], machine );
+     }

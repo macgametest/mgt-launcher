@@ -1,0 +1,26 @@
+{
+  "id": "far-cry-3",
+  "name": "Far Cry 3",
+  "order": 50,
+  "stores": [],
+  "launcherGames": [
+    "ubisoft-connect/46"
+  ],
+  "exeNames": [
+    "farcry3_d3d11.exe",
+    "farcry3.exe"
+  ],
+  "folderNames": [
+    "Far Cry 3"
+  ],
+  "defaultDriver": "mgt-dxmt",
+  "translator": "fex",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "checkedByDefault": false,
+  "note": "32-bit, from Ubisoft Connect: install it there, start it from Ubisoft Connect's tab and choose DirectX 11. A 32-bit game always runs on FEX.",
+  "shortNote": "DirectX 11, through Ubisoft Connect."
+}

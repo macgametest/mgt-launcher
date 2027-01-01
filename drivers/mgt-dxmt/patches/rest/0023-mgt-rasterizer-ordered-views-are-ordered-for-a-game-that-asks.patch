@@ -1,0 +1,247 @@
+d3d12.orderedViews: a pixel shader's rasterizer ordered views are ordered (Metal's raster order groups), so of two triangles over one pixel neither one's work is lost (Flight Simulator's decals in the G-buffer). Only for a program that has the option in config.cpp, with a mark of its own in the shader cache's keys.
+
+--- a/dxmt.conf
++++ b/dxmt.conf
+@@ -95,6 +95,7 @@
+ # d3d12.compilerCrashGuard = False
+ # d3d12.volumeSlices = False
+ # d3d12.waitForPipelines = False
++# d3d12.orderedViews = False
+ 
+ # Override the maximum feature level of created d3d11 device.
+ #
+--- a/src/airconv/air_signature.cpp
++++ b/src/airconv/air_signature.cpp
+@@ -107,6 +107,24 @@ uint32_t ArgumentBufferBuilder::DefineBuffer(
+   return element_index;
+ };
+ 
++uint32_t ArgumentBufferBuilder::DefineIndirectBuffer(
++  std::string name, llvm::StructType *struct_type, llvm::Metadata *struct_type_info, uint32_t location_index
++) {
++  auto element_index = fieldsType.size();
++  assert(!fields.count(name) && "otherwise duplicated field name");
++  fieldsType.push_back(ArgumentBindingIndirectBuffer{
++    .location_index =
++      location_index == UINT32_MAX ? (uint32_t)element_index : location_index,
++    .array_size = 1,
++    .memory_access = MemoryAccess::read,
++    .address_space = AddressSpace::constant,
++    .struct_type = struct_type,
++    .struct_type_info = struct_type_info,
++    .arg_name = name,
++  });
++  return element_index;
++};
++
+ uint32_t ArgumentBufferBuilder::DefineSampler(
+   std::string name, uint32_t location_index
+ ) {
+--- a/src/airconv/air_signature.hpp
++++ b/src/airconv/air_signature.hpp
+@@ -451,10 +451,11 @@ public:
+     MSLRepresentableType type, uint32_t location_index = UINT32_MAX,
+     std::optional<uint32_t> raster_order_group = std::nullopt
+   );
+-  // uint32_t DefineIndirectBuffer(
+-  //   std::string name, llvm::StructType* struct_type, llvm::Metadata*
+-  //   struct_type_metadata
+-  // );
++  /** MGT: a pointer to an array of structures, described by what another ArgumentBufferBuilder built. */
++  uint32_t DefineIndirectBuffer(
++    std::string name, llvm::StructType *struct_type, llvm::Metadata *struct_type_info,
++    uint32_t location_index = UINT32_MAX
++  );
+   uint32_t DefineTexture(
+     std::string name, TextureKind kind, MemoryAccess access,
+     MSLScalerType scaler_type, uint32_t location_index = UINT32_MAX,
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -362,6 +362,8 @@ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_COMPILER_CRASH_GUARD = 1 << 19,
+   /** MGT: d3d12.volumeSlices: a 3D texture's UAV descriptor holds the view's first W slice and slice count. */
+   SM50_SHADER_FLAG_VOLUME_SLICES = 1 << 20,
++  /** MGT: d3d12.orderedViews: a pixel shader's rasterizer ordered views in descriptor tables are ordered on Metal too. */
++  SM50_SHADER_FLAG_ORDERED_VIEWS = 1 << 21,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -463,7 +463,7 @@ std::unique_ptr<BindingMap>
+ setup_binding_rootsig(
+     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
+     microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type, const void *bytecode, size_t bytecode_length,
+-    uint32_t root_sig_slot, uint32_t static_sampler_slot, const RayRootArguments *ray
++    uint32_t root_sig_slot, uint32_t static_sampler_slot, const RayRootArguments *ray, bool ordered_views
+ ) {
+   using namespace microsoft;
+   using namespace dxmt::dxbc;
+@@ -549,9 +549,28 @@ setup_binding_rootsig(
+     case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+       auto &table = Parameter.DescriptorTable;
+       unsigned descriptor_offset = 0;
+-      auto table_index = builder.DefineBuffer(
+-          "table" + std::to_string(i), AddressSpace::constant, MemoryAccess::read, msl_int, inc_attribute_index++
+-      );
++      // MGT: Metal orders a pixel's overlapping fragments only when an argument buffer that the shader reads is declared
++      // with a member that has a raster order group. The shader finds its descriptors in the table as before.
++      bool ordered = false;
++      if (ordered_views && check_visibility(Parameter.ShaderVisibility))
++        for (unsigned r = 0; r < table.NumDescriptorRanges; r++)
++          if (table.pDescriptorRanges[r].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
++            for (auto &[_, uav] : shader_info->uavMap)
++              ordered |= uav.rasterizer_order && uav.range.space == table.pDescriptorRanges[r].RegisterSpace &&
++                         range_contained(uav.range, table.pDescriptorRanges[r]);
++      uint32_t table_index;
++      if (ordered) {
++        ArgumentBufferBuilder descriptor; // four qwords, see GetTextureDescriptor
++        descriptor.DefineTexture("view", TextureKind::texture_2d, MemoryAccess::read_write, msl_uint, UINT32_MAX, 0);
++        for (auto name : {"metadata", "third", "fourth"})
++          descriptor.DefineInteger64(name);
++        auto [type, info] = descriptor.Build(module.getContext(), module.getDataLayout());
++        table_index = builder.DefineIndirectBuffer("table" + std::to_string(i), type, info, inc_attribute_index++);
++      } else {
++        table_index = builder.DefineBuffer(
++            "table" + std::to_string(i), AddressSpace::constant, MemoryAccess::read, msl_int, inc_attribute_index++
++        );
++      }
+       if (!check_visibility(Parameter.ShaderVisibility))
+         break;
+       for (unsigned i = 0; i < table.NumDescriptorRanges; i++) {
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -434,7 +434,9 @@ llvm::Error convert_dxbc_pixel_shader(
+ 
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D10_SB_PIXEL_SHADER, rootsig->bytecode,
+-                                   rootsig->bytecode_length
++                                   rootsig->bytecode_length, SM50_BINDING_INDEX_ROOT_ARGUMENTS,
++                                   SM50_BINDING_INDEX_STATIC_SAMPLERS, nullptr,
++                                   bool(shader_flags & SM50_SHADER_FLAG_ORDERED_VIEWS)
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
+ 
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -539,7 +539,8 @@ std::unique_ptr<BindingMap> setup_binding_rootsig(
+     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
+     microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type, const void *bytecode, size_t bytecode_length,
+     uint32_t root_sig_slot = SM50_BINDING_INDEX_ROOT_ARGUMENTS,
+-    uint32_t static_sampler_slot = SM50_BINDING_INDEX_STATIC_SAMPLERS, const RayRootArguments *ray = nullptr
++    uint32_t static_sampler_slot = SM50_BINDING_INDEX_STATIC_SAMPLERS, const RayRootArguments *ray = nullptr,
++    bool ordered_views = false
+ );
+ 
+ // MGT: looks in `first`, then in `second`; either may be null
+--- a/src/d3d12/d3d12_shader_cache.cpp
++++ b/src/d3d12/d3d12_shader_cache.cpp
+@@ -512,6 +512,23 @@ VolumeSlices() {
+   return value;
+ }
+ 
++/**
++ * MGT: d3d12.orderedViews. Without it a pixel shader's rasterizer ordered views aren't ordered: two triangles over one
++ * pixel can both read it before either writes, and one's work is lost (decals drawn into the G-buffer).
++ */
++constexpr uint32_t kOrderedViewsRevision = 1;
++
++static bool
++OrderedViews() {
++  static const bool value = [] {
++    bool v = Config::getInstance().getOption<bool>("d3d12.orderedViews", false);
++    if (v)
++      Logger::info("d3d12.orderedViews: rasterizer ordered views are ordered");
++    return v;
++  }();
++  return value;
++}
++
+ void
+ PrepareShaderOptions(SM50_SHADER_COMMON_DATA &common, ShaderOptStats &all) {
+   uint32_t options = ShaderOptions();
+@@ -544,6 +561,8 @@ PrepareShaderOptions(SM50_SHADER_COMMON_DATA &common, ShaderOptStats &all) {
+     flags |= SM50_SHADER_FLAG_COMPILER_CRASH_GUARD;
+   if (VolumeSlices())
+     flags |= SM50_SHADER_FLAG_VOLUME_SLICES;
++  if (OrderedViews())
++    flags |= SM50_SHADER_FLAG_ORDERED_VIEWS;
+   common.flags = (SM50_SHADER_FLAG)flags;
+   all = {};
+   all.stats.type = SM50_SHADER_OPT_STATS;
+@@ -778,6 +797,47 @@ AsksTexture3DSize(const D3D12_SHADER_BYTECODE &bytecode) {
+   return false;
+ }
+ 
++// MGT: whether a shader has a rasterizer ordered view: its feature flags say so, or a declaration in its DXBC program.
++static bool
++HasOrderedView(const D3D12_SHADER_BYTECODE &bytecode) {
++  auto bytes = static_cast<const uint8_t *>(bytecode.pShaderBytecode);
++  size_t size = bytecode.BytecodeLength;
++  auto u32 = [&](size_t offset) {
++    uint32_t value;
++    memcpy(&value, bytes + offset, sizeof(value));
++    return value;
++  };
++  if (!bytes || size < 32 || memcmp(bytes, "DXBC", 4))
++    return true;
++  uint32_t chunk_count = u32(28);
++  if (chunk_count > 64 || 32 + size_t(chunk_count) * 4 > size)
++    return true;
++  for (uint32_t i = 0; i < chunk_count; i++) {
++    size_t chunk = u32(32 + i * 4);
++    if (chunk + 16 > size)
++      return true;
++    if (!memcmp(bytes + chunk, "SFI0", 4) && (u32(chunk + 8) & 0x1000)) // D3D_SHADER_REQUIRES_ROVS
++      return true;
++    if (memcmp(bytes + chunk, "SHEX", 4))
++      continue;
++    size_t program = chunk + 8, token_count = u32(program + 4);
++    if (program + token_count * 4 > size)
++      return true;
++    for (size_t at = 2; at < token_count;) {
++      uint32_t token = u32(program + at * 4), opcode = token & 0x7ff;
++      size_t length = (token >> 24) & 0x7f;
++      if (opcode == 53) // custom data holds its length in its second token
++        length = at + 1 < token_count ? u32(program + (at + 1) * 4) : 0;
++      if (!length)
++        return true;
++      if (opcode >= 156 && opcode <= 158 && (token & (1u << 17))) // typed, raw and structured views, "rasterizer ordered"
++        return true;
++      at += length;
++    }
++  }
++  return false;
++}
++
+ void
+ HashShaderBytecode(Sha1HashState &state, const D3D12_SHADER_BYTECODE &bytecode) {
+   auto bytes = static_cast<const uint8_t *>(bytecode.pShaderBytecode);
+@@ -815,6 +875,10 @@ HashShaderBytecode(Sha1HashState &state, const D3D12_SHADER_BYTECODE &bytecode)
+     state.update(uint32_t(0x6c6f7675u)); // "uvol"
+     state.update(kVolumeSlicesRevision);
+   }
++  if (OrderedViews() && HasOrderedView(bytecode)) {
++    state.update(uint32_t(0x766f7275u)); // "urov"
++    state.update(kOrderedViewsRevision);
++  }
+ }
+ 
+ WMT::Reference<WMT::Function>
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -66,6 +66,14 @@ namespace dxmt {
+       { "d3d12.compilerCrashGuard",   "True" },
+       { "d3d12.volumeSlices",         "True" },
+       { "d3d12.waitForPipelines",     "True" },
++      { "d3d12.orderedViews",         "True" },
++    }} },
++    /** MGT: Microsoft Flight Simulator 2024 */
++    { R"(\\FlightSimulator2024\.exe$)", {{
++      { "d3d12.compilerCrashGuard",   "True" },
++      { "d3d12.volumeSlices",         "True" },
++      { "d3d12.waitForPipelines",     "True" },
++      { "d3d12.orderedViews",         "True" },
+     }} },
+     /** Helldivers 2 */
+     { R"(\\helldivers2\.exe$)", {{

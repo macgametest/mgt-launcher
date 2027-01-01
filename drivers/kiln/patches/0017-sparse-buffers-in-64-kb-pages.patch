@@ -1,0 +1,46 @@
+Kiln: sparse buffers report 64 KB pages, however they are backed
+
+vkGetBufferMemoryRequirements gave a sparse buffer 64 KB alignment only on the opt-in placement path (RT_RN_SPARSE=1);
+backed whole (the default) it gave 256 bytes. An engine takes a sparse buffer's alignment as its page size and cuts
+its vkQueueBindSparse binds by it; every Windows driver says 64 KB. DOOM: The Dark Ages binds a 64 MB range in
+262,144 binds of 256 bytes instead of 1,024 of 64 KB, which needs 9,363 slots of its own 4,096-slot bind queue: it
+waits for room for ever (2026-12-10, read from the frozen game). Now every buffer made with
+VK_BUFFER_CREATE_SPARSE_BINDING_BIT reports 64 KB alignment and a size in whole 64 KB pages; the memory types stay
+all of them except on the placement path.
+
+--- a/src/render/rn_objects.h
++++ b/src/render/rn_objects.h
+@@ -27,6 +27,7 @@
+     uint64_t fake;          // a sparse buffer whose Metal buffer is put off: the address the engine was given for it (rn_addr_real)
+     struct RnOwnSparse *own; // a sparse buffer whose pages we map ourselves, where the engine has bound something (rn_resource.m)
+     bool unres;             // a sparse buffer backed whole that the engine has bound nothing into yet: not resident (free)
++    bool sparse_api;        // made with VK_BUFFER_CREATE_SPARSE_BINDING_BIT: its memory comes in 64 KB pages (MGT)
+     bool placed;            // bound into a heap memory, its Metal buffer placed there: noted at bind, as Vulkan lets the
+                             // engine free the memory before it destroys the buffer (mem then names freed memory)
+ } RnBuffer;
+--- a/src/render/rn_resource.m
++++ b/src/render/rn_resource.m
+@@ -199,6 +199,7 @@
+     const VkBufferCreateInfo *ci = PTR(A1);
+     RnBuffer *b = calloc(1, sizeof *b);
+     b->size = ci->size; b->usage = ci->usage;
++    b->sparse_api = (ci->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) != 0;
+     if ((ci->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) && !getenv("RT_RN_NO_SPARSE")) {
+         // sparse (the engine's ray tracing shader binding table and the like: hundreds of MB of address space it
+         // binds pages into with vkQueueBindSparse): backed whole, so its address and contents are real. Opt-in
+@@ -274,9 +275,13 @@
+     r->size = (b->size + 255) & ~255ull;
+     r->alignment = 256;
+     r->memoryTypeBits = (1u << RN_MEM_TYPES) - 1;
+-    if (b->sparse) {   // bound in whole pages, from heaps
++    if (b->sparse || b->sparse_api) {   // bound in whole pages, from heaps
++        // MGT: every sparse buffer, however it is backed here. The alignment of a sparse buffer is its page size, and
++        // engines cut their binds by it: 64 KB on every Windows driver. At 256 bytes DOOM: The Dark Ages asks for 256
++        // times the binds, more than its own bind queue holds, and waits for room for ever.
+         r->size = (b->size + RN_SPARSE_PAGE - 1) & ~(uint64_t)(RN_SPARSE_PAGE - 1);
+-        r->alignment = RN_SPARSE_PAGE; r->memoryTypeBits = 1u << RN_MEM_PRIVATE;
++        r->alignment = RN_SPARSE_PAGE;
++        if (b->sparse) r->memoryTypeBits = 1u << RN_MEM_PRIVATE;
+     }
+ }
+ // vkBindBufferMemory(device, buffer, memory, offset)

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 30 Dec 2026 13:00:00 +0300
+Subject: [PATCH] mgt win32u: a redraw from the desktop leaves out windows drawn with UpdateLayeredWindow
+
+When the size of the screen changes, and when it first becomes known, the desktop redraws every open window. Windows that
+use UpdateLayeredWindow have nothing to repaint and get no WM_PAINT on Windows; the server leaves them out already when
+they move or change size. A program that shows such a splash window before the desktop is ready, and does not handle
+WM_PAINT, got the message for ever and never started. A redraw the program asks for itself stays as it was.
+---
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -3113,7 +3113,10 @@ LRESULT desktop_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+         children = list_window_children( hwnd );
+         for (int i = 0; children && children[i]; i++)
+         {
+-            NtUserRedrawWindow( children[i], NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN );
++            /* a window that uses UpdateLayeredWindow has no part to repaint and gets no WM_PAINT */
++            if (!(get_window_long( children[i], GWL_EXSTYLE ) & WS_EX_LAYERED) ||
++                NtUserGetLayeredWindowAttributes( children[i], NULL, NULL, NULL ))
++                NtUserRedrawWindow( children[i], NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN );
+             update_window_state( children[i] );
+         }
+         free( children );
+--- a/server/window.c
++++ b/server/window.c
+@@ -1707,6 +1707,9 @@ static void redraw_window( struct window *win, struct region *region, unsigned i
+     struct region *child_rgn, *tmp;
+     struct window *child;
+ 
++    /* a parent's redraw does not reach a window that uses UpdateLayeredWindow, it has no part to repaint */
++    if (nested && (flags & RDW_INVALIDATE) && is_layered( win ) && !win->is_layered) return;
++
+     if (flags & RDW_INVALIDATE)
+     {
+         const int frame = !!(flags & RDW_FRAME);

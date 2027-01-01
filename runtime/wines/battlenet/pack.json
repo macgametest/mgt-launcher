@@ -1,0 +1,5 @@
+{"wine":"Battle.net","label":"Battle.net","base":["lib/wine/i386-windows/ntdll.dll"],
+ "files":{"lib/wine/aarch64-unix/ntdll.so":"dlls/ntdll/ntdll.so",
+          "lib/wine/aarch64-windows/ntdll.dll":"dlls/ntdll/aarch64-windows/ntdll.dll",
+          "lib/wine/i386-windows/kernelbase.dll":"dlls/kernelbase/i386-windows/kernelbase.dll",
+          "bin/wineserver":"server/wineserver"}}

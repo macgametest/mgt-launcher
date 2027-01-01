@@ -1,0 +1,23 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: an opcode cut by a closed page faults at that page
+
+When the closed page cut an instruction inside its opcode, the fault named the instruction's own start, on a page that is
+open. A program that opens its code page by page opened the wrong one, for ever. It names the first byte that could not
+be read now, as a processor does.
+---
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1134,6 +1134,12 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+     // A decode error can be caused by substituting zero for an inaccessible
+     // instruction byte, so the instruction fetch fault takes priority.
+     if (HitNonExecutableRange) {
++      // MGT: cut inside the opcode, before the decoder set the size: the bytes that could be read. The fault address is the
++      // first one that could not, as on a PC; with 0 it was the start of the instruction, on a page that is open, and a
++      // program that opens its code page by page went round for good.
++      if (!DecodeInst->InstSize && InstructionSize < MAX_INST_SIZE) {
++        DecodeInst->InstSize = InstructionSize;
++      }
+       return DecodeInst->InstSize ? DecodedBlockStatus::PARTIAL_DECODE_INST : DecodedBlockStatus::NOEXEC_INST;
+     }
+ 

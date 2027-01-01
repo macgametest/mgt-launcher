@@ -1,0 +1,246 @@
+A block-compressed texture whose blocks a shader writes through an uncompressed view: an uncompressed texture over the same memory, of which the writable views are made. Metal stops the program at such a view of the compressed one. For every game.
+
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -145,6 +145,7 @@ DebugChecked(const char *what, const D3D12_RESOURCE_DESC *desc, HRESULT hr) {
+ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
+ 
+ HRESULT PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
++bool BlockTextureInfo(const D3D12_RESOURCE_DESC &Desc, const WMTTextureInfo &Info, WMTTextureInfo &InfoOut); // MGT
+ 
+ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+ 
+@@ -1922,6 +1923,12 @@ public:
+           size_and_align.size = std::max(size_and_align.size, private_size_and_align.size);
+           size_and_align.align = std::max(size_and_align.align, private_size_and_align.align);
+         }
++        // MGT: room for the uncompressed texture over it too
++        if (WMTTextureInfo block_info; BlockTextureInfo(*desc, texture_info, block_info)) {
++          auto block_size_and_align = GetMTLDevice().heapTextureSizeAndAlign(block_info);
++          size_and_align.size = std::max(size_and_align.size, block_size_and_align.size);
++          size_and_align.align = std::max(size_and_align.align, block_size_and_align.align);
++        }
+         resource_info.SizeInBytes = size_and_align.size;
+         resource_info.Alignment = size_and_align.align;
+         if (unlikely(!resource_info.SizeInBytes || !resource_info.Alignment)) {
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -134,6 +134,36 @@ NeedsPixelFormatView(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DESC
+   return NeedsPixelFormatViewWhy(Desc, Format, PixelFormat, format_view_why);
+ }
+ 
++/*
++ * MGT: a block-compressed texture that shaders may write. Its blocks are written through a view of an uncompressed
++ * format with texels as large as a block (R16G16B16A16_UINT over BC1, R32G32B32A32_UINT over BC7), a quarter as wide
++ * and high. Metal has no such view: it stops the program with a failed assertion. So a second, uncompressed texture is
++ * placed over the same memory, and views of uncompressed formats are made of that one (TextureView in
++ * dxmt_texture.cpp). Both lay their blocks out alike where there is one slice or one mip (measured on an M5 Pro, every
++ * size tried, macOS 27.2); not in an array with mips, which stays without it.
++ */
++bool
++BlockTextureInfo(const D3D12_RESOURCE_DESC &Desc, const WMTTextureInfo &Info, WMTTextureInfo &InfoOut) {
++  if (!(Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || !IsBlockCompressed(Info.pixel_format) ||
++      Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || Info.sample_count > 1)
++    return false;
++  if (Info.array_length > 1 && Info.mipmap_level_count > 1) {
++    static std::atomic<unsigned> warned = {0};
++    if (warned.fetch_add(1, std::memory_order_relaxed) < 8)
++      WARN("a compressed array with mips that shaders may write, not supported: format ", (int)Desc.Format, " ",
++           Desc.Width, "x", Desc.Height, "x", Desc.DepthOrArraySize, " mips ", Info.mipmap_level_count);
++    return false;
++  }
++  InfoOut = Info;
++  InfoOut.pixel_format = BlockSizeOf(Info.pixel_format) == 8 ? WMTPixelFormatRGBA16Uint : WMTPixelFormatRGBA32Uint;
++  InfoOut.width = (Info.width + 3) / 4;
++  InfoOut.height = (Info.height + 3) / 4;
++  InfoOut.mipmap_level_count =
++      std::min<uint32_t>(Info.mipmap_level_count, 32 - __builtin_clz(InfoOut.width | InfoOut.height));
++  InfoOut.usage = WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite | WMTTextureUsagePixelFormatView);
++  return true;
++}
++
+ HRESULT
+ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc) {
+   MTL_DXGI_FORMAT_DESC Format;
+@@ -141,6 +171,7 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
+   if (FAILED(hr))
+     return hr;
+ 
++
+   InfoOut.pixel_format = Format.PixelFormat;
+ 
+   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+@@ -234,7 +265,9 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
+   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+     Usage |= WMTTextureUsageRenderTarget;
+   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+-    Usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
++    Usage |= WMTTextureUsageShaderRead;
++    if (!IsBlockCompressed(Format.PixelFormat)) // MGT: never written itself, see BlockTextureInfo
++      Usage |= WMTTextureUsageShaderWrite;
+     if (Format.PixelFormat == WMTPixelFormatR32Uint || Format.PixelFormat == WMTPixelFormatR32Sint ||
+         (Format.PixelFormat == WMTPixelFormatRG32Uint && Device.supportsFamily(WMTGPUFamilyApple8)))
+       Usage |= WMTTextureUsageShaderAtomic;
+@@ -330,6 +363,7 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
+   D3D12_HEAP_PROPERTIES heap_props_;
+   D3D12_HEAP_FLAGS heap_flags_;
+   bool pixel_format_view_ = true;
++  WMT::Reference<WMT::Heap> own_heap_; // MGT: a committed texture's that has an uncompressed one over it
+ #if ALLOY_ENGINE_DEBUG
+   // (a UAV was made on it, debug counter TcUavTargetsViewed; atomics aren't needed for a count that's only shown)
+   bool uav_viewed_ = false;
+@@ -406,6 +440,30 @@ public:
+     }
+ 
+     texture = new Texture(texture_info, device_->GetMTLDevice());
++    // MGT: the uncompressed texture over the same memory; a committed one gets a heap of its own for the two
++    WMTTextureInfo block_info;
++    if (!(HeapFlags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) &&
++        BlockTextureInfo(desc_, texture_info, block_info)) {
++      auto block_size = device_->GetMTLDevice().heapTextureSizeAndAlign(block_info);
++      size_and_align.size = std::max(size_and_align.size, block_size.size);
++      if (pHeap && size_and_align.size + HeapOffset > pHeap->GetDesc().SizeInBytes)
++        return E_INVALIDARG;
++      if (!pHeap) {
++        WMTHeapInfo heap_info;
++        heap_info.options = gpu_private ? WMTResourceOptions(WMTResourceStorageModePrivate) : WMTResourceOptions{};
++        heap_info.size = align(size_and_align.size, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
++        heap_info.sparse_page_size = WMTSparsePageSize16;
++        heap_info.type = WMTHeapTypePlacement;
++        own_heap_ = device_->GetMTLDevice().newHeap(heap_info);
++        if (!own_heap_)
++          return E_OUTOFMEMORY;
++      }
++      texture->setBlockTexture(block_info);
++      static std::atomic<unsigned> told = {0};
++      if (told.fetch_add(1, std::memory_order_relaxed) < 8)
++        Logger::info(str::format("compressed texture shaders may write: format ", (int)desc_.Format, " ", desc_.Width, "x",
++                                 desc_.Height, " mips ", desc_.MipLevels, pHeap ? ", placed" : ", committed"));
++    }
+     // (texopt 4: views a texture without the usage can't have are made in its own format, see NeedsPixelFormatView)
+     texture->setViewFormatGuard(tex_opt & debug_stats::TexOptTypedNoFormatView);
+     Flags<TextureAllocationFlag> flags = {};
+@@ -433,6 +491,9 @@ public:
+       placements_ = pHeap->placements;
+       placed_offset_ = HeapOffset;
+       placements_->Place(HeapOffset, HeapOffset + size_and_align.size, this, nullptr);
++    } else if (own_heap_) { // MGT
++      texture->rename(texture->allocate(flags, own_heap_, 0));
++      device_->RegisterResidency(own_heap_);
+     } else {
+       texture->rename(texture->allocate(flags));
+       device_->RegisterResidency(texture->current()->texture());
+@@ -563,6 +624,8 @@ public:
+       debug_stats::MemRemove(mem_kind_, mem_size_);
+     if (texture && texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+       device_->UnregisterResidency(texture->current()->texture());
++    if (own_heap_)
++      device_->UnregisterResidency(own_heap_);
+     texture = nullptr; // freed here, inside the timed part
+   }
+ 
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -51,6 +51,15 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
+     allocation(allocation),
+     key(descriptor, index, allocation->descriptor->miplevelCount()) {
+   auto parent = allocation->texture();
++  if (allocation->blocks_ && !IsBlockCompressed(descriptor.format)) { // MGT: its blocks, uncompressed
++    if (descriptor.firstMiplevel + descriptor.miplevelCount <= allocation->block_mips_) {
++      parent = allocation->blocks_;
++    } else {
++      WARN("a view of a compressed texture's smallest mips in format ", (unsigned)ORIGINAL_FORMAT(descriptor.format),
++           ": made in the texture's own");
++      descriptor.format = ORIGINAL_FORMAT(allocation->descriptor->pixelFormat());
++    }
++  }
+   texture = parent.newTextureView(
+       descriptor.format, descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
+       descriptor.firstArraySlice, descriptor.arraySize,
+@@ -241,7 +250,15 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t h
+   }
+   info.options = options;
+   flags.set(TextureAllocationFlag::AllocatedOnHeap);
+-  return new TextureAllocation(this, heap.newTexture(info, heap_offset), info, flags);
++  auto allocation = new TextureAllocation(this, heap.newTexture(info, heap_offset), info, flags);
++  if (has_block_info_) { // MGT
++    WMTTextureInfo block_info = block_info_;
++    block_info.mach_port = 0;
++    block_info.options = options;
++    allocation->blocks_ = heap.newTexture(block_info, heap_offset);
++    allocation->block_mips_ = block_info.mipmap_level_count;
++  }
++  return allocation;
+ }
+ 
+ Rc<TextureAllocation>
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -85,6 +85,26 @@ struct TextureViewKey {
+ class Texture;
+ class TextureAllocation;
+ 
++// MGT: BC1 to BC7, and the bytes of their blocks
++inline bool
++IsBlockCompressed(WMTPixelFormat format) {
++  auto f = uint32_t(ORIGINAL_FORMAT(format));
++  return f >= WMTPixelFormatBC1_RGBA && f <= WMTPixelFormatBC7_RGBAUnorm_sRGB;
++}
++
++inline unsigned
++BlockSizeOf(WMTPixelFormat format) {
++  switch (ORIGINAL_FORMAT(format)) {
++  case WMTPixelFormatBC1_RGBA:
++  case WMTPixelFormatBC1_RGBA_sRGB:
++  case WMTPixelFormatBC4_RUnorm:
++  case WMTPixelFormatBC4_RSnorm:
++    return 8;
++  default:
++    return 16;
++  }
++}
++
+ class TextureView {
+ public:
+   virtual ~TextureView() {};
+@@ -128,6 +148,7 @@ public:
+ 
+ class TextureAllocation final : public Allocation {
+   friend class Texture;
++  friend class TextureView;
+ 
+   /**
+    * notes on thread-safety:
+@@ -168,6 +189,8 @@ private:
+ 
+   WMT::Reference<WMT::Texture> obj_;
+   WMT::Reference<WMT::Buffer> buffer_;
++  uint32_t block_mips_ = 0;
++  WMT::Reference<WMT::Texture> blocks_; // MGT: the uncompressed texture over the same memory (Texture::setBlockTexture)
+   uint32_t version_ = 0;
+   Flags<TextureAllocationFlag> flags_;
+   small_vector<TextureViewRef, 4> cached_view_;
+@@ -193,6 +216,14 @@ public:
+     view_format_guard_ = on;
+   }
+ 
++  // MGT: `info`: an uncompressed texture that allocate() places over this block-compressed one's memory in a heap. A
++  // view of an uncompressed format is then made of it. Fences are this texture's, whichever of the two is used.
++  void
++  setBlockTexture(const WMTTextureInfo &info) {
++    block_info_ = info;
++    has_block_info_ = true;
++  }
++
+   // Whether a view in `format` needs MTLTextureUsagePixelFormatView on this texture (Metal's rule: not for the
+   // texture's own format or its sRGB pair, swizzles aside).
+   bool viewNeedsPixelFormatView(WMTPixelFormat format) const;
+@@ -316,6 +347,8 @@ private:
+   unsigned bytes_per_image_ = 0;
+   unsigned bytes_per_row_ = 0;
+   bool view_format_guard_ = false;
++  bool has_block_info_ = false;
++  WMTTextureInfo block_info_;
+ 
+   Rc<TextureAllocation> current_;
+   uint32_t version_ = 0;

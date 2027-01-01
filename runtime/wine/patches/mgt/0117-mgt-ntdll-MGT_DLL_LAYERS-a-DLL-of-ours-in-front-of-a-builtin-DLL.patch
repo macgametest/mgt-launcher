@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Wed, 16 Dec 2026 20:00:00 +0300
+Subject: [PATCH] mgt ntdll: MGT_DLL_LAYERS, a DLL of ours in front of a builtin DLL
+
+MGT_DLL_LAYERS=<dll>=<folder>[;<dll>=<folder>...] puts a DLL of ours (a layer) in front of a builtin DLL: where Wine
+would load the builtin <dll>, it loads <folder>/<pe dir>/<dll> instead, for example
+d3d12.dll=/path/sizes gives an ARM64 or x64 program /path/sizes/aarch64-windows/d3d12.dll. The layer reaches the DLL it
+stands in front of by loading its own file by full path: a mapping of the layer's own file (the same file on disk)
+gets the builtin, found as always. A program without a layer for its kind (no <pe dir> file) loads as always.
+
+All of it is on Wine's Unix side, in load_builtin, where Wine already picks the builtin file for a DLL by its name.
+init_paths only notes whether the variable is set; it is read at the first builtin DLL a program loads, before any of
+the program's own code runs (reading it in init_paths, with Wine's log, corrupted the memory of the first programs of a
+session, explorer.exe among them, 2026-12-16). Without the variable nothing here runs. Windows' side of Wine is
+not changed: it replaces 0103 (MGT_DLL_LAYER, a layer inside ntdll.dll's export lookup), which stopped Diablo II:
+Resurrected and Overwatch. MGT Launcher sets it for Ninja Gaiden 4's sizes layer (drivers/d3dmetal/sizes).
+---
+ dlls/ntdll/unix/loader.c | 118
+ dlls/ntdll/unix/unix_private.h | 2
+ dlls/ntdll/unix/virtual.c | 4
+ 3 files changed, 120 insertions(+), 4 deletions(-)
+
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -390,6 +390,8 @@
+         config_dir = build_path( home_dir, ".wine" );
+     }
+ }
++
++static const char *dll_layers_value;
+ 
+ static void init_paths(void)
+ {
+@@ -420,6 +422,7 @@
+     }
+ 
+     set_dll_path();
++    if ((dll_layers_value = getenv( "MGT_DLL_LAYERS" ))) dll_layers_value = *dll_layers_value ? strdup( dll_layers_value ) : NULL;
+     set_system_dll_path();
+     set_home_dir();
+     set_config_dir();
+@@ -1414,7 +1417,114 @@
+     }
+     return status;
+ }
++
++
++/* MGT: DLL layers. MGT_DLL_LAYERS=<dll>=<folder>[;<dll>=<folder>...] puts a DLL of ours in front of a builtin DLL:
++ * where Wine would load the builtin <dll>, it loads <folder>/<pe dir>/<dll> instead (for example
++ * d3d12.dll=/path/layers/sizes gives an ARM64 or x64 program /path/layers/sizes/aarch64-windows/d3d12.dll). The layer
++ * reaches the DLL it stands in front of by loading its own file by full path: that request gets the builtin, found as
++ * always. init_paths only notes whether the variable is set (nothing is written to the log that early: it corrupted the
++ * memory of the first programs, explorer.exe among them); it is read at the first builtin DLL the program loads, before
++ * any of the program's own code runs. Without the variable nothing here runs. Windows' side of Wine is not changed. */
++struct dll_layer
++{
++    char  *name;    /* lower case, e.g. "d3d12.dll" */
++    char  *folder;  /* real path of the layer's folder */
++};
++static struct dll_layer *dll_layers;
++static unsigned int dll_layer_count;
++static pthread_once_t dll_layers_once = PTHREAD_ONCE_INIT;
++
++static void init_dll_layers(void)
++{
++    const char *value = dll_layers_value;
++    char *copy, *entry, *next, *eq, *p;
++    unsigned int count = 1;
++
++    for (p = (char *)value; *p; p++) if (*p == ';') count++;
++    if (!(copy = strdup( value )) || !(dll_layers = calloc( count, sizeof(*dll_layers) ))) return;
++    for (entry = copy; entry; entry = next)
++    {
++        if ((next = strchr( entry, ';' ))) *next++ = 0;
++        if (!(eq = strchr( entry, '=' )) || eq == entry || !eq[1]) continue;
++        *eq = 0;
++        for (p = entry; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
++        dll_layers[dll_layer_count].name = entry;
++        if (!(dll_layers[dll_layer_count].folder = realpath( eq + 1, NULL )))
++        {
++            ERR( "MGT_DLL_LAYERS: no folder %s for %s\n", debugstr_a(eq + 1), debugstr_a(entry) );
++            continue;
++        }
++        TRACE( "MGT_DLL_LAYERS: %s in front of %s\n", debugstr_a(dll_layers[dll_layer_count].folder),
++               debugstr_a(entry) );
++        dll_layer_count++;
++    }
++}
++
++/* the layer for this builtin, or STATUS_DLL_NOT_FOUND to load it as always */
++static NTSTATUS find_dll_layer( struct pe_mapping_info *pe_mapping, HANDLE mapping, USHORT search_machine,
++                                USHORT machine, SECTION_IMAGE_INFORMATION *info, void **module, SIZE_T *size,
++                                ULONG_PTR limit_low, ULONG_PTR limit_high, BOOL prefer_native, off_t offset )
++{
++    const UNICODE_STRING *nt_name = &pe_mapping->nt_name;
++    const char *pe_dir = get_pe_dir( search_machine );
++    char name[64], *path;
++    unsigned int i, len, start = 0;
++    struct stat layer_st, file_st;
++    OBJECT_ATTRIBUTES attr;
++    NTSTATUS status;
++    int fd, needs_close, same;
+ 
++    if (pe_mapping->exp_name.Length)
++    {
++        if ((len = pe_mapping->exp_name.Length) >= sizeof(name)) return STATUS_DLL_NOT_FOUND;
++        memcpy( name, pe_mapping->exp_name.Buffer, len );
++    }
++    else
++    {
++        len = nt_name->Length / sizeof(WCHAR);
++        for (i = 0; i < len; i++) if (nt_name->Buffer[i] == '\\' || nt_name->Buffer[i] == '/') start = i + 1;
++        if ((len -= start) >= sizeof(name)) return STATUS_DLL_NOT_FOUND;
++        for (i = 0; i < len; i++)
++        {
++            if (nt_name->Buffer[start + i] > 127) return STATUS_DLL_NOT_FOUND;
++            name[i] = (char)nt_name->Buffer[start + i];
++        }
++    }
++    name[len] = 0;
++    for (i = 0; i < len; i++) if (name[i] >= 'A' && name[i] <= 'Z') name[i] += 'a' - 'A';
++
++    for (i = 0; i < dll_layer_count; i++)
++    {
++        if (strcmp( dll_layers[i].name, name )) continue;
++        len = strlen(dll_layers[i].folder) + strlen(pe_dir) + strlen(name) + 2;
++        if (!(path = malloc( len ))) return STATUS_DLL_NOT_FOUND;
++        snprintf( path, len, "%s%s/%s", dll_layers[i].folder, pe_dir, name );
++        status = STATUS_DLL_NOT_FOUND;
++        if (!stat( path, &layer_st ))  /* else no layer for this kind of program: as always */
++        {
++            same = FALSE;
++            if (!server_get_unix_fd( mapping, 0, &fd, &needs_close, NULL, NULL ))
++            {
++                same = !fstat( fd, &file_st ) && file_st.st_dev == layer_st.st_dev &&
++                       file_st.st_ino == layer_st.st_ino;
++                if (needs_close) close( fd );
++            }
++            if (same) TRACE( "%s: the layer asks for the builtin\n", debugstr_us(nt_name) );
++            else
++            {
++                TRACE( "%s: layer %s\n", debugstr_us(nt_name), debugstr_a(path) );
++                InitializeObjectAttributes( &attr, (UNICODE_STRING *)nt_name, 0, 0, NULL );
++                status = open_builtin_pe_file( path, &attr, module, size, info, limit_low, limit_high,
++                                               machine, prefer_native, offset );
++                if (status == STATUS_NOT_SUPPORTED) status = STATUS_DLL_NOT_FOUND;
++            }
++        }
++        free( path );
++        return status;
++    }
++    return STATUS_DLL_NOT_FOUND;
++}
+ 
+ /***********************************************************************
+  *           find_builtin_dll
+@@ -1551,7 +1661,7 @@
+  */
+ NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
+                        SECTION_IMAGE_INFORMATION *info, void **module, SIZE_T *size,
+-                       ULONG_PTR limit_low, ULONG_PTR limit_high, off_t offset )
++                       ULONG_PTR limit_low, ULONG_PTR limit_high, off_t offset, HANDLE mapping )
+ {
+     NTSTATUS status;
+     USHORT sysdir_machine, search_machine = pe_mapping->image.machine;
+@@ -1580,6 +1690,12 @@
+         search_machine = IMAGE_FILE_MACHINE_ARM64;
+     }
+ 
++    if (dll_layers_value) pthread_once( &dll_layers_once, init_dll_layers );
++    if (dll_layer_count && loadorder != LO_NATIVE && loadorder != LO_NATIVE_BUILTIN &&
++        (status = find_dll_layer( pe_mapping, mapping, search_machine, machine, info, module, size, limit_low,
++                                  limit_high, loadorder == LO_DEFAULT, offset )) != STATUS_DLL_NOT_FOUND)
++        return status;
++
+     switch (loadorder)
+     {
+     case LO_NATIVE:
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -263,7 +263,7 @@
+                                  const UNICODE_STRING *image );
+ extern NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
+                               SECTION_IMAGE_INFORMATION *info, void **module, SIZE_T *size,
+-                              ULONG_PTR limit_low, ULONG_PTR limit_high, off_t offset );
++                              ULONG_PTR limit_low, ULONG_PTR limit_high, off_t offset, HANDLE mapping );
+ extern NTSTATUS load_unixlib_by_name( const UNICODE_STRING *nt_name, void **handle_ret );
+ extern BOOL is_system_dir_path( const UNICODE_STRING *path, WORD *machine );
+ extern NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine );
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3582,7 +3582,7 @@
+         }
+         /* check if we can replace that mapping with the builtin */
+         res = load_builtin( pe_mapping, machine, &info, addr_ptr, size_ptr,
+-                            limit_low, limit_high, offset.QuadPart );
++                            limit_low, limit_high, offset.QuadPart, handle );
+         if (res == STATUS_IMAGE_ALREADY_LOADED)
+             res = virtual_map_image( handle, addr_ptr, size_ptr, limit_low, limit_high,
+                                      alloc_type, pe_mapping, machine, FALSE, offset.QuadPart );
+@@ -3836,7 +3836,7 @@
+     main_module = NULL;
+ 
+     /* check if we can replace that mapping with the builtin */
+-    status = load_builtin( pe_mapping, machine, &main_image_info, &main_module, &size, 0, limit_high, 0 );
++    status = load_builtin( pe_mapping, machine, &main_image_info, &main_module, &size, 0, limit_high, 0, mapping );
+     if (status == STATUS_IMAGE_ALREADY_LOADED)
+     {
+         status = virtual_map_image( mapping, &main_module, &size, 0, limit_high, 0,
+-- 
+2.50.1

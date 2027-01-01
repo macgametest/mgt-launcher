@@ -1,0 +1,66 @@
+From: MGT Launcher
+Subject: [PATCH] mgt: winemac: ActivateKeyboardLayout posts the IME open state only when it changed
+
+macdrv_ActivateKeyboardLayout posted WM_WINE_IME_NOTIFY(IMN_WINE_SET_OPEN_STATUS) to the calling thread on every call:
+upstream's early exit for the already-active layout jumps to the label that posts. Our patch 1025 (WineForge/MetalSharp:
+no global macOS input-source switch for a non-IME layout) also left such a layout unremembered, so each later call ran
+the whole layout lookup again. GTA V Enhanced's worker thread asks for its US layout in a loop and reads no messages:
+~79,000 posts a second (142,148 in 1.8 s of a Wine trace), the wineserver's memory +4 MB/s, ~30% wineserver CPU.
+On Windows, activating the active layout sends nothing.
+
+Here: the already-active layout returns at once without a post; 1025's path remembers the layout as the thread's
+active one (the Mac's input source is still left alone); the IME open state is posted only when the input source was
+switched or the state changed.
+Test, without a game: 100,000 calls on a thread that reads no
+messages; before: posted messages waiting, 774.6 ms; after: none, 6.1 ms; suite keynames unchanged; the Mac's input
+source unchanged.
+
+---
+--- a/dlls/winemac.drv/keyboard.c	2026-11-25 02:48:36
++++ b/dlls/winemac.drv/keyboard.c	2026-11-28 20:36:54
+@@ -1149,11 +1149,15 @@
+     BOOL ret = FALSE;
+     struct macdrv_thread_data *thread_data = macdrv_init_thread_data();
+     struct layout *layout;
++    bool switched = FALSE, was_open = thread_data->ime_open;
+ 
+     TRACE("hkl %p flags %04x\n", hkl, flags);
+ 
++    /* MGT: as on Windows, activating the layout that is already active changes nothing and sends nothing. Before, the
++     * IME open state was posted to the thread on every call: a game asking for its layout in a loop on a thread that
++     * reads no messages (GTA V Enhanced) piled up ~79,000 messages a second in the wineserver. */
+     if (hkl == thread_data->active_keyboard_layout)
+-        goto done;
++        return TRUE;
+ 
+     pthread_mutex_lock(&layout_list_mutex);
+     update_layout_list();
+@@ -1168,6 +1172,8 @@
+                  * keyboard layout would otherwise switch the global macOS keyboard (for
+                  * example from Czech to U.S.). Only IME layouts are selected here. */
+                 TRACE("not selecting macOS input source for hkl %p\n", hkl);
++                /* MGT: remembered as the thread's layout, as an IME one is, so asking for it again stops early */
++                thread_data->active_keyboard_layout = hkl;
+                 ret = TRUE;
+                 break;
+             }
+@@ -1182,6 +1188,7 @@
+                 thread_data->active_keyboard_layout = hkl;
+                 thread_data->ime_open = macdrv_get_ime_open_status(layout->input_source);
+                 thread_data->dead_key_state = 0;
++                switched = TRUE;
+ 
+                 macdrv_compute_keyboard_layout(thread_data);
+             }
+@@ -1192,8 +1199,9 @@
+ 
+     if (!ret) return FALSE;
+ 
+-done:
+-    NtUserPostMessage( NULL, WM_WINE_IME_NOTIFY, IMN_WINE_SET_OPEN_STATUS, thread_data->ime_open );
++    /* MGT: the IME's open state only when the input source was switched or the state changed */
++    if (switched || thread_data->ime_open != was_open)
++        NtUserPostMessage( NULL, WM_WINE_IME_NOTIFY, IMN_WINE_SET_OPEN_STATUS, thread_data->ime_open );
+     return TRUE;
+ }
+ 

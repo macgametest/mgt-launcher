@@ -1,0 +1,28 @@
+{
+  "id": "dragon-age-2",
+  "name": "Dragon Age II",
+  "titles": [
+    "Dragon Age 2"
+  ],
+  "order": 57,
+  "stores": [],
+  "launcherGames": [
+    "ea-app/{E1EB9F56-AFE2-4204-B28F-AD8DA793B9F4}"
+  ],
+  "exeNames": [
+    "DragonAge2.exe"
+  ],
+  "folderNames": [
+    "Dragon Age II"
+  ],
+  "defaultDriver": "mtld3d",
+  "largeAddressAware": true,
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "32-bit Direct3D 9, from the EA app: install it there and start it from the EA app's tab. Allow 4 GB of memory is on. The game starts in DirectX 9. For DirectX 11, choose MGT DXMT here and turn DirectX 11 on in the game's video options.",
+  "shortNote": "Direct3D 9, through the EA app.",
+  "checkedByDefault": false
+}

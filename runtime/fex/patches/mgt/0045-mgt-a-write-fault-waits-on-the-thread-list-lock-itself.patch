@@ -1,0 +1,35 @@
+Subject: mgt: a write fault waits on the thread list lock itself
+
+0035 replaced the lock's wait with tries 10 ms apart for up to a second, to report a wait that never ends. That
+ran with the diagnosis off too: a thread whose write fault met another thread inside the lock slept at least 10 ms for a
+lock that is held for microseconds. The tries are now made with the diagnosis (MGT_FEX_DIAG) on only.
+---
+--- a/Source/Windows/ARM64EC/Module.cpp	2026-12-17 12:17:16
++++ b/Source/Windows/ARM64EC/Module.cpp	2026-12-17 12:17:16
+@@ -1174,18 +1174,19 @@
+     }
+     const uint64_t HbAVBegin = Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
+     std::unique_lock Lock(ThreadCreationMutex, std::defer_lock);
+-    if (MGTWriteFault && !Lock.try_lock()) {
+-      // Diagnosis: a wait of more than a second is said before the wait for good, so a deadlock leaves its line.
++    if (MGTWriteFault && !FEXCore::MGTDiag::On()) {
++      Lock.lock();
++    } else if (MGTWriteFault && !Lock.try_lock()) {
++      // Diagnosis only (it waits in steps of 10 ms, which slows a program whose threads meet here): a wait of more than
++      // a second is said before the wait for good, so a deadlock leaves its line.
+       for (int i = 0; i < 100 && !Lock.owns_lock(); i++) {
+         std::this_thread::sleep_for(std::chrono::milliseconds(10));
+         Lock.try_lock();
+       }
+       if (!Lock.owns_lock()) {
+-        if (FEXCore::MGTDiag::On()) {
+-          FEXCore::MGTDiag::Event(fextl::fmt::format("write fault waits over 1 s for the thread list lock: thread {}, address {:x}, pc {:x} ({})",
+-                                                     GetCurrentThreadId(), FaultAddress, NativeContext->Pc,
+-                                                     CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) ? "translated code" : "other"));
+-        }
++        FEXCore::MGTDiag::Event(fextl::fmt::format("write fault waits over 1 s for the thread list lock: thread {}, address {:x}, pc {:x} ({})",
++                                                   GetCurrentThreadId(), FaultAddress, NativeContext->Pc,
++                                                   CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) ? "translated code" : "other"));
+         Lock.lock();
+       }
+     }

@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MGT <mgt@localhost>
+Date: Tue, 24 Nov 2026 01:00:16 +0300
+Subject: [PATCH 23/43] 
+ 0043-ntdll-arm64ec-a-program-sees-its-own-page-protection
+
+---
+ dlls/ntdll/signal_arm64ec.c | 29 ++++++++++++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 692f3dc386a0b73b7e4af858c9320812811cb9a9..d0c54118f418e96c61122daf0f61a326db5ab454 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -73,6 +73,7 @@ static void     (WINAPI *pGetX87State)(XMM_SAVE_AREA32*);
+ static void     (WINAPI *pKeepX64DebugRegisters)(CONTEXT*);
+ static BOOL     (WINAPI *pGetX64Mxcsr)(UINT*);
+ static BOOL     (WINAPI *pSetX64Mxcsr)(UINT);
++static ULONG    (WINAPI *pGuestProtection)(void*,ULONG);
+ 
+ /* store full xstate before the config is fully initialized */
+ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX] = { [PF_AVX_INSTRUCTIONS_AVAILABLE] = TRUE };
+@@ -241,6 +242,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+     GET_PTR( KeepX64DebugRegisters );
+     GET_PTR( GetX64Mxcsr );
+     GET_PTR( SetX64Mxcsr );
++    GET_PTR( GuestProtection );
+ #undef GET_PTR
+ 
+     RtlGetCurrentPeb()->ChpeV2ProcessInfo = info;
+@@ -552,7 +554,7 @@ DEFINE_SYSCALL(NtQuerySystemTime, (LARGE_INTEGER *time))
+ DEFINE_SYSCALL(NtQueryTimer, (HANDLE handle, TIMER_INFORMATION_CLASS class, void *info, ULONG len, ULONG *ret_len))
+ DEFINE_SYSCALL(NtQueryTimerResolution, (ULONG *min_res, ULONG *max_res, ULONG *current_res))
+ DEFINE_SYSCALL(NtQueryValueKey, (HANDLE handle, const UNICODE_STRING *name, KEY_VALUE_INFORMATION_CLASS info_class, void *info, DWORD length, DWORD *result_len))
+-DEFINE_SYSCALL(NtQueryVirtualMemory, (HANDLE process, LPCVOID addr, MEMORY_INFORMATION_CLASS info_class, PVOID buffer, SIZE_T len, SIZE_T *res_len))
++DEFINE_WRAPPED_SYSCALL(NtQueryVirtualMemory, (HANDLE process, LPCVOID addr, MEMORY_INFORMATION_CLASS info_class, PVOID buffer, SIZE_T len, SIZE_T *res_len))
+ DEFINE_SYSCALL(NtQueryVolumeInformationFile, (HANDLE handle, IO_STATUS_BLOCK *io, void *buffer, ULONG length, FS_INFORMATION_CLASS info_class))
+ DEFINE_SYSCALL(NtQueueApcThread, (HANDLE handle, PNTAPCFUNC func, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3))
+ DEFINE_SYSCALL(NtQueueApcThreadEx, (HANDLE handle, HANDLE reserve_handle, PNTAPCFUNC func, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3))
+@@ -881,6 +883,10 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
+ 
+     status = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
+ 
++    /* Highball: the emulator may have made the page read-execute to see writes into translated code; the program
++     * gets back the protection it set itself (asked before the notification below updates what the emulator knows) */
++    if (!status && is_current && old_prot && pGuestProtection) *old_prot = pGuestProtection( *addr_ptr, *old_prot );
++
+     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
+                                                       *addr_ptr, *size_ptr, 2, new_prot, status );
+     else if (pNotifyMemoryProtect) pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, TRUE, status );
+@@ -889,6 +895,27 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
+     return status;
+ }
+ 
++/* Highball: a page the emulator made read-execute to see writes into translated code reads back with the protection
++ * the program set itself, as on Windows, where no such step exists */
++NTSTATUS SYSCALL_API NtQueryVirtualMemory( HANDLE process, LPCVOID addr, MEMORY_INFORMATION_CLASS info_class,
++                                           PVOID buffer, SIZE_T len, SIZE_T *res_len )
++{
++    NTSTATUS status;
++
++    if (!enter_syscall_callback())
++        return syscall_NtQueryVirtualMemory( process, addr, info_class, buffer, len, res_len );
++
++    status = syscall_NtQueryVirtualMemory( process, addr, info_class, buffer, len, res_len );
++    if (!status && info_class == MemoryBasicInformation && len >= sizeof(MEMORY_BASIC_INFORMATION) &&
++        pGuestProtection && RtlIsCurrentProcess( process ))
++    {
++        MEMORY_BASIC_INFORMATION *info = buffer;
++        if (info->State == MEM_COMMIT) info->Protect = pGuestProtection( info->BaseAddress, info->Protect );
++    }
++    leave_syscall_callback();
++    return status;
++}
++
+ NTSTATUS SYSCALL_API NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG *ret_size )
+ {
+     NTSTATUS status = syscall_NtQuerySystemInformation( class, info, size, ret_size );

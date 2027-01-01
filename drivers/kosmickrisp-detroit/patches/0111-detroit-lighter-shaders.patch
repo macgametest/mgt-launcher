@@ -1,0 +1,119 @@
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index 75da653..9ad8900 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -24,6 +24,7 @@ struct nir_to_msl_ctx {
+    nir_shader *shader;
+    struct _mesa_string_buffer *text;
+    uint64_t disabled_workarounds;
++   bool mgt_plain_math;
+    bool uses_per_draw_data;
+    unsigned short indentlevel;
+    struct io_slot_info inputs_info[NUM_TOTAL_VARYING_SLOTS];
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 580fcaa..3c94d4e 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -260,7 +260,8 @@ alu_fcmp_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+ {
+    /* KK_WORKAROUND_17 Follow up to KK_WORKAROUND_14 since the safe pragma is
+     * not enough in macOS26 */
+-   if (!(ctx->disabled_workarounds & BITFIELD64_BIT(17))) {
++   if (!ctx->mgt_plain_math &&
++       !(ctx->disabled_workarounds & BITFIELD64_BIT(17))) {
+       /* fneu is unordered (true on NaN), the others are ordered. */
+       bool ordered = instr->op != nir_op_fneu;
+       for (unsigned i = 0; i < 2; i++) {
+@@ -2029,6 +2030,9 @@ jump_instr_to_msl(struct nir_to_msl_ctx *ctx, nir_jump_instr *jump)
+ static const char *
+ alu_fp_math_mode_pragma(struct nir_to_msl_ctx *ctx, const nir_alu_instr *alu)
+ {
++   if (ctx->mgt_plain_math)
++      return NULL;
++
+    unsigned fp_math_ctrl = alu->fp_math_ctrl;
+ 
+    /* TODO_KOSMICKRISP Investigate why bcsel do not have inf nan preserve */
+@@ -2485,6 +2489,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+       .shader = shader,
+       .text = _mesa_string_buffer_create(options->mem_ctx, 1024),
+       .disabled_workarounds = options->disabled_workarounds,
++      .mgt_plain_math = options->mgt_plain_math,
+    };
+    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+    msl_gather_info(&ctx, options);
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index 423df8a..e039ade 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -18,6 +18,10 @@ struct nir_to_msl_options {
+    void *mem_ctx;
+    uint64_t disabled_workarounds;
+ 
++   /* MGT Detroit: no strict-math blocks and no NaN tests around comparisons.
++    * Set for the game's shaders, not for the driver's own ones. */
++   bool mgt_plain_math;
++
+    /* Required to correctly declare fragment outputs. Shader may contain
+     * shrinked writes which can lead to writting less components than the ones
+     * the render target has. This leads to an incorrect calculation of the
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 8453b18..f65d9a1 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -586,7 +586,9 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
+                             (pdev->info.gpu_apple_family == 7 ||
+                              pdev->info.gpu_apple_family == 8) &&
+                             state->ms && state->ms->rasterization_samples > 1;
+-      if (!ms_bug_present)
++      /* MGT Detroit: triangles may be merged, as on MoltenVK. */
++      const bool mgt_merge_triangles = true;
++      if (!ms_bug_present && !mgt_merge_triangles)
+          NIR_PASS(_, nir, msl_disable_triangle_merge);
+    }
+ 
+@@ -1074,6 +1076,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+    struct nir_to_msl_options translate_options = {
+       .mem_ctx = NULL,
+       .disabled_workarounds = pdev->settings.disabled_workarounds,
++      .mgt_plain_math = true,
+    };
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
+diff --git a/src/vulkan/runtime/vk_device.c b/src/vulkan/runtime/vk_device.c
+index 5f1bd5e..e070913 100644
+--- a/src/vulkan/runtime/vk_device.c
++++ b/src/vulkan/runtime/vk_device.c
+@@ -303,6 +303,16 @@ vk_device_init(struct vk_device *device,
+       .null_storage_buffer_descriptor = device->enabled_features.nullDescriptor,
+    };
+ 
++   /* MGT Detroit: no size check at every buffer read. The game asks for
++    * robustBufferAccess, but it also runs on MoltenVK, which has no such
++    * checks; they took a third of the GPU's time in its main menu. */
++   device->robustness_state.uniform_buffers =
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
++   device->robustness_state.storage_buffers =
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
++   device->robustness_state.vertex_inputs =
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
++
+    device->disable_lto = false;
+ 
+    device->debug_output = stdout;
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index 54b5256..7d77a46 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -295,6 +295,11 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
+    if (rstate)
+       _mesa_blake3_update(&ctx, rstate, sizeof(*rstate));
+ 
++   /* MGT Detroit: which kind of shader text the driver writes. A change that
++    * makes other texts needs another number, and every Mac prepares again. */
++   const uint32_t mgt_text_kind = 7;
++   _mesa_blake3_update(&ctx, &mgt_text_kind, sizeof(mgt_text_kind));
++
+    _mesa_blake3_update(&ctx, info->pName, strlen(info->pName));
+ 
+    if (info->pSpecializationInfo) {

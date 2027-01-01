@@ -1,0 +1,28 @@
+From 495a91eb7b13f3c6b3322588482ffd021d637269 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:37:14 +0300
+Subject: [PATCH 64/80] main Wine
+ 1090-mgt-kernelbase-Ubisoft-Connect-rule-not-blocked-by-in-process-gpu
+
+Carried unchanged from our earlier Wine series, patch 1090-mgt-kernelbase-Ubisoft-Connect-rule-not-blocked-by-in-process-gpu.patch.
+---
+ dlls/kernelbase/launchers.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/kernelbase/launchers.c b/dlls/kernelbase/launchers.c
+index d312a483..9ee2e9a9 100644
+--- a/dlls/kernelbase/launchers.c
++++ b/dlls/kernelbase/launchers.c
+@@ -87,7 +87,8 @@ static const struct launcher_process_policy launcher_process_policies[] =
+         L"/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/",
+         NULL,
+         NULL,
+-        {L"--type=", L"--in-process-gpu", NULL},
++        {L"--type=", L"--use-angle=swiftshader-webgl", NULL}, /* MGT 1090: not --in-process-gpu, which 1088 gives
++                                                                * Ubisoft Connect's starter (libcef.dll is beside it) */
+         L" --no-sandbox"
+         L" --in-process-gpu"
+         L" --disable-gpu"
+-- 
+2.54.0 (Apple Git-157)
+

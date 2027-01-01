@@ -1,0 +1,99 @@
+From 87545bbce5f28b4e0e6434155f6f8a08dcd71278 Mon Sep 17 00:00:00 2001
+From: MacGameTest <contact@macgametest.com>
+Date: Tue, 24 Nov 2026 14:36:05 +0300
+Subject: [PATCH 51/80] main Wine
+ 1072-mgt-ws2_32-Own-host-name-without-loopback-addresses
+
+Carried unchanged from our earlier Wine series, patch 1072-mgt-ws2_32-Own-host-name-without-loopback-addresses.patch.
+---
+ dlls/ws2_32/unixlib.c | 51 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ws2_32/unixlib.c b/dlls/ws2_32/unixlib.c
+index f7b06a00..01626401 100644
+--- a/dlls/ws2_32/unixlib.c
++++ b/dlls/ws2_32/unixlib.c
+@@ -710,6 +710,46 @@ static const char *own_host_name_for( const char *name )
+     return host;
+ }
+ 
++/* MGT: macOS lists lo0's addresses first for the machine's own name (127.0.0.1, ::1, fe80::1, then the LAN
++ * address); Windows never answers its own name with loopback. Games that take the first answer as their own address
++ * break online (TEKKEN 8 matchmaking). For the own name, loopback and link-local results are left out while a
++ * routable one remains. "localhost" and no name still give loopback. */
++static size_t name_length_without_local( const char *name )
++{
++    size_t len = strlen( name );
++
++    if (len > 6 && !strcasecmp( name + len - 6, ".local" )) len -= 6;
++    return len;
++}
++
++static int is_own_host_name( const char *name )
++{
++    char host[256];
++    size_t host_len, name_len, label_len;
++
++    if (!name) return 0;
++    if (!name[0]) return 1;
++    if (gethostname( host, sizeof(host) )) return 0;
++    host[sizeof(host) - 1] = 0;
++    host_len = name_length_without_local( host );
++    name_len = name_length_without_local( name );
++    if (name_len == host_len && !strncasecmp( host, name, host_len )) return 1;
++    for (label_len = 0; label_len < host_len && host[label_len] != '.'; label_len++);
++    return name_len == label_len && !strncasecmp( host, name, label_len );
++}
++
++static int is_local_only_address( const struct addrinfo *info )
++{
++    if (info->ai_family == AF_INET && info->ai_addr)
++        return (ntohl( ((const struct sockaddr_in *)info->ai_addr)->sin_addr.s_addr ) >> 24) == 127;
++    if (info->ai_family == AF_INET6 && info->ai_addr)
++    {
++        const struct in6_addr *addr = &((const struct sockaddr_in6 *)info->ai_addr)->sin6_addr;
++        return IN6_IS_ADDR_LOOPBACK( addr ) || IN6_IS_ADDR_LINKLOCAL( addr );
++    }
++    return 0;
++}
++
+ static NTSTATUS unix_getaddrinfo( void *args )
+ {
+ #ifdef HAVE_GETADDRINFO
+@@ -720,7 +760,7 @@ static NTSTATUS unix_getaddrinfo( void *args )
+     struct addrinfo *unix_info, *src;
+     struct WS_addrinfo *dst, *prev = NULL;
+     unsigned int needed_size = 0;
+-    int ret;
++    int ret, skip_local = 0;
+ 
+     /* servname tweak required by OSX and BSD kernels */
+     if (service && !service[0]) service = "0";
+@@ -782,8 +822,15 @@ static NTSTATUS unix_getaddrinfo( void *args )
+         }
+     }
+ 
++    if (is_own_host_name( params->node ))
++    {
++        for (src = unix_info; src != NULL; src = src->ai_next)
++            if (!is_local_only_address( src )) skip_local = 1;
++    }
++
+     for (src = unix_info; src != NULL; src = src->ai_next)
+     {
++        if (skip_local && is_local_only_address( src )) continue;
+         needed_size += sizeof(struct WS_addrinfo);
+         if (src->ai_canonname)
+             needed_size += strlen( src->ai_canonname ) + 1;
+@@ -805,6 +852,8 @@ static NTSTATUS unix_getaddrinfo( void *args )
+     {
+         void *next = dst + 1;
+ 
++        if (skip_local && is_local_only_address( src )) continue;
++
+         dst->ai_flags = addrinfo_flags_from_unix( src->ai_flags );
+         dst->ai_family = family_from_unix( src->ai_family );
+         if (hints)
+-- 
+2.54.0 (Apple Git-157)
+
