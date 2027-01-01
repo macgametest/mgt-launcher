@@ -27,7 +27,8 @@
 | **GOG, Epic Games, Amazon Games** | Sign in, install, play. No store launcher needed. |
 | **Xbox and PC Game Pass** | The same, through Xodus, an unofficial client. |
 | **EA app, Ubisoft Connect, Battle.net, Rockstar Games** | Their own launchers, each in its own tab. Experimental. PC Game Pass games from EA, Ubisoft and Blizzard too, once your accounts are linked. |
-| **Any other game** | From its `.exe` or installer, or imported from Heroic or a folder. |
+| **Any other game** | From its `.exe` or installer. |
+| **Already downloaded** | Import the folder of a GOG, Epic, Amazon or Xbox game you own, or your GOG and Epic games from Heroic. Xbox: only folders downloaded by MGT Launcher or Xodus. |
 
 - Steam isn't supported (yet).
 - No game files, assets or artwork included.
