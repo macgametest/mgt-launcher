@@ -24,7 +24,7 @@ enum SeparateSetups {
         return Engine.macVKWineProcesses().contains { URL(fileURLWithPath: $0.prefix).standardizedFileURL.path == path }
     }
 
-    /// Installers run in this setup by Run an Installer.
+    /// Files run in this setup by Run a Command (and by Run an Installer before it).
     static func installers(in prefix: URL) -> [String] {
         guard let data = try? Data(contentsOf: prefix.appendingPathComponent(".mgt-runtimes.json")),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -46,59 +46,9 @@ enum SeparateSetups {
     }
 }
 
-// MARK: Run an Installer, Remove
+// MARK: Remove
 
 extension Launcher {
-    /// Runs an .exe, .msi or .bat in the game's Wine setup. Shared setups ask first.
-    func runInstaller(for game: Game) {
-        guard !Engine.shared.isBusy else { return }
-        if game.wineSetup == nil {
-            let bits = game.prefixKind == .older ? "32-bit" : "64-bit"
-            let count = GameLibrary.shared.games.filter { $0.wineSetup == nil && $0.prefixKind == game.prefixKind }.count
-            let answer = Alerts.show(
-                "Install into “\(game.prefixKind.title)”?",
-                "This Wine setup is shared by \(bits) games: \(count) \(count == 1 ? "game" : "games") in your library use it. "
-                    + "The installer can change how they run, and MGT Launcher can't undo it.\n\n"
-                    + "To keep it apart, choose New Wine Setup… in \(game.name)'s Wine setup menu first, then run the installer.",
-                buttons: ["Install Anyway", "Cancel"])
-            if answer != 0 { return }
-        }
-        runInstaller(in: game.prefixURL, type: game.wineSetup?.type, label: game.setupName, gameID: game.id)
-    }
-
-    /// Runs an installer in any Wine setup (Settings > Wine setups, or a game's).
-    func runInstaller(in prefix: URL, type: WineSetupType?, label: String, gameID: String = "wine-setup") {
-        guard !Engine.shared.isBusy else { return }
-        if WineSetupArchiveJobs.shared.isExporting(prefix) {
-            Alerts.show("“\(label)” is being exported", "Installers can run in it when the export has finished.")
-            return
-        }
-        // A setup that doesn't exist yet is prepared first, in the Preparing window.
-        var create = ["--check", "--prefix", prefix.path] + (type.map { ["--setup-type", $0.rawValue] } ?? [])
-        if type == nil { create = ["--check"] + (prefix.standardizedFileURL == Paths.olderPrefix.standardizedFileURL ? ["--older"] : []) }
-        if let custom = WineSetupStore.shared.setups.first(where: { $0.url.standardizedFileURL == prefix.standardizedFileURL }) {
-            create += ["--windows-version", custom.windowsVersion.rawValue]
-        }
-        guard SetupPreparation.shared.ensureSetup(url: prefix, title: label, arguments: create, then: { [weak self] ready in
-            if ready { self?.runInstaller(in: prefix, type: type, label: label, gameID: gameID) }
-        }) else { return }
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.prompt = "Run"
-        panel.message = "Choose an installer (.exe, .msi or .bat) to run in the Wine setup “\(label)”."
-        panel.allowedContentTypes = ["exe", "msi", "bat"].compactMap { UTType(filenameExtension: $0) }
-        guard panel.runModal() == .OK, let file = panel.url else { return }
-        Engine.shared.report("Run an Installer: \(file.lastPathComponent) in \(label) (\(prefix.path))")
-        var arguments = ["--run-installer", file.path, "--prefix", prefix.path]
-        if let type { arguments += ["--setup-type", type.rawValue] }
-        let request = LaunchRequest(gameID: gameID, title: file.lastPathComponent, arguments: arguments,
-                                    driverName: "", customDriver: false, watchDoomCrash: false,
-                                    exeName: file.lastPathComponent, prefixPath: prefix.path, isInstaller: true)
-        Engine.shared.launch(request) { _ in }
-    }
-
-
     /// "Remove from Library…": the library entry always goes; uninstalling is opt-in. The game's Wine setup stays
     /// (Settings > Wine setups removes setups).
     func remove(_ id: String) {
@@ -705,9 +655,7 @@ struct WindowsSetupMenu: View {
         Menu {
             Button("Export…") { WindowsSetupActions.export(row, games: games) }
             Divider()
-            Button("Run an Installer…") {
-                Launcher.shared.runInstaller(in: row.url, type: row.custom?.type, label: row.title)
-            }
+            Button("Run a Command…") { RunCommandModel.shared.open(in: row, with: openWindow) }
             Button("Games Using It…") { WindowsSetupActions.showGames(row.title, games) }
             if row.custom?.type != .plain {
                 Button("Windows Runtimes…") { runtimesOpen = true }

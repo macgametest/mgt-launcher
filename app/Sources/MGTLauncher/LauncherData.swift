@@ -33,7 +33,7 @@ enum LauncherData {
     static let contentType = UTType(exportedAs: "com.mgt.launcher-data", conformingTo: .data)
 
     /// Never exported: sign-ins and keys, and what this Mac rebuilds.
-    nonisolated static let alwaysLeftOut: [String] = ["Logs", "Cache"] + thisMacsSignIns
+    nonisolated static let alwaysLeftOut: [String] = ["Logs", "Cache", RunCommandHistory.relativePath] + thisMacsSignIns
     nonisolated static let shaderCacheFolders = [ShaderCaches.rootName, "MGT-Proton Cache", "DXVK Cache", "Zink Cache", "Driver Caches", "Retired caches"]
     /// This Mac's own sign-ins and keys: never exported, and kept through an import (the
     /// sign-in files on the target Mac are kept intact).

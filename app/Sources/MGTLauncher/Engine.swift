@@ -23,7 +23,7 @@ struct LaunchRequest {
     /// Extra environment for the engine only. MGT_SECRET_ARGS carries store login arguments that
     /// are appended to the game's command line and never written to a log.
     var environment: [String: String] = [:]
-    /// Run an Installer: no game window is expected, so its end is never reported as a failed game.
+    /// Run a Command: no game window is expected, so its end is never reported as a failed game.
     var isInstaller = false
     /// Xbox (experimental): the game's folder. The run is `xodus-cli run <folder> xbox-launch.sh`, which fetches the
     /// licence, decrypts the program to a RAM disk and then runs launch.py with these arguments.
@@ -143,7 +143,7 @@ final class Engine: ObservableObject {
     var gameProgramEnded: Bool { gameExeExited }
 
     private var gameProcess: Process?
-    private var current: LaunchRequest?
+    private(set) var current: LaunchRequest?
     /// The Wine prefix of the game or installer running now.
     var runningPrefix: String? { current?.prefixPath }
     private var onFinish: ((LaunchOutcome) -> Void)?

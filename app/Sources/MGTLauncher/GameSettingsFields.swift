@@ -101,7 +101,7 @@ struct GameAdvancedSection: View {
     /// Shows Launch arguments inside the section.
     var showsArguments = false
     var onBrowseExecutable: (() -> Void)? = nil
-    var onRunInstaller: (() -> Void)? = nil
+    var onRunCommand: (() -> Void)? = nil
     /// The game window's grid (SectionRowLabel.grid, equal insets).
     var grid = false
     @ObservedObject private var engine = Engine.shared
@@ -491,12 +491,12 @@ struct GameAdvancedSection: View {
 
     @ViewBuilder private func setupButtons(style: ButtonStyleWidth) -> some View {
         let icons = style == .icons
-        if let onRunInstaller {
-            Button(action: onRunInstaller) { label(style == .full ? "Run an Installer…" : "Installer…", "shippingbox.and.arrow.backward", icons) }
+        if let onRunCommand {
+            Button(action: onRunCommand) { label(style == .full ? "Run a Command…" : "Command…", "terminal", icons) }
                 .buttonStyle(QuietButtonStyle())
                 .focusEffectDisabled()
                 .disabled(engine.isBusy)
-                .help("Runs an .exe, .msi or .bat in this game's Wine setup")
+                .help("Runs an .exe, .msi, .bat or a Windows tool once in this game's Wine setup")
             if game.wineSetup?.type != .plain {
                 Button { runtimesOpen = true } label: { label("Runtimes…", "square.stack.3d.up", icons) }
                     .buttonStyle(QuietButtonStyle())

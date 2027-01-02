@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: Preparing window
 
 /// A Wine setup a game needs but that doesn't exist yet is made in its own window when the game is started (Play,
-/// Test Run, Run an Installer…), never silently inside the start: the window shows the setup's steps, closes by itself
+/// Test Run, Run a Command…), never silently inside the start: the window shows the setup's steps, closes by itself
 /// and then the game starts. A failure keeps it open (Log, Try Again, Cancel) and the game doesn't start. The game's
 /// own first-start steps (GOG script and dependencies, Amazon's install steps) follow in the same window; when the
 /// setup already existed, the window opens for them only after 2 seconds, so quick ones never flash it.
@@ -63,12 +63,12 @@ final class SetupPreparation: ObservableObject {
         return false
     }
 
-    /// For Run an Installer… in a setup (Settings or a game): the same, without a game name.
+    /// For Run a Command… in a setup (Settings or a game): the same, without a game name.
     func ensureSetup(url: URL, title: String, arguments: [String], then: @escaping (Bool) -> Void) -> Bool {
         if Self.exists(url) { return true }
         if phase == .setup { return false }
         setupTitle = title
-        gameName = "the installer"
+        gameName = "the command"
         self.arguments = arguments
         pending = then
         run()

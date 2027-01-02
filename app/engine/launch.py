@@ -28,6 +28,7 @@ import subprocess
 import tarfile
 import time
 import tempfile
+import threading
 import urllib.request
 import zlib
 
@@ -3503,6 +3504,7 @@ def launch(game: Path | None, display: str | None, metal_hud: bool,
             emit(f"log launch: {{gameFolder}} is {folder}", keep=True)
             if environment_out is None and (problem := make_cache_folders(extra_env)):
                 emit(f"log launch: the shader caches next to the game are not used, {problem}; the usual folders are used", keep=True, problem=True)
+        extra_env = with_hidden_files(extra_env, exe, emit)
         # The graphics call log (debug builds' "Log calls"; MGT DXMT's patch 0017, Mullion's 0010):
         # MGT_CALL_LOG=1 gives the driver one folder, Logs/Calls, as the Windows path it writes <program>_calls.log into.
         # A game's own MGT_CALL_LOG_DIR wins.
@@ -4389,6 +4391,27 @@ def do_not_run_names(environment: dict) -> set[str]:
         if item:
             names.add(item if item.endswith(".exe") else item + ".exe")
     return names
+
+
+def with_hidden_files(extra_env: dict, exe: Path | None, emit) -> dict:
+    """MGT_HIDEFILE=name;name (our Wine, 0192): files of the game's folder the game doesn't see. Wine needs the folder:
+    MGT_HIDEFILE_FOLDER, which the app gives (the game's whole folder); without a usable one, the folder of the .exe.
+    A disk or a home folder is no game's folder: nothing is hidden then, and the log says so."""
+    names = [item.strip().strip('"').strip() for item in re.split(r"[;,]", str(extra_env.get("MGT_HIDEFILE", "")))]
+    names = [name for name in names if name]
+    if not names:
+        return {key: value for key, value in extra_env.items() if key not in ("MGT_HIDEFILE", "MGT_HIDEFILE_FOLDER")}
+    paths = [name for name in names if "/" in name or "\\" in name]
+    if paths:
+        emit("log launch: MGT_HIDEFILE takes file names, no folders; not hidden: " + ", ".join(paths), keep=True, problem=True)
+    given = str(extra_env.get("MGT_HIDEFILE_FOLDER", "")).strip()
+    for folder in [given] + ([str(exe.parent)] if exe is not None else []):
+        if folder.startswith("/") and len(Path(folder).parts) > 3 and os.path.isdir(folder):
+            emit(f"log launch: hidden from the game (MGT_HIDEFILE) in {folder}: " +
+                 ", ".join(name for name in names if name not in paths), keep=True)
+            return {**extra_env, "MGT_HIDEFILE_FOLDER": folder}
+    emit("log launch: MGT_HIDEFILE is not used: the game's folder is not known", keep=True, problem=True)
+    return {key: value for key, value in extra_env.items() if key not in ("MGT_HIDEFILE", "MGT_HIDEFILE_FOLDER")}
 
 
 def program_path(program: str, folder: Path) -> str:
@@ -5851,6 +5874,138 @@ def enable_dotnet(wine: Path, environment: dict, wine_root: Path) -> None:
         raise FileNotFoundError("Wine's .NET could not be added to the setup; the installer needs it")
 
 
+# Run a Command: which Wine and setup run is the launcher's business, not a variable's.
+COMMAND_VARIABLES_REFUSED = ("WINEPREFIX", "WINELOADER", "WINESERVER", "WINEARCH")
+COMMAND_OUTPUT_LINES = 5000
+
+
+def setup_folder(path: str, prefix: Path) -> Path:
+    """The Mac folder a Windows path's file is in (C: in the setup, Z: the whole Mac); the setup's C: when there is none."""
+    drive, rest = path[:1].lower(), path[2:].replace("\\", "/").lstrip("/")
+    root = Path("/") if drive == "z" else prefix / "drive_c" if drive == "c" else prefix / "dosdevices" / f"{drive}:"
+    folder = (root / rest).parent
+    return folder if folder.is_dir() else prefix / "drive_c"
+
+
+def run_command(command: str, prefix: Path, setup_type: str = "", arguments: str = "",
+                variables: dict | None = None) -> int:
+    """Run a Command: a file on the Mac (.exe, .msi, .bat, .cmd), a Windows path, or the name of a program Windows has
+    (regedit, winecfg, cmd), once, in a Wine setup, with arguments and variables. What a program without a window prints
+    is in the log as "log > <line>". Arguments and values can hold a key: the log has only how many, and the names."""
+    command = command.strip().strip('"').strip()
+    wine_root, icd, frameworks, kosmic = resolve_engine()
+    ensure_support()
+
+    def emit(line: str, keep: bool = False, problem: bool = False) -> None:
+        print(line, flush=True)
+
+    windows = re.match(r"^[A-Za-z]:[\\/]", command) is not None
+    on_mac = command.startswith(("/", "~"))
+    if on_mac:
+        file = Path(command).expanduser().resolve()
+        if not file.is_file():
+            raise FileNotFoundError(f"No file at {file}")
+        name, program, folder = file.name, windows_path(file), file.parent
+    elif windows:
+        name, program, folder = re.split(r"[\\/]", command)[-1], command, setup_folder(command, prefix)
+    elif re.fullmatch(r"[\w .+-]+", command):
+        name, program, folder = command, command, prefix / "drive_c"
+    else:
+        raise ValueError(f"Not a file and not a Windows program's name: {command}")
+    words = split_command_arguments(arguments)
+    own = dict(variables or {})
+    refused = [key for key in own if key.upper() in COMMAND_VARIABLES_REFUSED]
+    for key in refused:
+        del own[key]
+    if refused:
+        emit("log command: not used, the launcher sets them: " + ", ".join(refused))
+    own = expand_groups(own, wine_root, emit)
+    environment = wine_environment(prefix, icd, frameworks, kosmic, wine_root)
+    environment.setdefault("FEX_X87REDUCEDPRECISION", "0")   # as for an installer (run_installer)
+    # Read by the first Wine program of the session, which prepares the setup.
+    environment.update({key: value for key, value in own.items() if key in ("WINEMSYNC", "WINEWFUSYNC", "WINE_THREAD_QOS", "TZ")})
+    wine, wineserver = wine_root / "bin/wine", wine_root / "bin/wineserver"
+
+    def stop(_signum, _frame):
+        subprocess.run([str(wineserver), "-k"], env=environment, check=False)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    print("status Preparing the Wine setup", flush=True)
+    ensure_prefix(wine, environment, plain=setup_type == "plain", kind="32" if setup_type == "32" else "64")
+    environment.update(own)
+    kind = os.path.splitext(name)[1].lower()
+    if kind in (".msi", ".bat", ".cmd"):
+        # msiexec and cmd read the line as it was typed (NAME="two words"), and a program started from the Mac gets its
+        # words quoted anew. So the line goes in a variable, which cmd puts in its place.
+        environment["MGT_COMMAND_LINE"] = ("msiexec /i " if kind == ".msi" else "") + f'"{program}" {arguments.strip()}'.rstrip()
+        line = [str(wine), "cmd", "/c", "%MGT_COMMAND_LINE%"]
+    elif name.lower() in ("cmd", "cmd.exe") and not words:
+        line = [str(wine), "start", "/wait", "cmd"]   # a window to type in
+    else:
+        line = [str(wine), program] + words
+    emit(f"log command: {name} in {prefix}" + (f", {len(words)} argument{'s' if len(words) > 1 else ''}" if words else "")
+         + (", variables " + " ".join(sorted(own)) if own else ""))
+    print(f"status Running {name}", flush=True)
+    process = subprocess.Popen(line, cwd=folder if folder.is_dir() else None, env=environment,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    reader = threading.Thread(target=print_command_output, args=(process.stdout,), daemon=True)
+    reader.start()
+    code = process.wait()
+    # It may hand over to another program and quit: wait until the setup's programs are gone.
+    subprocess.run([str(wineserver), "-w"], env=environment, check=False)
+    reader.join(timeout=5)
+    emit(f"log command: {name} ended, exit {code}")
+    if on_mac and kind != "":
+        state = installed_runtimes(prefix)
+        state.setdefault("installers", []).append({"name": name, "date": time.strftime("%Y-%m-%d %H:%M"), "exit": code})
+        (prefix / ".mgt-runtimes.json").write_text(json.dumps(state, indent=1), encoding="utf-8")
+    return code
+
+
+def split_command_arguments(text: str) -> list[str]:
+    """Words as Windows reads them: spaces part them, double quotes hold one together; a backslash is a backslash
+    (C:\\Temp), and \\" is a quote."""
+    words, word, quoted, started = [], "", False, False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if slashes := re.match(r'(\\+)"', text[index:]):
+            # Before a quote two backslashes are one; an odd one makes the quote a letter.
+            count = len(slashes.group(1))
+            word, started, index = word + "\\" * (count // 2), True, index + count
+            if count % 2:
+                word, index = word + '"', index + 1
+            continue
+        if char == '"':
+            quoted, started = not quoted, True
+        elif char.isspace() and not quoted:
+            if started:
+                words.append(word)
+            word, started = "", False
+        else:
+            word, started = word + char, True
+        index += 1
+    return words + ([word] if started else [])
+
+
+def print_command_output(stream) -> None:
+    """A text program's lines into the log: UTF-8, or Windows' western code page; the first COMMAND_OUTPUT_LINES."""
+    count = 0
+    for raw in stream:
+        count += 1
+        if count > COMMAND_OUTPUT_LINES:
+            if count == COMMAND_OUTPUT_LINES + 1:
+                print(f"log > … more than {COMMAND_OUTPUT_LINES} lines; the rest is left out", flush=True)
+            continue
+        raw = raw.rstrip(b"\r\n")
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            line = raw.decode("cp1252", errors="replace")
+        print(f"log > {line}", flush=True)
+
+
 def run_installer(installer: Path, prefix: Path, setup_type: str = "", arguments: list[str] | None = None,
                   log: Path | None = None, expected_files: int = 0, registry_name: str = "",
                   dotnet: bool = False, log_kind: str = "") -> int:
@@ -6123,6 +6278,9 @@ def main() -> int:
     parser.add_argument("--update-prefix", type=Path, default=None,
                         help="Update this Wine setup (wineboot -u and the launcher's steps); --older for the 32-bit one")
     parser.add_argument("--older", action="store_true", help="With --update-prefix or --check: the 32-bit games setup")
+    parser.add_argument("--run-command", default=None,
+                        help="Run a file (.exe, .msi, .bat, .cmd), a Windows path or a Windows program's name once in --prefix")
+    parser.add_argument("--command-args", default="", help="With --run-command: its arguments as one text")
     parser.add_argument("--run-installer", type=Path, default=None,
                         help="Run this .exe, .msi or .bat in --prefix, without graphics overrides")
     parser.add_argument("--installer-arg", action="append", default=[],
@@ -6326,6 +6484,10 @@ def main() -> int:
             if args.restore_edits:
                 return restore_edits(args.edit_target, args.edit_originals)
             return apply_edits(args.apply_edits, args.edit_target, args.edit_originals)
+        if args.run_command is not None:
+            if args.prefix is None:
+                parser.error("--run-command needs --prefix")
+            return run_command(args.run_command, args.prefix, args.setup_type, args.command_args, parsed_env(args.env))
         if args.run_installer is not None:
             if args.prefix is None:
                 parser.error("--run-installer needs --prefix")

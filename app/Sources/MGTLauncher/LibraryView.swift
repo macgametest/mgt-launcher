@@ -53,7 +53,7 @@ struct LibraryView: View {
     @AppStorage(StoreLaunchers.tabOrderKey) private var tabOrder = ""
     private var launcherTab: Game? { tab.isEmpty ? nil : launchers.first { $0.id == tab } }
     /// Measured in snapshots: the toolbar's items side by side, with the window buttons.
-    static let minimumWidth: CGFloat = 920
+    static let minimumWidth: CGFloat = 956
 
     /// Installed games by default. "All" adds library entries that are not on disk; the rest of what the
     /// user owns stays in the store install windows.
@@ -315,6 +315,12 @@ struct LibraryView: View {
         .contextMenu { AddGameMenuItems() }
     }
 
+    private func toolbarIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)
+            .frame(width: 28, height: 24)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.fill))
+    }
+
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             Group {
@@ -350,12 +356,13 @@ struct LibraryView: View {
             AddGameMenu()
                 .id(state.theme)
                 .help("Install from a store, or add an .exe")
+            // One Windows program, run once in a Wine setup (RunCommand.swift); also File > Run a Command….
+            Button { RunCommandModel.shared.open(with: openWindow) } label: { toolbarIcon("terminal") }
+                .buttonStyle(.plain)
+                .help("Run a Command (⌥⌘R)")
+                .accessibilityLabel("Run a Command")
             // Settings within reach; ⌘, and the app menu still open it too.
-            Button { openSettings() } label: {
-                Image(systemName: "gearshape").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text)
-                    .frame(width: 28, height: 24)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.fill))
-            }
+            Button { openSettings() } label: { toolbarIcon("gearshape") }
             .buttonStyle(.plain)
             .help("Settings (⌘,)")
             .accessibilityLabel("Settings")

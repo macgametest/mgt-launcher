@@ -1,0 +1,40 @@
+{
+  "id": "bloodlines-2",
+  "name": "Vampire: The Masquerade - Bloodlines 2",
+  "order": 82,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "1519199034",
+      "catalogId": "1519199034"
+    }
+  ],
+  "mainProgram": "Bloodlines2.exe",
+  "exeNames": [
+    "Bloodlines2.exe"
+  ],
+  "clearPrograms": [
+    "Bloodlines2.exe"
+  ],
+  "folderNames": [
+    "Bloodlines 2"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, on D3DMetal. The game hands over to the Paradox launcher when it finds Launcher/dowser.exe, and that launcher's installer fails here. MGT_HIDEFILE=dowser.exe hides the file from the game, which then starts by itself; the file stays as it is. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings.",
+  "shortNote": "Direct3D 12, with DLSS; starts without the Paradox launcher.",
+  "checkedByDefault": false,
+  "environment": [
+    {
+      "name": "MGT_HIDEFILE",
+      "value": "dowser.exe"
+    }
+  ]
+}

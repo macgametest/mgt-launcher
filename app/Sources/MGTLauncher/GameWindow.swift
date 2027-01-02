@@ -73,7 +73,10 @@ struct GameWindow: View {
         let parts = value.split(separator: "|", maxSplits: 1).map(String.init)
         let start = AddingGame(id: parts.first ?? UUID().uuidString, exe: parts.count > 1 ? parts[1] : nil)
         windowValue = GameWindows.addingID
-        _draft = State(initialValue: start.base)
+        // What was filled in before (Run a Command's Add to Library) counts as the user's: it stays when the .exe is read.
+        var draft = start.base
+        GameWindows.filled[start.id]?(&draft)
+        _draft = State(initialValue: draft)
         _savedDriver = State(initialValue: start.base.driver)
         _adding = State(initialValue: start)
     }
@@ -926,7 +929,7 @@ struct GameWindow: View {
         GameAdvancedSection(game: $draft, isExpanded: $advancedOpen, saved: saved, profile: profile,
                             showsExecutable: adding == nil, showsArguments: true,
                             onBrowseExecutable: adding == nil ? browseExecutable : nil,
-                            onRunInstaller: adding == nil ? { commit(); Launcher.shared.runInstaller(for: saved ?? draft) } : nil,
+                            onRunCommand: adding == nil ? { commit(); RunCommandModel.shared.open(for: saved ?? draft, with: openWindow) } : nil,
                             grid: true)
     }
 
@@ -1172,6 +1175,18 @@ extension GameWindow {
     static func openAdding(with openWindow: OpenWindowAction) {
         if !bringForward(addingID) { openWindow(id: addingID, value: addingValue()) }
     }
+
+    /// With an .exe and settings to begin with; false when a window that adds a game is open already.
+    static func openAdding(exe: String, open: (String, String) -> Void, fill: @escaping (inout Game) -> Void) -> Bool {
+        if bringForward(addingID) { return false }
+        let value = addingValue(exe: exe)
+        filled = [String(value.prefix { $0 != "|" }): fill]
+        open(addingID, value)
+        return true
+    }
+
+    /// What the window being opened begins with, by its draft's id.
+    fileprivate(set) static var filled: [String: (inout Game) -> Void] = [:]
 
     /// A new value each time, so the window always begins empty (GameWindow.init(adding:)).
     static func addingValue(exe: String = "") -> String { UUID().uuidString + (exe.isEmpty ? "" : "|\(exe)") }

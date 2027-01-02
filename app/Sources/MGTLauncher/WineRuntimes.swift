@@ -7,7 +7,7 @@ import Foundation
 ///   (ProgramWine), or in debug builds one put in Application Support for a trial.
 /// - Debug builds: a game may name any Wine there is for its own launches (`Game.debugWine`, game window › Wine).
 /// Every launch.py call gets the Wine of the setup it works on (Engine.configurePython), so creating a setup, Runtimes,
-/// Run an Installer and the game itself never use two different Wines on one setup.
+/// Run a Command and the game itself never use two different Wines on one setup.
 enum WineRuntimes {
     struct Runtime: Identifiable, Hashable {
         let id: String

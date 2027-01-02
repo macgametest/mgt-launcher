@@ -131,7 +131,7 @@ final class RuntimesModel: ObservableObject {
     }
 }
 
-/// "Runtimes…" (game window, next to Run an Installer…) and "Windows Runtimes…" (Settings › Wine setups): the shipped
+/// "Runtimes…" (game window, next to Run a Command…) and "Windows Runtimes…" (Settings › Wine setups): the shipped
 /// runtimes of one setup, their state, and Install / Reinstall Selected. Load order stays per game (DLL overrides).
 struct RuntimesSheet: View {
     let title: String

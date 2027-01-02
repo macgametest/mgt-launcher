@@ -110,6 +110,10 @@ struct MGTLauncherApp: App {
         .windowResizability(.contentSize)
         .restorationBehavior(.disabled)
 
+        Window("Run a Command", id: RunCommandModel.windowID) { RunCommandWindow().themed() }
+            .windowResizability(.contentSize)
+            .restorationBehavior(.disabled)
+
         Window("Windows PCs", id: WindowsPCChooser.windowID) { WindowsPCsWindow().themed() }
             .defaultSize(width: 760, height: 500)
         Window("Groups", id: GroupsWindow.windowID) { GroupsWindow().themed() }
@@ -341,6 +345,9 @@ struct MGTLauncherCommands: Commands {
         // File menu
         CommandGroup(replacing: .newItem) {
             AddGameMenuItems()
+            Divider()
+            Button("Run a Command…") { RunCommandModel.shared.open(with: openWindow) }
+                .keyboardShortcut("r", modifiers: [.command, .option])
             Divider()
             Button("Import Wine Setup…") { WineSetupImport.choose() }
             Divider()

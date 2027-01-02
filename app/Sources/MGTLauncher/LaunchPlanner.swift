@@ -148,6 +148,11 @@ enum LaunchPlanner {
             // Only for the launch log: which Windows PC this launch shows the game.
             variables.append(("MGT_WINDOWS_PC", shown))
         }
+        // MGT_HIDEFILE names files of the game's folder: our Wine needs that folder. Without one launch.py takes the .exe's.
+        if variables.contains(where: { $0.0 == "MGT_HIDEFILE" }), !variables.contains(where: { $0.0 == "MGT_HIDEFILE_FOLDER" }),
+           let folder = Self.wholeFolder(of: game, exe: exe) {
+            variables.append(("MGT_HIDEFILE_FOLDER", folder))
+        }
         for (name, value) in variables {
             arguments += ["--env", "\(name)=\(value)"]
         }
@@ -229,6 +234,13 @@ enum LaunchPlanner {
             gameFolders: RunWindows.folders(exe: exe, installFolder: game.installFolder, prefix: runPrefix.path),
             environment: environment
         ))
+    }
+
+    /// The game's whole folder: a launcher's game's recorded one, or the install folder the .exe is in.
+    private static func wholeFolder(of game: Game, exe: URL) -> String? {
+        if let recorded = StoreLaunchers.recordedFolder(of: game) { return recorded }
+        guard let folder = game.installFolder, !folder.isEmpty, exe.path.hasPrefix(folder.hasSuffix("/") ? folder : folder + "/") else { return nil }
+        return folder
     }
 
     /// The game folder's .exe files as Wine shows them in `ps` (drive letter left out): "\\volumes\\games\\fnv\\falloutnv.exe".

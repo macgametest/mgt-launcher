@@ -164,6 +164,19 @@ enum AutoRun {
                             WindowsPCChooser.shared.gameID = game.id
                         }
                         openWindow?(WindowsPCChooser.windowID)
+                    } else if item.hasPrefix("run-command-run:") || item.hasPrefix("run-command-add:") {
+                        // run-command-run:<file>: runs it in the shared 64-bit setup, as Run does; run-command-add: Add to Library….
+                        let model = RunCommandModel.shared
+                        model.entry = RunCommandEntry(command: String(item.dropFirst("run-command-run:".count)), arguments: "\"two words\" x",
+                                                      variables: ["MGT_TEST_VALUE": "a=b"], setup: Paths.prefix.path)
+                        let done = item.hasPrefix("run-command-run:") ? model.run() : model.addToLibrary(open: { openValueWindow?($0, $1) })
+                        note("\(item): \(done)")
+                    } else if item == "run-command" || item.hasPrefix("run-command:") {
+                        // run-command[:<file>]: the window, with that file, arguments and a variable filled in.
+                        let file = String(item.dropFirst("run-command:".count))
+                        RunCommandModel.shared.entry = RunCommandEntry(command: file, arguments: file.isEmpty ? "" : "/silent /log",
+                                                                       variables: file.isEmpty ? [:] : ["WINEDEBUG": "-all"], setup: Paths.prefix.path)
+                        openWindow?(RunCommandModel.windowID)
                     } else if item == GroupsWindow.windowID {
                         openWindow?(GroupsWindow.windowID)
                     } else if ["log", "compat", "about"].contains(item) {
