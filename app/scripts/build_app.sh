@@ -400,6 +400,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+# Debug builds may take game profiles from a server on this Mac (MGT_PROFILES_URL, ProfilePack); a release only from https.
+[[ "${DEBUG:-}" != "1" ]] || plutil -insert NSAppTransportSecurity -json '{"NSAllowsLocalNetworking":true}' "$APP/Contents/Info.plist"
 plutil -lint -s "$APP/Contents/Info.plist"
 
 # Nothing bundled may need a newer macOS than the app: a library from Homebrew is built for the build Mac's macOS

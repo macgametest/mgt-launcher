@@ -108,6 +108,12 @@ enum AutoRun {
                         guard parts.count == 3, let model = GuidedInstall.model(for: parts[1]) else { continue }
                         openValueWindow?(GameInstaller.windowID, parts[1])
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { model.showForSnapshot(parts[2]) }
+                    } else if item.hasPrefix("game-profiles") {
+                        // game-profiles shows the window; game-profiles:look looks first, game-profiles:update also takes what is there,
+                        // game-profiles:line looks and shows only the line in the library
+                        let updates = ProfileUpdates.shared, what = item.split(separator: ":").dropFirst().first
+                        if what != "line", what != "ask" { openWindow?(ProfileUpdates.windowID) }
+                        if what != nil, what != "ask" { Task { await updates.look(asked: true); if what == "update" { updates.update() } } }
                     } else if item.hasPrefix("installer-download:") {
                         // installer-download:<profile id>: the install window with "Download from <maker>" pressed
                         let id = String(item.dropFirst("installer-download:".count))

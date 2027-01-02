@@ -6,8 +6,11 @@
   python3 -I -B app/scripts/profiles.py diff <pack>                what differs between a pack and the profiles, game by game
   python3 -I -B app/scripts/profiles.py stores [<id> ...]          GOG's and Xbox's numbers for the same title, to be taken over by hand
   python3 -I -B app/scripts/profiles.py take <folder>              takes a debug app's own profiles (Library/Profiles/Local) into the project
-A pack is not signed yet: only debug builds read it."""
-import argparse, concurrent.futures, json, re, subprocess, sys, urllib.parse, urllib.request
+  python3 -I -B app/scripts/profiles.py publish <website folder> --keys <folder> [--upload test|public]
+      the signed pack (profile_sign.swift) and the website's games list, from the same committed profiles. Shows what is new, changed
+      and gone against the pack there (games_list.py --dates and a commit come first); nothing leaves this Mac without --upload, and that asks first.
+The app uses a pack only when it is signed with one of its keys (ProfilePack.swift)."""
+import argparse, concurrent.futures, datetime, json, os, re, subprocess, sys, tempfile, urllib.parse, urllib.request
 from pathlib import Path
 
 APP = Path(__file__).resolve().parents[1]
@@ -30,13 +33,31 @@ def read(folder=FOLDER):
 def outside(profile):
     """Why a profile may not come from outside the app; None when it may. The same rule as ProfileRules.problem in the app."""
     if extra := sorted(set(profile) - set(RULES["fields"])): return "needs parts of the app: " + ", ".join(extra)
+    if any(is_path(r.get("exe") or "") for r in profile.get("renderers") or []): return "starts a program outside the game's folder"
     for part in [profile] + profile.get("options", []):
         for variable in part.get("environment") or []:
-            name, value = variable["name"], variable["value"]
-            if name not in RULES["variables"]: return f"sets {name}, which is not on the list"
-            if "{" in value: return f"{name} names a place of this Mac"
-            if name == "WINEDLLOVERRIDES" and any("=" not in p or p.partition("=")[2].strip() not in ("", "b", "d") for p in value.split(";") if p.strip()):
-                return "WINEDLLOVERRIDES may only switch a DLL off or to Wine's own"
+            if why := outside_value(variable["name"], variable["value"]): return why
+    return None
+
+
+def is_path(value): return bool(re.search(r"[/\\{}$~\x00-\x1f]", value))
+
+
+def outside_value(name, value):
+    if name.startswith("MGT_GROUP_"):
+        for change in (c.strip() for c in value.split(";")[1:]):
+            if not change or change.startswith("-"): continue
+            inner, equal, text = change[1:].partition("=")
+            if not change.startswith("+") or not equal: return f"has a line in {name} that is not clear"
+            if inner.strip().startswith("MGT_GROUP_"): return "names a group in a group"
+            if why := outside_value(inner.strip(), text): return why
+        return None
+    if name not in RULES["variables"]: return f"sets {name}, which is not on the list"
+    if is_path(value): return f"{name} names a place of this Mac"
+    if name == "WINEDLLOVERRIDES" and any("=" not in p or p.partition("=")[2].strip() not in ("", "b", "d") for p in value.split(";") if p):
+        return "WINEDLLOVERRIDES may only switch a DLL off or to Wine's own"
+    known = RULES["options"].get(name)
+    if known is not None and (extra := [k for p in value.split(";") if p.strip() and (k := p.partition("=")[0].strip()) not in known]): return f"sets {extra[0]} in {name}"
     return None
 
 
@@ -105,6 +126,79 @@ def number():
     return int(subprocess.run(["git", "-C", str(FOLDER), "rev-list", "--count", "HEAD", "--", "."], capture_output=True, text=True, check=True).stdout)
 
 
+def packed(profiles, inside, given=None):
+    """The pack's text: every profile that may come from outside the app."""
+    pack = {"format": FORMAT, "number": given or number(), "made": datetime.date.today().isoformat(),
+            "profiles": [p for k, p in profiles.items() if k not in inside]}
+    return json.dumps(pack, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+
+
+def unpacked(file):
+    """A pack's content, signed (its first line is the signature) or not."""
+    text = file.read_text()
+    return json.loads(text.partition("\n")[2] if text.startswith("MGT-GAME-PROFILES ") else text)
+
+
+def differences(old, new):
+    """Game by game, field by field."""
+    out = []
+    for key in sorted(set(old) | set(new)):
+        a, b = old.get(key), new.get(key)
+        if a == b: continue
+        out.append(f"{key} is new" if a is None else f"{key} is gone" if b is None else key)
+        for field in sorted(set(a) | set(b)) if a and b else []:
+            if a.get(field) != b.get(field): out.append(f"   {field}: {compact(a.get(field))} -> {compact(b.get(field))}")
+    return out
+
+
+def app_keys():
+    """The public keys in the app's source: what is published must open there."""
+    source = (APP / "Sources/MGTLauncher/ProfilePack.swift").read_text()
+    return re.findall(r'"([A-Za-z0-9+/]{43}=)"', source)
+
+
+def sign_tool(*words):
+    done = subprocess.run(["xcrun", "swift", str(APP / "scripts/profile_sign.swift"), *map(str, words)], capture_output=True, text=True)
+    if done.returncode: raise SystemExit("signing: " + done.stderr.strip())
+    return done.stdout.strip()
+
+
+def publish(profiles, inside, site, keys, upload):
+    repo = APP.parent
+    if subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--", str(FOLDER), str(APP / "resources/ProfileRules.json")],
+                      capture_output=True, text=True, check=True).stdout.strip():
+        raise SystemExit("The profiles have changes that are not committed: the number would not say what is in the pack.")
+    target = site / "a/profiles.json"
+    before = unpacked(target) if target.exists() else {"number": 0, "profiles": []}
+    text = packed(profiles, inside); new = json.loads(text)
+    lines = differences({p["id"]: p for p in before["profiles"]}, {p["id"]: p for p in new["profiles"]})
+    print("\n".join(lines) or "no profile is different")
+    print(f"number {before['number']} -> {new['number']}, {len(new['profiles'])} profiles, {len(text.encode()) // 1024} KB")
+    if lines:
+        if new["number"] <= before["number"]: raise SystemExit("The number is not higher than the last one: no app would take it.")
+        with tempfile.TemporaryDirectory() as folder:
+            pack, signed = Path(folder, "pack"), Path(folder, "signed"); pack.write_text(text)
+            sign_tool("sign", keys / "key-1", pack, signed)
+            print(sign_tool("verify", signed, *app_keys()))
+            part = target.with_suffix(".part"); part.write_bytes(signed.read_bytes()); os.replace(part, target)
+        print("written:", target.name)
+    subprocess.run([sys.executable, "-I", "-B", str(site / "tools/games_list.py")], check=True)
+    if not upload: print("Nothing was uploaded."); return 0
+    where = "the private test address" if upload == "test" else "macgametest.com and GitHub, for everybody"
+    if input(f"Upload the whole website folder, with this pack, to {where}? Type yes: ").strip() != "yes": print("Nothing was uploaded."); return 1
+    subprocess.run(["npx", "wrangler", "deploy", "-c", f"wrangler.{upload}.jsonc"], cwd=site / "cloudflare", check=True)
+    if upload == "public":
+        # The same file on GitHub, alone on a branch of its own: no code goes with it.
+        def git(*words, text=None): return subprocess.run(["git", "-C", str(repo), *words], input=text, capture_output=True, text=True, check=True).stdout.strip()
+        blob = git("hash-object", "-w", str(target))
+        tree = git("mktree", text=f"100644 blob {blob}\tprofiles.json\n")
+        last = git("ls-remote", "origin", "refs/heads/profiles").split("\t")[0]
+        if last: git("fetch", "origin", "refs/heads/profiles")
+        commit = git("commit-tree", tree, *(["-p", last] if last else []), "-m", f"Game profiles {new['number']}")
+        subprocess.run(["git", "-C", str(repo), "push", "origin", f"{commit}:refs/heads/profiles"], check=True)
+    return 0
+
+
 def compact(value): return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
@@ -114,28 +208,24 @@ def main():
     p = sub.add_parser("pack"); p.add_argument("file", type=Path); p.add_argument("--number", type=int)
     p = sub.add_parser("diff"); p.add_argument("file", type=Path)
     p = sub.add_parser("take"); p.add_argument("folder", type=Path)
+    p = sub.add_parser("publish"); p.add_argument("site", type=Path); p.add_argument("--keys", type=Path, required=True); p.add_argument("--upload", choices=("test", "public"))
     p = sub.add_parser("stores"); p.add_argument("only", nargs="*")
     args = parser.parse_args()
     if args.do == "number": print(number()); return 0
     profiles = read()
-    if args.do in ("check", "pack"):
+    if args.do in ("check", "pack", "publish"):
         if found := problems(profiles): print("\n".join(found), file=sys.stderr); return 1
     inside = {k: why for k, p in profiles.items() if (why := outside(p))}
     if args.do == "check":
         print(f"{len(profiles)} profiles right; {len(profiles) - len(inside)} may come from outside the app")
         for key, why in inside.items(): print(f"  only with the app: {key} ({why})")
     elif args.do == "pack":
-        pack = {"format": FORMAT, "number": args.number or number(), "profiles": [p for k, p in profiles.items() if k not in inside]}
-        args.file.write_text(json.dumps(pack, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
+        args.file.write_text(packed(profiles, inside, args.number)); pack = unpacked(args.file)
         print(f"{args.file}: number {pack['number']}, {len(pack['profiles'])} profiles, {args.file.stat().st_size // 1024} KB")
+    elif args.do == "publish":
+        return publish(profiles, inside, args.site, args.keys, args.upload)
     elif args.do == "diff":
-        old = {p["id"]: p for p in json.loads(args.file.read_text())["profiles"]}
-        for key in sorted(set(old) | (set(profiles) - set(inside))):
-            a, b = old.get(key), profiles.get(key)
-            if a == b: continue
-            print(key, "is new" if a is None else "is gone" if b is None else "")
-            for field in sorted(set(a or {}) | set(b or {})) if a and b else []:
-                if a.get(field) != b.get(field): print(f"   {field}: {compact(a.get(field))} -> {compact(b.get(field))}")
+        print("\n".join(differences({p["id"]: p for p in unpacked(args.file)["profiles"]}, {k: p for k, p in profiles.items() if k not in inside})))
     elif args.do == "stores":
         print("\n".join(catalogue(profiles, args.only)) or "nothing found")
     elif args.do == "take":

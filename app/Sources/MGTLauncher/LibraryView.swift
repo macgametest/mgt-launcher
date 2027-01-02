@@ -193,6 +193,7 @@ struct LibraryView: View {
             if welcome.noSetup && welcome.declined && !welcome.preparing && engine.taskTitle == nil {
                 SetupBanner()
             }
+            ProfilesBanner()
             // Store launchers (debug builds today): a tab each, below the toolbar; in a launcher's tab one line for
             // its games folder. Without an installed launcher neither is there.
             let others = otherTabs

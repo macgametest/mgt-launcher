@@ -26,6 +26,8 @@ final class GameLibrary: ObservableObject {
     private(set) var profileOrigins: [String: ProfileStore.Origin] = [:]
     private(set) var profilesNumber = 0
     private var profilesByID: [String: BundledProfile] = [:]
+    /// Played games that keep the profile they last ran with, or can go back to it (KeptProfile), by game id.
+    @Published private(set) var kept: [String: KeptProfile] = [:]
     /// What ProfileMatcher compares.
     private var matchEntries: [ProfileMatcher.Entry] = []
 
@@ -52,7 +54,8 @@ final class GameLibrary: ObservableObject {
         let loaded = ProfileStore.load()
         for problem in loaded.problems where !loadProblems.contains(problem) { loadProblems.append(problem) }
         (profileOrigins, profilesNumber) = (loaded.origins, loaded.number)
-        let list = loaded.profiles.filter { AppUpdate.isDebug || $0.installer?.debugOnly != true }
+        let list = loaded.profiles.filter(Self.isForThisApp)
+        kept = KeptProfile.all()
         guard list != bundled else { return false }
         bundled = list
         profilesByID = Dictionary(list.map { ($0.id, $0) }) { first, _ in first }
@@ -62,6 +65,8 @@ final class GameLibrary: ObservableObject {
         }) { first, _ in first }
         return true
     }
+
+    static func isForThisApp(_ profile: BundledProfile) -> Bool { AppUpdate.isDebug || profile.installer?.debugOnly != true }
 
     /// The profiles were changed in the data folder (one saved on this Mac, a newer pack): every game follows at once.
     func reloadProfiles() {
@@ -110,8 +115,55 @@ final class GameLibrary: ObservableObject {
     /// The profile behind a game, the one it is linked to or its own entry's, with the settings that go with the game's
     /// graphics (ProfileOption) in place.
     func profile(for game: Game) -> BundledProfile? {
-        if let chosen = game.basedOn.flatMap({ profilesByID[$0] }) { return chosen.forGame(game) }
-        return game.notLinked == true ? nil : profilesByID[game.id]?.forGame(game)
+        if let chosen = game.basedOn.flatMap({ record($0, for: game.id) }) { return chosen.forGame(game) }
+        return game.notLinked == true ? nil : record(game.id, for: game.id)?.forGame(game)
+    }
+
+    /// A profile as this game has it: the one it keeps, else the newest.
+    func record(_ id: String, for gameID: String) -> BundledProfile? {
+        if let own = kept[gameID], own.inUse, own.profile.id == id { return own.profile }
+        return profilesByID[id]
+    }
+
+    /// The profile a game is linked to, or its own entry's.
+    func profileID(of game: Game) -> String? {
+        if let id = game.basedOn, record(id, for: game.id) != nil { return id }
+        return game.notLinked == true || profilesByID[game.id] == nil ? nil : game.id
+    }
+
+    // MARK: Played games and newer profiles (ProfileUpdates)
+
+    /// Before an update: what the game runs with now stays at hand. `inUse`: and it goes on with it.
+    func keep(_ gameID: String, inUse: Bool) throws {
+        guard let game = game(gameID), let id = profileID(of: game), let now = record(id, for: gameID) else { return }
+        try KeptProfile(profile: now, inUse: inUse).write(gameID)
+    }
+
+    /// The games with a profile at hand that differs from the newest, by name: `inUse` those that still run with it.
+    func keptGames(inUse: Bool) -> [Game] {
+        games.filter { game in kept[game.id].map { $0.inUse == inUse && $0.profile.id == profileID(of: game) } ?? false }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// A game takes the newest settings of its profile, or goes back to those before; the user's own changes stay.
+    func useNewest(_ newest: Bool, for gameID: String) {
+        guard var own = kept[gameID], own.inUse == newest else { return }
+        own.inUse = !newest
+        do { try own.write(gameID) } catch { return Engine.shared.report("Game profiles: \(error.localizedDescription)") }
+        kept[gameID] = own
+        Engine.shared.report("\(game(gameID)?.name ?? gameID): \(newest ? "uses the new settings of its game profile" : "went back to the settings before")")
+        reload()
+    }
+
+    /// Files for games that are gone, have another profile now, or whose kept settings are the newest again.
+    private func tidyKept() {
+        for (id, own) in kept {
+            if let game = game(id), profileID(of: game) == own.profile.id {
+                guard let newest = profilesByID[own.profile.id], own.profile.runsTheSame(as: newest, for: game) else { continue }
+            }
+            KeptProfile.remove(id)
+            kept[id] = nil
+        }
     }
 
     func isChecked(_ id: String) -> Bool {
@@ -258,7 +310,7 @@ final class GameLibrary: ObservableObject {
     /// DLSS, arguments and window mode are taken over where the user has set nothing. The name, the program, the cover and
     /// the store ids stay the game's own.
     func link(_ id: String, to game: inout Game) {
-        guard let base = bundledProfile(id: id) else { return }
+        guard let base = record(id, for: game.id) else { return }
         game.notLinked = nil
         // A profile's own entry: its settings are its defaults, only the user's changes are kept (writeOverrides).
         guard game.id != id else { return }
@@ -272,7 +324,7 @@ final class GameLibrary: ObservableObject {
 
     /// What a game has before it is linked: a profile's own entry its profile's values, any other none.
     private func ownValues(_ game: Game) -> ProfileValues {
-        profilesByID[game.id].map { $0.forGame(game).values(for: game) } ?? ProfileValues()
+        record(game.id, for: game.id).map { $0.forGame(game).values(for: game) } ?? ProfileValues()
     }
 
     /// Takes a game off its profile: what it took over goes, the user's own changes stay. `forGood`: the user wants none,
@@ -459,7 +511,7 @@ final class GameLibrary: ObservableObject {
     /// A linked game with every setting as its profile says; nil for a game without a profile. Its name stays, and a store
     /// launcher's game keeps its arguments and its Wine setup, which the launcher decides.
     private func atProfileDefaults(_ game: Game) -> Game? {
-        guard let base = game.basedOn, bundledProfile(id: base) != nil else { return nil }
+        guard let base = game.basedOn, record(base, for: game.id) != nil else { return nil }
         var values = Self.dictionary(game)
         let kept: Set<String> = game.startsThrough == nil ? ["name"] : ["name", "launchArguments", "prefixChoice", "wineSetupID"]
         for key in Game.settingKeys.subtracting(kept) { values.removeValue(forKey: key) }
@@ -518,7 +570,7 @@ final class GameLibrary: ObservableObject {
         var followed = Set<String>()
         for profile in bundled {
             let overrides = readOverrides(profile.id)
-            let defaults = Self.defaults(profile, overrides: overrides)
+            let defaults = Self.defaults(record(profile.id, for: profile.id) ?? profile, overrides: overrides)
             var dictionary = Self.dictionary(defaults)
             for (key, value) in overrides { dictionary[key] = value }
             if var game = Self.game(from: dictionary) {
@@ -551,6 +603,7 @@ final class GameLibrary: ObservableObject {
         }
         checked = (try? JSONDecoder().decode([String: Bool].self, from: Data(contentsOf: Paths.checkedProfiles))) ?? checked
         loadProblems += problems
+        tidyKept()
         normalizeChecked()
         // Paths saved before they were relative (a copy, an import, another data folder): those games are written
         // once in the new form, quietly (nothing else about them changes).
@@ -587,7 +640,7 @@ final class GameLibrary: ObservableObject {
 
     /// Stores only what differs from the bundled defaults, so later app updates can change the rest.
     private func writeOverrides(_ game: Game, profile: BundledProfile) {
-        let defaults = Self.dictionary(profile.forGame(game).defaults)
+        let defaults = Self.dictionary((record(profile.id, for: game.id) ?? profile).forGame(game).defaults)
         let current = Self.dictionary(game)
         var overrides: [String: Any] = [:]
         for (key, value) in current where key != "id" {

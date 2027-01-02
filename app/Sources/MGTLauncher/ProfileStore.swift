@@ -93,6 +93,14 @@ extension BundledProfile {
     }
 }
 
+extension ProfileValues {
+    /// A game's own.
+    init(of game: Game) {
+        self.init(displayMode: game.displayMode, launchArguments: game.launchArguments, windowsPC: game.windowsPC, windowsVersion: game.windowsVersion,
+                  machineName: game.machineName, nvidiaDLSS: game.nvidiaDLSS, largeAddressAware: game.largeAddressAware)
+    }
+}
+
 extension Game {
     /// Takes `new` in place of `old` in every setting that still has the old value: the user's own changes stay.
     mutating func take(_ new: ProfileValues, from old: ProfileValues) {
@@ -120,7 +128,7 @@ extension Game {
 // MARK: Where the profiles come from
 
 /// Every game profile the app uses. Three places, the later one wins for a game: the app's own files; a pack in the data
-/// folder (Library/Profiles/Online/profiles.json, made by app/scripts/profiles.py); in debug builds the profiles saved on this
+/// folder (Library/Profiles/Online/profiles.json, signed: ProfilePack; taken by ProfileUpdates); in debug builds the profiles saved on this
 /// Mac (Library/Profiles/Local, Save as Profile). A profile that can't be read is left out and named, never the others.
 enum ProfileStore {
     struct Loaded {
@@ -141,14 +149,29 @@ enum ProfileStore {
 
     static var shipped: URL { Paths.resources.appendingPathComponent("Profiles", isDirectory: true) }
 
-    /// A pack has no signature yet, so only debug builds read one.
+    static var rules: ProfileRules? { ProfileRules.read(Paths.resources.appendingPathComponent("ProfileRules.json")) }
+
+    /// The profiles in use. A pack that is not signed by MGT Launcher is not used.
     static func load() -> Loaded {
-        load(shipped: shipped, pack: AppUpdate.isDebug ? Paths.onlineProfiles : nil,
-             local: AppUpdate.isDebug ? Paths.localProfiles : nil,
-             rules: ProfileRules.read(Paths.resources.appendingPathComponent("ProfileRules.json")))
+        var pack: Data?, problem: String?
+        if FileManager.default.fileExists(atPath: Paths.onlineProfiles.path) {
+            do { pack = try ProfilePack.read(Paths.onlineProfiles).data } catch {
+                problem = "The downloaded game profiles are not used, the app's own are: " + ((error as? ProfilePack.Problem) == .needsNewerApp
+                    ? "they need a newer MGT Launcher." : "they are damaged or not signed by MGT Launcher.")
+            }
+        }
+        var loaded = load(pack: pack)
+        if let problem { loaded.problems.insert(problem, at: 0) }
+        return loaded
     }
 
-    static func load(shipped: URL, pack: URL?, local: URL?, rules: ProfileRules?) -> Loaded {
+    /// The same with another pack in place of the one in use (what an update would bring).
+    static func load(pack: Data?) -> Loaded {
+        load(shipped: shipped, pack: pack, local: AppUpdate.isDebug ? Paths.localProfiles : nil, rules: rules)
+    }
+
+    /// `pack`: its content, the signature checked before (ProfilePack.open).
+    static func load(shipped: URL, pack: Data?, local: URL?, rules: ProfileRules?) -> Loaded {
         var result = Loaded()
         var byID: [String: BundledProfile] = [:]
         for file in files(shipped) {
@@ -157,8 +180,8 @@ enum ProfileStore {
             case .failure(let why): result.problems.append("The game profile \(file.lastPathComponent) could not be read and is left out: \(why)")
             }
         }
-        if let pack, let data = try? Data(contentsOf: pack) {
-            take(pack: data, over: shippedNumber(shipped), rules: rules, into: &byID, &result)
+        if let pack {
+            take(pack: pack, over: shippedNumber(shipped), rules: rules, into: &byID, &result)
         }
         for file in local.map(files) ?? [] {
             switch decode(file) {
@@ -198,6 +221,8 @@ enum ProfileStore {
             case .success(let profile):
                 // A profile with parts of the app comes with the app only.
                 if byID[profile.id]?.needsAppParts == true { continue }
+                // One for a newer build never takes the place of one that runs on this build.
+                if profile.missingBuild != nil, let own = byID[profile.id], own.missingBuild == nil { continue }
                 byID[profile.id] = profile
                 result.origins[profile.id] = .pack
             case .failure(let why): result.problems.append("The downloaded profile \(name) could not be read and is left out: \(why)")
@@ -240,26 +265,56 @@ enum ProfileStore {
 struct ProfileRules {
     var fields: Set<String>
     var variables: Set<String>
+    /// Variables that hold a list of options ("a.b=1;c.d=2"), and the options they may name.
+    var options: [String: Set<String>] = [:]
 
     static func read(_ file: URL) -> ProfileRules? {
         guard let data = try? Data(contentsOf: file), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let fields = object["fields"] as? [String], let variables = object["variables"] as? [String] else { return nil }
-        return ProfileRules(fields: Set(fields), variables: Set(variables))
+        return ProfileRules(fields: Set(fields), variables: Set(variables), options: (object["options"] as? [String: [String]] ?? [:]).mapValues(Set.init))
     }
 
     /// Why the profile is refused ("sets X, which is not allowed"); nil when it may be used.
     func problem(_ profile: [String: Any]) -> String? {
         if let extra = Set(profile.keys).subtracting(fields).sorted().first { return "sets “\(extra)”, which only the app may" }
+        for renderer in profile["renderers"] as? [[String: Any]] ?? [] {
+            if let program = renderer["exe"] as? String, Self.isPath(program) { return "starts a program outside the game's folder" }
+        }
         for part in [profile] + (profile["options"] as? [[String: Any]] ?? []) {
             for variable in part["environment"] as? [[String: Any]] ?? [] {
                 guard let name = variable["name"] as? String, let value = variable["value"] as? String else { return "has a variable without a name or value" }
-                if !variables.contains(name) { return "sets \(name), which only the app may" }
-                if value.contains("{") { return "names a place of this Mac in \(name)" }
-                if name == "WINEDLLOVERRIDES", !Self.onlyWinesOwn(value) { return "loads other DLLs with WINEDLLOVERRIDES" }
+                if let problem = problem(name, value) { return problem }
             }
         }
         return nil
     }
+
+    private func problem(_ name: String, _ value: String) -> String? {
+        if name.hasPrefix("MGT_GROUP_") {
+            // A group is made of the app's own variables; what the line changes in it ("1;-A;+B=2") is held to the same list.
+            for change in value.split(separator: ";").dropFirst().map({ $0.trimmingCharacters(in: .whitespaces) }) where !change.hasPrefix("-") {
+                let parts = change.dropFirst().split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                guard change.hasPrefix("+"), parts.count == 2 else { return "has a line in \(name) that is not clear" }
+                let inner = parts[0].trimmingCharacters(in: .whitespaces)
+                if inner.hasPrefix("MGT_GROUP_") { return "names a group in a group" }
+                if let problem = problem(inner, parts[1]) { return problem }
+            }
+            return nil
+        }
+        if !variables.contains(name) { return "sets \(name), which only the app may" }
+        if Self.isPath(value) { return "names a place of this Mac in \(name)" }
+        if name == "WINEDLLOVERRIDES", !Self.onlyWinesOwn(value) { return "loads other DLLs with WINEDLLOVERRIDES" }
+        if let known = options[name] {
+            for part in value.split(separator: ";") where !part.trimmingCharacters(in: .whitespaces).isEmpty {
+                let key = part.prefix { $0 != "=" }.trimmingCharacters(in: .whitespaces)
+                if !known.contains(key) { return "sets \(key) in \(name), which only the app may" }
+            }
+        }
+        return nil
+    }
+
+    /// A path, a placeholder for one, or more than one line.
+    static func isPath(_ value: String) -> Bool { value.unicodeScalars.contains { "/\\{}$~".unicodeScalars.contains($0) || $0.value < 32 } }
 
     /// Each DLL is switched off ("x=", "x=d") or Wine's own ("x=b").
     static func onlyWinesOwn(_ overrides: String) -> Bool {

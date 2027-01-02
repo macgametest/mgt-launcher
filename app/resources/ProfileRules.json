@@ -1,17 +1,65 @@
 {
-  "about": "What a profile that comes from outside the app (a pack, ProfileStore) may hold. Read by the app and by app/scripts/profiles.py. Nothing here may start or load a program.",
+  "about": "What a profile that comes from outside the app (a pack, ProfileStore) may hold. Read by the app and by app/scripts/profiles.py. Nothing here may start, load or write a program or a file: a variable that names a path, a log, a dump or a cache is not on the list, and no value may hold a path. MGT_GROUP_<name> is allowed too, with the same rules for what its line changes.",
   "fields": [
-    "id", "name", "order", "titles", "sharedTitles", "projectNames", "searchNames", "stores", "launcherGames", "folderNames",
-    "mainProgram", "exeNames", "programs", "clearPrograms",
-    "defaultDriver", "translator", "windowsPC", "windowsVersion", "machineName", "nvidiaDLSS", "launchArguments", "argPresets", "environment",
-    "largeAddressAware", "cacheLocation", "gameShaderCache", "graphics", "releaseGraphics",
-    "displayMode", "displayModeNote", "options", "minBuild", "betterWith",
-    "extras", "saveHints", "status", "note", "shortNote", "checkedByDefault", "antiCheat", "testedResults", "communitySummary", "added", "updated", "broken", "demanding", "fix", "why"
+    "id", "name", "order", "titles", "sharedTitles", "projectNames", "searchNames", "stores", "launcherGames",
+    "folderNames", "mainProgram", "exeNames", "programs", "clearPrograms", "defaultDriver", "translator", "windowsPC",
+    "windowsVersion", "machineName", "nvidiaDLSS", "launchArguments", "argPresets", "environment",
+    "largeAddressAware", "cacheLocation", "gameShaderCache", "graphics", "releaseGraphics", "displayMode",
+    "displayModeNote", "options", "minBuild", "betterWith", "extras", "saveHints", "status", "note", "shortNote",
+    "checkedByDefault", "antiCheat", "testedResults", "communitySummary", "added", "updated", "broken", "demanding",
+    "fix", "why", "engineProfile", "renderers", "extraDrivers", "releaseGraphicsInDebug"
   ],
   "variables": [
-    "FEX_DISABLEL2CACHE", "FEX_GUESTTSCMHZ", "FEX_STRICTINPROCESSSPLITLOCKS", "FEX_X87REDUCEDPRECISION",
-    "MGT_DLL_LAYERS", "MGT_DONOTRUN", "MGT_FEX_L2_MB", "MGT_FEX_WRITABLE_MAXINST", "MGT_GROUP_FEX_FAST", "MGT_HIDEFILE",
-    "MGT_NO_HOME", "MGT_VIDEO_IN_MEMORY", "MGT_WAKE_DELAY", "MGT_X64_PC",
-    "WINEDLLOVERRIDES", "WINEMETALGL_EMULATE_MODES", "XGR_STRICT_MANUAL_QUEUES"
-  ]
+    "D3DM_ENABLE_ASYNC_COMMIT", "D3DM_ENABLE_METALFX", "D3DM_MAX_FPS", "D3DM_MTL4", "D3DM_SUPPORT_DXR",
+    "DOTNET_EnableAVX", "DOTNET_EnableWriteXorExecute", "DOTNET_GCgen0size", "DOTNET_TieredCompilation",
+    "DOTNET_gcConcurrent", "DXMT_CONFIG", "DXMT_DISCARD_LIMIT_MB", "DXMT_ENABLE_NVEXT",
+    "DXMT_METALFX_SPATIAL_SWAPCHAIN", "DXMT_PRESENT_ANY_VIEW", "DXMT_WRITE_COMBINED", "FEX_DISABLEL2CACHE",
+    "FEX_DYNAMICL1CACHE", "FEX_DYNAMICL1CACHEDECREASECOUNTHEURISTIC", "FEX_DYNAMICL1CACHEINCREASECOUNTHEURISTIC",
+    "FEX_EXTENDEDVOLATILEMETADATA", "FEX_GUESTTSCMHZ", "FEX_HALFBARRIERTSOENABLED", "FEX_HIDEHYBRID",
+    "FEX_HIDEHYPERVISORBIT", "FEX_HOSTFEATURES", "FEX_JITFEATURES", "FEX_KERNELUNALIGNEDATOMICBACKPATCHING",
+    "FEX_MAXINST", "FEX_MEMCPYSETTSOENABLED", "FEX_MONOHACKS", "FEX_MULTIBLOCK", "FEX_SMALLTSCSCALE", "FEX_SMCCHECKS",
+    "FEX_SOFTWARERNG", "FEX_STRICTINPROCESSSPLITLOCKS", "FEX_TSOENABLED", "FEX_VECTORTSOENABLED",
+    "FEX_VOLATILEMETADATA", "FEX_X87REDUCEDPRECISION", "IDM_DEFER", "IDM_DLSS", "IDM_FG", "IDM_KEEP_FREED",
+    "IDM_LATE_SETS", "IDM_MATH", "IDM_NO_MESH", "IDM_PRECISE_MINMAX", "IDM_RT", "IDM_RW_FENCE", "IDM_SPARSE_KEEP",
+    "IDM_STRICT", "IDM_UNTRACKED", "IDM_VENDOR", "IDM_VRAM_GB", "IDM_ZERO_MEM", "LC_ALL", "MGT_ALERT_REPOST",
+    "MGT_APPLE_OPENGL", "MGT_BATTLENET_WINE", "MGT_DLL_LAYERS", "MGT_DONOTRUN", "MGT_DOTNET",
+    "MGT_DXMT_FRAME_GENERATION", "MGT_DXMT_RAYTRACING", "MGT_FEX_BLOCK_STORES", "MGT_FEX_DEBUG_REGISTERS",
+    "MGT_FEX_L2_MB", "MGT_FEX_PRIVATE_GROW_MB", "MGT_FEX_PRIVATE_MB", "MGT_FEX_PROTECTED_CODE",
+    "MGT_FEX_SHARED_GROW_MB", "MGT_FEX_SHARED_VIEWS", "MGT_FEX_SPLIT_ATOMICS", "MGT_FEX_WRITABLE_MAXINST",
+    "MGT_GPU_IDENTITY", "MGT_HIDEFILE", "MGT_HIDE_WINE_EXPORTS", "MGT_IMAGE_PAGES_SHARED", "MGT_KEEP_MINIMIZED",
+    "MGT_KEEP_WINE_TIME_ZONE", "MGT_KK_BATCH_SUBMIT", "MGT_KK_LIGHT_BARRIER", "MGT_KK_METALFX", "MGT_KK_PLAIN_MAP",
+    "MGT_KK_PRESENT_WAIT", "MGT_MSHTML", "MGT_MTLD3D_FAST_FAULTS", "MGT_NO_4K_PAGES", "MGT_NO_HOME",
+    "MGT_NO_LOADER_PAD", "MGT_NO_PE_PATCHES", "MGT_QUIT_ENDS_SESSION", "MGT_VIDEO_CODECS", "MGT_VIDEO_IN_MEMORY",
+    "MGT_WAKE_DELAY", "MGT_X64_DLL_VIEW", "MGT_X64_PC", "MGT_X64_STOP_STATE", "MTLD3D_CONFIG", "RT_RN_METAL3",
+    "RT_RN_NO_RT", "RT_RN_NO_SPARSE", "RT_RN_PRESENT_QUEUE", "RT_RN_RT_NOBATCH", "RT_RN_RT_NOCOMPACT",
+    "RT_RN_RT_NOREFIT", "RT_RN_SBT_WHOLE", "RT_RN_SPARSE_WHOLE", "WINEDLLOVERRIDES", "WINEMETALGL_ARGUMENT_SAMPLERS",
+    "WINEMETALGL_BARRIER_COMMIT", "WINEMETALGL_BATCH", "WINEMETALGL_BC_TEXTURES", "WINEMETALGL_COMMIT_DRAWS",
+    "WINEMETALGL_DEPTH_ONLY_FRAGMENT", "WINEMETALGL_EMULATE_MODES", "WINEMETALGL_ES_VERSION",
+    "WINEMETALGL_EXTENSIONS_LENGTH", "WINEMETALGL_FLAT_ANALYSIS", "WINEMETALGL_FORCE_COMPAT_PROFILE",
+    "WINEMETALGL_GPU_FAMILY", "WINEMETALGL_GS_MESH", "WINEMETALGL_INVARIANCE", "WINEMETALGL_MAX_FEATURE_LEVEL",
+    "WINEMETALGL_MAX_FRAME_RATE", "WINEMETALGL_METALFX", "WINEMETALGL_METAL_TESSELLATION",
+    "WINEMETALGL_POSITION_ONLY", "WINEMETALGL_PREDICT_PIPELINES", "WINEMETALGL_PREWARM", "WINEMETALGL_RENDERER",
+    "WINEMETALGL_SAFE_MATH", "WINEMETALGL_SAMPLER_LOD_BIAS", "WINEMETALGL_STRICT_GLSL", "WINEMETALGL_TCS_LAZY_INPUTS",
+    "WINEMETALGL_TCS_PATCHES_PER_GROUP", "WINEMETALGL_TESS_BATCH", "WINEMETALGL_TESS_DIRECT",
+    "WINEMETALGL_TESS_MDI_GPU", "WINEMETALGL_TESS_PRELUDE", "WINEMETALGL_TESS_VERTEX", "WINEMETALGL_THREAD_QOS",
+    "WINEMETALGL_TRANSIENT_MB", "WINEMETALGL_UPSCALE", "WINEMETALGL_VENDOR", "WINEMETALGL_VERTEX_OFFSETS16",
+    "WINEMETALGL_WAIT_FLUSH", "WINEMSYNC", "WINE_ASLR", "WINE_DISABLE_NX_COMPAT", "WINE_GAMEINPUT",
+    "WINE_GAMEINPUT_REAL_IDS", "WINE_LARGE_ADDRESS_AWARE", "WINE_THREAD_QOS", "XGR_INLINE_COMPLETIONS",
+    "XGR_PARALLEL_THREADPOOL_QUEUES", "XGR_STRICT_MANUAL_QUEUES"
+  ],
+  "options": {
+    "DXMT_CONFIG": [
+    "d3d11.defuseFma", "d3d11.ignoreMapFlagNoWait", "d3d11.maxFeatureLevel", "d3d11.maxTessFactor",
+    "d3d11.metalSpatialUpscaleFactor", "d3d11.preferredMaxFrameRate", "d3d11.sampleNaNToZero",
+    "dxgi.customDeviceDesc", "dxgi.customDeviceId", "dxgi.customVendorId", "dxgi.forceSDR", "dxgi.handleAltTab",
+    "dxmt.shaderMetalVersion"
+    ],
+    "MTLD3D_CONFIG": [
+    "adapter.spoof", "buffer.drawTimeUpload", "buffer.ignoreLockBounds", "caps.dfFormats", "color.hdr.enable",
+    "color.space", "cursor.scale", "cursor.software", "depth.aliasSameSize", "display.maxResolutions",
+    "memory.pageboxPoolCapMB", "memory.vbibRetentionCapMB", "memory.vramBudgetMB", "present.clock", "present.maxFps",
+    "present.maxFrameLatency", "query.eventImmediate", "query.flushImmediate", "render.lodBias", "render.panelFit",
+    "render.scale", "shader.asyncCompile", "shaderCache.enable"
+    ]
+  }
 }

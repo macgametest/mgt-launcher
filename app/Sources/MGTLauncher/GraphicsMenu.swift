@@ -124,7 +124,7 @@ struct GraphicsMenu: View {
 
     /// The options of the game's profile; nil with fewer than two.
     private var profileOptions: [ProfileOption]? {
-        guard let id = GameLibrary.shared.profile(for: game)?.id, let options = GameLibrary.shared.bundledProfile(id: id)?.options,
+        guard let id = GameLibrary.shared.profile(for: game)?.id, let options = GameLibrary.shared.record(id, for: game.id)?.options,
               options.count > 1 else { return nil }
         return options
     }

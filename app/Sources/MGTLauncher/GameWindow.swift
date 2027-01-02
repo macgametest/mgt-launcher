@@ -126,7 +126,7 @@ struct GameWindow: View {
         .navigationTitle(adding != nil ? "Add a Game" : draft.name.isEmpty ? "Game" : draft.name)
         .onAppear { if adding == nil { GameNotes.shared.checkIfMissing(draft) } else { startAdding() } }
         .onDisappear { endAdding() }
-        .onChange(of: library.profiles) { _, _ in
+        .onChange(of: library.profiles) { before, _ in
             // Keep state that changed elsewhere (play time, cover, installs, backups).
             if let saved {
                 draft.lastPlayed = saved.lastPlayed
@@ -142,6 +142,8 @@ struct GameWindow: View {
                    let values = saved.profileValues, values != draft.profileValues {
                     if let old = draft.profileValues { draft.take(values, from: old) }
                     draft.profileValues = values
+                } else if draft.basedOn == nil, isBundled, let old = before.first(where: { $0.id == draft.id }) {
+                    draft.take(ProfileValues(of: saved), from: ProfileValues(of: old))   // a profile's own entry
                 }
                 if draft.coverFile == nil { draft.coverFile = saved.coverFile }
                 if !draft.isInstalled && saved.isInstalled {

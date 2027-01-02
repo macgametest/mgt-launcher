@@ -30,7 +30,7 @@ enum ProfileDrafts {
     /// The profile in use as it is written, every field kept (also those the app doesn't read): the pack's, else the app's.
     @MainActor static func bundledFile(_ id: String) -> [String: Any]? {
         if GameLibrary.shared.profileOrigins[id] == .pack,
-           let own = (read(Paths.onlineProfiles)?["profiles"] as? [[String: Any]])?.first(where: { $0["id"] as? String == id }) { return own }
+           let own = (try? ProfilePack.read(Paths.onlineProfiles))?.profiles.first(where: { $0["id"] as? String == id }) { return own }
         let profiles = Paths.resources.appendingPathComponent("Profiles", isDirectory: true)
         return read(profiles.appendingPathComponent("\(id).json")) ?? read(profiles.appendingPathComponent("debug/\(id).json"))
     }

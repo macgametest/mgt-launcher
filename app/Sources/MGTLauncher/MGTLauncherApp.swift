@@ -118,6 +118,8 @@ struct MGTLauncherApp: App {
             .defaultSize(width: 760, height: 500)
         Window("Groups", id: GroupsWindow.windowID) { GroupsWindow().themed() }
             .defaultSize(width: 760, height: 620)
+        Window("Game Profiles", id: ProfileUpdates.windowID) { ProfileUpdatesWindow().themed() }
+            .defaultSize(width: 620, height: 560)
         Window("Shader Cache", id: ShaderCacheWindow.windowID) { ShaderCacheWindow().themed() }
             .defaultSize(width: 720, height: 520)
         Window("Compatibility Notes", id: "compat") { CompatibilityWindow().themed() }
@@ -139,7 +141,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Engine.shared.report("MGT Launcher \(AppUpdate.displayVersion) on \(ProcessInfo.processInfo.operatingSystemVersionString)")
             if let note = OtherInstance.openedBeside { Engine.shared.report(note) }
             for note in DataFolderLayout.notes { Engine.shared.report(note) }
-            if !AutoRun.isActive, ProcessInfo.processInfo.environment["MGT_SNAPSHOT"] == nil { AppUpdate.shared.checkDailyIfDue() }
+            if !AutoRun.isActive, ProcessInfo.processInfo.environment["MGT_SNAPSHOT"] == nil {
+                AppUpdate.shared.checkDailyIfDue()
+                ProfileUpdates.shared.lookIfDue()
+                // An app that stays open for days looks too.
+                Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in MainActor.assumeIsolated { ProfileUpdates.shared.lookIfDue() } }
+            }
             // Log size limits, also for logs left from before the limits existed.
             // The Logs folder in use: the chosen one, or the default while its disk is away (said in the app log).
             if let note = LogFolder.resolve() { Engine.shared.report(note) }
@@ -339,6 +346,10 @@ struct MGTLauncherCommands: Commands {
                 state.settingsTab = .about
                 openSettings()
                 AppUpdate.shared.check()
+            }
+            Button("Check for Profiles…") {
+                openWindow(id: ProfileUpdates.windowID)
+                ProfileUpdates.shared.look()
             }
         }
 

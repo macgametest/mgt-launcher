@@ -88,7 +88,10 @@ DLSS through MetalFX, ray tracing and HDR work in the games that support them.
 - **Xbox and PC Game Pass.** Install and play in the app, like GOG, Epic and Amazon games.
 - **Downloads side by side.** Install from GOG, Epic, Amazon and Xbox at the same time. A big download doesn't hold up a
   small one. Epic games download one at a time.
-- **Profiles for tested games.** Applied automatically when you install the game.
+- **Profiles for tested games.** Applied automatically when you install the game. New ones come without a new version of the
+  app: it recommends them, you choose when to take them, and a game you played keeps its settings until you say otherwise. If
+  you allow the daily look, the app asks macgametest.com (or GitHub) for one file: no account, no game names, nothing about
+  your Mac.
 - **Analyze for untested games.** Reads the game's files and suggests settings. You decide.
 - **Simple to use, advanced if you like.** Frame limit, ray tracing, shader cache location, DLL overrides, and the
   Windows PC a game sees, saved for each game.
