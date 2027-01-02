@@ -42,10 +42,8 @@
   ],
   "extras": [],
   "testedResults": [
-    {
-      "backend": "kiln",
-      "result": "Tested"
-    }
+    {"backend": "kiln", "result": "Tested", "store": "gog", "mac": "M5 Pro", "note": "Ray tracing needs an M3 or later."},
+    {"backend": "kiln", "result": "Tested", "store": "epic", "mac": "M5 Pro"}
   ],
   "releaseGraphics": [
     "kiln"

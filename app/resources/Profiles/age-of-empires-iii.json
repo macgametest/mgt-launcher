@@ -25,6 +25,10 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit Direct3D 11, from the Xbox store. Tested on an M5 Pro: a steady 60 frames a second at 1440p. Leave the translator on FEX: on CrossArchitecture the game stops for a moment every few seconds. WINEMETALGL_EMULATE_MODES=0 is needed, without it the game closes at its start. FEX_GUESTTSCMHZ=3000 tells the game a processor speed of 3000 MHz; without it the game warns at its start that the processor is too slow (1800 MHz), which does no harm: press Attempt to Run. Should the game run in slow motion, switch that variable off.",
+  "minBuild": 1027,
+  "why": "FEX, because on CrossArchitecture the game stops for a moment every few seconds.",
+  "fix": "The game gets past its start, and it is told a faster processor, so it doesn’t warn about a slow one.",
+  "added": "2027-01-02 14:37",
   "shortNote": "Direct3D 11, on FEX.",
   "checkedByDefault": false,
   "environment": [
@@ -38,9 +42,6 @@
     }
   ],
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "date": "2027-01-02", "note": "The translator stays on FEX: on CrossArchitecture the game stops for a moment every few seconds."}
   ]
 }

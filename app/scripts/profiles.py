@@ -4,9 +4,10 @@
   python3 -I -B app/scripts/profiles.py number                     the pack number: the commits that changed a profile
   python3 -I -B app/scripts/profiles.py pack <file> [--number N]   every profile that may come from outside the app, as one file
   python3 -I -B app/scripts/profiles.py diff <pack>                what differs between a pack and the profiles, game by game
+  python3 -I -B app/scripts/profiles.py stores [<id> ...]          GOG's and Xbox's numbers for the same title, to be taken over by hand
   python3 -I -B app/scripts/profiles.py take <folder>              takes a debug app's own profiles (Library/Profiles/Local) into the project
 A pack is not signed yet: only debug builds read it."""
-import argparse, json, re, subprocess, sys
+import argparse, concurrent.futures, json, re, subprocess, sys, urllib.parse, urllib.request
 from pathlib import Path
 
 APP = Path(__file__).resolve().parents[1]
@@ -67,7 +68,37 @@ def problems(profiles):
         if ids and p["options"][0]["driver"] != p["defaultDriver"]: say("defaultDriver is not its first option's")
         for field in ("minBuild", "betterWith"):
             if not isinstance(p.get(field, 1), int): say(f"{field} is not a build number")
+        for field in ("added", "updated"):   # a day, or a day and a time: sorted as text
+            if not re.fullmatch(r"\d{4}-\d\d-\d\d( \d\d:\d\d)?", p.get(field, "2027-01-01")): say(f"{field} is not a day")
+        for line in p.get("testedResults") or []:
+            if line.get("store", "gog") not in ("gog", "epic", "amazon", "xbox"): say(f"a result names an unknown store, {line['store']}")
     return out
+
+
+def plain(title):
+    """A title as it is compared: without marks, punctuation and case."""
+    return " ".join(re.sub(r"[^a-z0-9 ]+", " ", re.sub(r"[™®©’']", "", title.lower())).split())
+
+
+def catalogue(profiles, only):
+    """The stores' public catalogues, asked for each profile that has no number of theirs: same title only. Nothing is written."""
+    def ask(url):
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=20) as answer: return json.load(answer)
+    def gog(title):
+        found = ask("https://catalog.gog.com/v1/catalog?limit=10&productType=in:game,pack&countryCode=US&locale=en-US&currencyCode=USD&query=like:"
+                    + urllib.parse.quote(title))
+        return [(p["id"], p["title"]) for p in found.get("products", [])]
+    def xbox(title):
+        found = ask("https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/Games/products?market=US&languages=en-US&platformDependencyName=Windows.Desktop"
+                    "&$top=10&query=" + urllib.parse.quote(title))
+        return [(p["ProductId"], p["LocalizedProperties"][0]["ProductTitle"]) for p in found.get("Products", [])]
+    def one(job):
+        key, store, look = job; titles = {plain(t) for t in [profiles[key]["name"]] + (profiles[key].get("titles") or [])}
+        try: return [f"{key}: {store} {number} ({title})" for number, title in look(profiles[key]["name"]) if plain(title) in titles]
+        except Exception as error: return [f"{key}: {store} did not answer ({type(error).__name__})"]
+    jobs = [(k, s, f) for k, p in profiles.items() if not only or k in only for s, f in (("gog", gog), ("xbox", xbox)) if all(r["store"] != s for r in p["stores"])]
+    with concurrent.futures.ThreadPoolExecutor(6) as pool: return [line for lines in pool.map(one, jobs) for line in lines]
 
 
 def number():
@@ -83,6 +114,7 @@ def main():
     p = sub.add_parser("pack"); p.add_argument("file", type=Path); p.add_argument("--number", type=int)
     p = sub.add_parser("diff"); p.add_argument("file", type=Path)
     p = sub.add_parser("take"); p.add_argument("folder", type=Path)
+    p = sub.add_parser("stores"); p.add_argument("only", nargs="*")
     args = parser.parse_args()
     if args.do == "number": print(number()); return 0
     profiles = read()
@@ -104,6 +136,8 @@ def main():
             print(key, "is new" if a is None else "is gone" if b is None else "")
             for field in sorted(set(a or {}) | set(b or {})) if a and b else []:
                 if a.get(field) != b.get(field): print(f"   {field}: {compact(a.get(field))} -> {compact(b.get(field))}")
+    elif args.do == "stores":
+        print("\n".join(catalogue(profiles, args.only)) or "nothing found")
     elif args.do == "take":
         new = read(args.folder)
         if found := [x for x in problems({**profiles, **new}) if x.split(":")[0] in new]: print("\n".join(found), file=sys.stderr); return 1

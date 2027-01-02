@@ -30,13 +30,7 @@
     "x64"
   ],
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    },
-    {
-      "backend": "mgt-dxmt",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "store": "gog", "mac": "M5 Pro", "note": "MGT DXMT is the alternative."},
+    {"backend": "mgt-dxmt", "result": "Tested"}
   ]
 }

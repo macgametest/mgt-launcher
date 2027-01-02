@@ -25,6 +25,7 @@
   ],
   "status": "tested",
   "note": "Use MGT Detroit. Before the first start MGT Launcher prepares the game's graphics once, without starting the game (about 25 minutes on an M5 Pro, longer on smaller Macs; about 4.5 GB next to the game). After that the game opens straight to its menu. Xcode with Apple's Metal Toolchain makes the result complete.",
+  "fix": "The game has a driver of its own, and its graphics are prepared before the first start, so it opens straight to its menu.",
   "checkedByDefault": false,
   "extraDrivers": [
     "kosmickrisp-detroit"
@@ -38,13 +39,7 @@
   "shortNote": "Use MGT Detroit; MGT Launcher prepares its graphics once (~25 min).",
   "offlineShaderBuild": "detroit",
   "testedResults": [
-    {
-      "backend": "kosmickrisp-detroit",
-      "result": "Tested"
-    },
-    {
-      "backend": "kosmickrisp",
-      "result": "Issues"
-    }
+    {"backend": "kosmickrisp-detroit", "result": "Tested", "store": "epic", "mac": "M5 Pro", "note": "Experimental. Its graphics are prepared once before the first start: about 25 minutes on an M5 Pro, longer on smaller Macs, and about 4.5 GB next to the game."},
+    {"backend": "kosmickrisp", "result": "Issues"}
   ]
 }

@@ -35,10 +35,8 @@
   ],
   "extras": [],
   "testedResults": [
-    {
-      "backend": "kiln",
-      "result": "Tested"
-    }
+    {"backend": "kiln", "result": "Tested", "store": "gog", "mac": "M5 Pro", "note": "Needs an M3 or later. On an M4 we saw flicker and picture faults."},
+    {"backend": "kiln", "result": "Tested", "store": "xbox", "mac": "M5 Pro"}
   ],
   "releaseGraphics": [
     "kiln"

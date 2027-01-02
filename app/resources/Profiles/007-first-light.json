@@ -20,6 +20,7 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit Direct3D 12, from the Xbox store, with DLSS, on D3DMetal. MGT DXMT works too, but is much slower.",
+  "fix": "The game signs in to Xbox without crashing at its start.",
   "shortNote": "Direct3D 12, with DLSS. MGT DXMT works too, but is much slower.",
   "checkedByDefault": false,
   "environment": [
@@ -34,5 +35,7 @@
   "windowsPC": "high-end-nvidia",
   "nvidiaDLSS": true,
   "translator": "crossarchitecture",
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "note": "MGT DXMT works too, but was much slower on our M5 Pro."}
+  ]
 }

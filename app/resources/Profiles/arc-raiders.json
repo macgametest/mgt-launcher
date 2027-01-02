@@ -26,6 +26,8 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit Direct3D 12, from the Xbox store, an online game with anti-cheat. This profile tells the game that this Mac is a PC (MGT_X64_PC); without that it is not known to start. The game's makers do not support this, and what it means for your account is not known: play at your own risk. If the game stays open after Exit, press Stop.",
+  "fix": "Against crashes while the game loads. It also tells the game that this Mac is a PC, which the game’s makers don’t support.",
+  "demanding": true,
   "shortNote": "Direct3D 12, anti-cheat. Tells the game this Mac is a PC: at your own risk.",
   "checkedByDefault": false,
   "antiCheat": true,
@@ -48,9 +50,6 @@
     }
   ],
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "note": "Experimental, and not tested for long online. Runs well, but an online shooter needs a high frame rate. Anti-cheat, see below. If it stays open after you exit, press Stop."}
   ]
 }

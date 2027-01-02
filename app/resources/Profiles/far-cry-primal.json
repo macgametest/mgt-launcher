@@ -26,5 +26,7 @@
   "note": "64-bit Direct3D 11, from Ubisoft Connect: install it there and start it from Ubisoft Connect's tab. On FEX, with the High-end AMD PC.",
   "shortNote": "Direct3D 11, through Ubisoft Connect.",
   "checkedByDefault": false,
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "mac": "M5 Pro, M4", "note": "Leave Hide Wine on."}
+  ]
 }

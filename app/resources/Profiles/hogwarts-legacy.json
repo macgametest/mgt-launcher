@@ -29,5 +29,7 @@
   "note": "64-bit Direct3D 12, on D3DMetal. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings.",
   "shortNote": "Direct3D 12, with DLSS.",
   "checkedByDefault": false,
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "store": "epic", "mac": "M5 Pro", "note": "On an M1 or M2, MGT DXMT may run better. We haven’t tested it there, so try both."}
+  ]
 }

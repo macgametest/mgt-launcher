@@ -27,12 +27,10 @@
   "saveHints": [],
   "status": "tested",
   "note": "The 2015 game, 64-bit, Direct3D 11 or 12, from the EA app: install it there and start it from the EA app's tab. With the High-end NVIDIA PC.",
+  "fix": "EA’s activation screen shows up, so you can activate the game.",
   "shortNote": "Direct3D 11 or 12, through the EA app.",
   "checkedByDefault": false,
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "mac": "M5 Pro", "note": "EA may ask you to sign in with your EA account when the game first starts, to activate it. After that, don’t change the game’s Windows PC setting, or you may have to activate it again."}
   ]
 }

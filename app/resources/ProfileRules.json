@@ -6,7 +6,7 @@
     "defaultDriver", "translator", "windowsPC", "windowsVersion", "machineName", "nvidiaDLSS", "launchArguments", "argPresets", "environment",
     "largeAddressAware", "cacheLocation", "gameShaderCache", "graphics", "releaseGraphics",
     "displayMode", "displayModeNote", "options", "minBuild", "betterWith",
-    "extras", "saveHints", "status", "note", "shortNote", "checkedByDefault", "antiCheat", "testedResults", "communitySummary", "added", "updated", "broken"
+    "extras", "saveHints", "status", "note", "shortNote", "checkedByDefault", "antiCheat", "testedResults", "communitySummary", "added", "updated", "broken", "demanding", "fix", "why"
   ],
   "variables": [
     "FEX_DISABLEL2CACHE", "FEX_GUESTTSCMHZ", "FEX_STRICTINPROCESSSPLITLOCKS", "FEX_X87REDUCEDPRECISION",

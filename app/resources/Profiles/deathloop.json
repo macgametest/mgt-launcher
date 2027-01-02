@@ -31,5 +31,7 @@
   ],
   "nvidiaDLSS": true,
   "translator": "crossarchitecture",
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "store": "epic", "mac": "M5 Pro", "note": "MGT DXMT works too."}
+  ]
 }

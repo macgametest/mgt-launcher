@@ -26,6 +26,8 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit Direct3D 12, from the Xbox store, with DLSS, on D3DMetal; MGT DXMT is the alternative. The first start takes long. \"Quit to desktop\" can end in a crash of the game after it saved and signed out; if its window stays, press Stop.",
+  "fix": "The game’s ground textures don’t stop it on D3DMetal, and there are fewer and shorter pauses in flight.",
+  "demanding": true,
   "shortNote": "Direct3D 12, with DLSS. MGT DXMT is the alternative.",
   "checkedByDefault": false,
   "environment": [
@@ -51,13 +53,7 @@
     }
   ],
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    },
-    {
-      "backend": "mgt-dxmt",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "note": "Experimental. The first start can take a few minutes. It can crash as it closes."},
+    {"backend": "mgt-dxmt", "result": "Tested"}
   ]
 }

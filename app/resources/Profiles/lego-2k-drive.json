@@ -25,7 +25,10 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit, with DirectX 12 (-dx12). It runs on FEX; on CrossArchitecture it stops at its main menu.",
+  "why": "FEX, because the game stops at its main menu on CrossArchitecture.",
   "shortNote": "DirectX 12. On FEX: CrossArchitecture stops at the main menu.",
   "checkedByDefault": false,
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "store": "epic", "mac": "M5 Pro"}
+  ]
 }

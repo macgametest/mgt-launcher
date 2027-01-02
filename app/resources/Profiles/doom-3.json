@@ -23,12 +23,10 @@
   "saveHints": [],
   "status": "tested",
   "note": "OpenGL, from the Xbox store, on WineMetalGL.",
+  "added": "2027-01-02",
   "shortNote": "OpenGL.",
   "checkedByDefault": false,
   "testedResults": [
-    {
-      "backend": "wined3d",
-      "result": "Tested"
-    }
+    {"backend": "wined3d", "result": "Tested", "store": "xbox", "mac": "M5 Pro"}
   ]
 }

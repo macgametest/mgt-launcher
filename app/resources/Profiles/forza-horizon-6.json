@@ -25,5 +25,7 @@
   "note": "64-bit Direct3D 12, from the Xbox store, with DLSS. The game prepares its shaders on its first start.",
   "shortNote": "Direct3D 12, with DLSS.",
   "checkedByDefault": false,
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "note": "It prepares its shaders at the first start."}
+  ]
 }

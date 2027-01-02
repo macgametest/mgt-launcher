@@ -28,7 +28,11 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit, from the Xbox store. It runs on FEX; on CrossArchitecture it crashed.",
+  "why": "FEX, because the game crashed on CrossArchitecture.",
+  "added": "2027-01-02",
   "shortNote": "On FEX: it crashed on CrossArchitecture.",
   "checkedByDefault": false,
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "store": "xbox", "mac": "M5 Pro"}
+  ]
 }

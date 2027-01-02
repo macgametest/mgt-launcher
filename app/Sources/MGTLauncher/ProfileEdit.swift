@@ -93,7 +93,7 @@ struct ProfileEdit {
             + (using.map { [$0] } ?? []) where !ids.contains(id) { ids.append(id) }
         let usualStatus = (base["status"] as? String).flatMap(ProfileStatus.init(rawValue:))
         drivers = ids.map { id in
-            let line = results.first { ($0["backend"] as? String).map(Self.record) == Self.record(id) }
+            let line = Self.line(results, with: id, store: game.source.store).map { results[$0] }
             let status = (line?["result"] as? String).flatMap { result in Self.statuses.first { $0.label == result } }
                 ?? (id == usual ? usualStatus.flatMap { Self.statuses.contains($0) ? $0 : nil } : nil) ?? .untested
             return Driver(id: id, offered: offered.contains(id), status: status, note: line?["note"] as? String ?? "")
@@ -144,6 +144,12 @@ struct ProfileEdit {
         case .moltenVK: return DefaultDriverRule.kiln.rawValue
         default: return id
         }
+    }
+
+    /// The result with these graphics: the one of this store's copy when there is one, else the first.
+    private static func line(_ results: [[String: Any]], with id: String, store: Store?) -> Int? {
+        let found = results.indices.filter { (results[$0]["backend"] as? String).map(record) == record(id) }
+        return found.first { store != nil && results[$0]["store"] as? String == store?.rawValue } ?? found.first
     }
 
     static func title(_ id: String) -> String {
@@ -322,7 +328,7 @@ struct ProfileEdit {
             let before = first.drivers.first { $0.id == driver.id }
             guard driver.status != (before?.status ?? .untested) || driver.note != (before?.note ?? "") else { continue }
             let backend = Self.record(driver.id), note = driver.note.trimmingCharacters(in: .whitespacesAndNewlines)
-            let index = results.firstIndex { ($0["backend"] as? String).map(Self.record) == backend }
+            let index = Self.line(results, with: driver.id, store: game.source.store)
             var line = index.map { results[$0] } ?? ["backend": backend]
             if driver.status != (before?.status ?? .untested) || line["result"] == nil {
                 line["result"] = driver.status.label
@@ -418,7 +424,7 @@ struct ProfileEdit {
         "translator": "Translator", "windowsPC": "PC", "windowsVersion": "Windows version", "machineName": "Machine name", "nvidiaDLSS": "DLSS",
         "largeAddressAware": "Allow 4 GB", "note": "Note", "shortNote": "Short note", "clearPrograms": "Programs only this game has",
         "exeNames": "Programs", "mainProgram": "Program", "folderNames": "Folder names", "projectNames": "Project name", "stores": "Store numbers",
-        "launcherGames": "Launchers", "minBuild": "Needs build", "added": "First tested", "broken": "Broken",
+        "launcherGames": "Launchers", "minBuild": "Needs build", "added": "First tested", "broken": "Broken", "demanding": "Demanding", "fix": "What it repairs", "why": "Why this translator",
     ]
 
     /// Every difference between two records in plain words. (The day of the change is not one.)
@@ -431,7 +437,7 @@ struct ProfileEdit {
             else if let before { out.append(Change(kind: .removed, text: before.isEmpty ? title : "\(title): \(before)")) }
         }
         let order = ["name", "broken", "status", "defaultDriver", "displayMode"]
-        let listed: Set<String> = ["environment", "testedResults", "options", "updated", "id", "order"]
+        let listed: Set<String> = ["environment", "testedResults", "options", "updated", "id", "order", "checkedByDefault"]
         let keys = Set(old.keys).union(new.keys).subtracting(listed)
         for key in order.filter(keys.contains) + keys.subtracting(order).sorted() { compare(titles[key] ?? key, text(key, old[key]), text(key, new[key])) }
         // Lists, line by line.
@@ -445,8 +451,10 @@ struct ProfileEdit {
             let values = ProfileDrafts.optionFields.compactMap { field in text(field, option[field]).map { "\((titles[field] ?? field).lowercased()) \($0)" } }
             return values.isEmpty ? "the profile's settings" : values.joined(separator: ", ")
         }
-        each("testedResults", { "Result with \(Self.title($0["backend"] as? String ?? ""))" }) { line in
-            [line["result"], line["store"].flatMap { ($0 as? String).flatMap(Store.init(rawValue:))?.short }, line["date"], line["mac"], line["note"]]
+        each("testedResults", { line in
+            "Result with \(Self.title(line["backend"] as? String ?? ""))" + ((line["store"] as? String).flatMap(Store.init(rawValue:)).map { ", \($0.short) copy" } ?? "")
+        }) { line in
+            [line["result"], line["date"], line["mac"], line["note"]]
                 .compactMap { $0 as? String }.joined(separator: ", ")
         }
         each("environment", { entry in

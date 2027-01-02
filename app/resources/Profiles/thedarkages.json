@@ -24,6 +24,7 @@
   ],
   "status": "tested",
   "note": "Runs directly from Vulkan to Metal on MGT Kiln, with ray tracing (the game does not start without it) and DLSS. Keep Variable Rate Shading off in the game's video settings: with it on, dark areas show a grid of dots.",
+  "demanding": true,
   "shortNote": "MGT Kiln, with DLSS. Keep Variable Rate Shading off.",
   "checkedByDefault": false,
   "argPresets": [
@@ -34,10 +35,7 @@
   ],
   "extras": [],
   "testedResults": [
-    {
-      "backend": "kiln",
-      "result": "Tested"
-    }
+    {"backend": "kiln", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "note": "Needs an M3 or later. Turn Variable Rate Shading off in the game, or dark areas show a grid of dots. The Battle.net version should run too; use Analyze to set it up."}
   ],
   "releaseGraphics": [
     "kiln"

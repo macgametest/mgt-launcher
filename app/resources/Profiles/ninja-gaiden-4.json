@@ -20,6 +20,7 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit Direct3D 12, from the Xbox store, with DLSS.",
+  "fix": "The game gets past its start to the menu, and its cutscenes play.",
   "shortNote": "Direct3D 12, with DLSS.",
   "checkedByDefault": false,
   "environment": [
@@ -40,5 +41,7 @@
   "windowsPC": "high-end-nvidia",
   "nvidiaDLSS": true,
   "translator": "crossarchitecture",
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "note": "We played past the intro."}
+  ]
 }

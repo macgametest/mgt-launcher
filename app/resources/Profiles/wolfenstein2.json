@@ -37,10 +37,7 @@
   ],
   "extras": [],
   "testedResults": [
-    {
-      "backend": "kiln",
-      "result": "Tested"
-    }
+    {"backend": "kiln", "result": "Tested", "store": "gog", "mac": "M5 Pro"}
   ],
   "releaseGraphics": [
     "kiln"

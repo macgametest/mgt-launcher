@@ -32,12 +32,10 @@
   "saveHints": [],
   "status": "tested",
   "note": "The remake, 64-bit Direct3D 12, on D3DMetal. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings. At the first start it prepares its shaders.",
+  "added": "2027-01-02",
   "shortNote": "The remake. Direct3D 12, with DLSS.",
   "checkedByDefault": false,
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "store": "gog", "mac": "M5 Pro", "note": "The remake."}
   ]
 }

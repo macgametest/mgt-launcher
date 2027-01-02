@@ -338,9 +338,9 @@ enum ProfileDay {
 
     static var today: String { formatter().string(from: Date()) }
 
-    /// "2 Jan 2027"; what can't be read as a day stays as it is.
+    /// "2 Jan 2027"; what can't be read as a day stays as it is. (A time may follow the day.)
     static func text(_ day: String) -> String {
-        guard let date = formatter().date(from: day) else { return day }
+        guard let date = formatter().date(from: String(day.prefix(10))) else { return day }
         let shown = formatter()
         shown.dateFormat = "d MMM yyyy"
         return shown.string(from: date)

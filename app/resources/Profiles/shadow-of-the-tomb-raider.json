@@ -32,5 +32,7 @@
   "note": "64-bit Direct3D 12 (Direct3D 11 can be chosen in its options), on D3DMetal. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings.",
   "shortNote": "Direct3D 12, with DLSS.",
   "checkedByDefault": false,
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "store": "epic", "mac": "M5 Pro"}
+  ]
 }

@@ -38,9 +38,6 @@
   "shortNote": "MGT Kiln, with DLSS. Stays on a notice? Start it once without internet.",
   "checkedByDefault": false,
   "testedResults": [
-    {
-      "backend": "kiln",
-      "result": "Tested"
-    }
+    {"backend": "kiln", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "note": "Experimental. Online matches work, but few people are playing. If the game stays on a notice at its first start, start it once without internet."}
   ]
 }

@@ -25,6 +25,7 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit Direct3D 11, on MGT DXMT, with DLSS. The game's DLSS and FSR go through Direct3D 12; MGT DXMT shares textures between the two, D3DMetal doesn't. D3DMetal works too, without DLSS and FSR: a small layer of ours (MGT_DLL_LAYERS) leaves the bridge out there, or the game's current version would end at its start. No file of the game is changed.",
+  "fix": "Only needed if you choose D3DMetal: the game would close at its start there.",
   "shortNote": "MGT DXMT, with DLSS. D3DMetal works too, without DLSS and FSR.",
   "checkedByDefault": false,
   "environment": [
@@ -34,9 +35,6 @@
     }
   ],
   "testedResults": [
-    {
-      "backend": "mgt-dxmt",
-      "result": "Tested"
-    }
+    {"backend": "mgt-dxmt", "result": "Tested", "store": "gog", "mac": "M5 Pro", "note": "D3DMetal works too, without DLSS and FSR."}
   ]
 }

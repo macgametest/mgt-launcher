@@ -25,6 +25,7 @@
   "status": "tested",
   "checkedByDefault": false,
   "note": "64-bit Direct3D 12, from Ubisoft Connect: install it there and start it from Ubisoft Connect's tab. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings. MGT_NO_HOME=1 answers the game's constant search for a Steam Deck at once; without it the game stutters. Leave it on. In full screen on D3DMetal, the game's window comes back after Cmd-Tab with a small layer of ours (MGT_DLL_LAYERS).",
+  "fix": "Much less stutter. The game keeps checking whether it runs on a Steam Deck, and on a Mac each check took too long; now it gets its answer at once. In full screen, the game’s window also comes back after Command-Tab.",
   "shortNote": "Direct3D 12, with DLSS, through Ubisoft Connect.",
   "environment": [
     {
@@ -36,5 +37,7 @@
       "value": "dxgi.dll=keep-visible"
     }
   ],
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "mac": "M5 Pro"}
+  ]
 }

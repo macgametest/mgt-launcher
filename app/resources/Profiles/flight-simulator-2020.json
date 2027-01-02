@@ -25,6 +25,8 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit Direct3D 12, from the Xbox store, with DLSS, on D3DMetal; MGT DXMT is the alternative.",
+  "fix": "Fewer and shorter pauses in flight, and D3DMetal draws parts of the picture that it would leave out.",
+  "demanding": true,
   "shortNote": "Direct3D 12, with DLSS. MGT DXMT is the alternative.",
   "checkedByDefault": false,
   "environment": [
@@ -46,13 +48,7 @@
     }
   ],
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    },
-    {
-      "backend": "mgt-dxmt",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "note": "Experimental. At its first start the game downloads about 170 GB more in its own launcher."},
+    {"backend": "mgt-dxmt", "result": "Tested"}
   ]
 }

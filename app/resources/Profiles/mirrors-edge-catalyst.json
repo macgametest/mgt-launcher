@@ -24,7 +24,10 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit Direct3D 11, from the EA app: install it there and start it from the EA app's tab. On FEX, with the High-end NVIDIA PC; on CrossArchitecture, or with the High-end AMD PC, it does not start. After a change of the Windows PC the game asks for your EA sign-in again.",
+  "why": "FEX, because the game doesn’t start on CrossArchitecture. It didn’t start with an AMD card either.",
   "shortNote": "Direct3D 11, through the EA app. On FEX only.",
   "checkedByDefault": false,
-  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "d3dmetal", "result": "Tested", "mac": "M5 Pro", "note": "EA may ask you to sign in with your EA account when the game first starts, to activate it. After that, don’t change the game’s Windows PC setting, or you may have to activate it again."}
+  ]
 }

@@ -22,6 +22,7 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit Direct3D 11, with DLSS, on D3DMetal; MGT DXMT is the alternative. MGT_DLL_LAYERS is against light specks on the characters, on MGT DXMT and D3DMetal.",
+  "fix": "Fewer light specks on the characters. The game draws them in two steps that don’t match exactly here, which left tiny gaps.",
   "shortNote": "Direct3D 11, with DLSS. MGT DXMT is the alternative.",
   "checkedByDefault": false,
   "environment": [
@@ -34,9 +35,6 @@
     "God of War"
   ],
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "store": "gog", "mac": "M5 Pro", "note": "MGT DXMT is the alternative."}
   ]
 }

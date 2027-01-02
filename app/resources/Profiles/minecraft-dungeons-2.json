@@ -29,9 +29,6 @@
   "shortNote": "Direct3D 12. The game has no DLSS.",
   "checkedByDefault": false,
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "store": "xbox", "mac": "M5 Pro"}
   ]
 }

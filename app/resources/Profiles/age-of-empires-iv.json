@@ -26,6 +26,10 @@
   "saveHints": [],
   "status": "tested",
   "note": "64-bit Direct3D 12, from the Xbox store, with DLSS. Tested on an M5 Pro: a steady 60 frames a second at 1440p on High in smaller battles; with eight players, choose Medium as Image Quality. In large matches the picture can stop for a moment about every two minutes. Leave the translator on FEX: on CrossArchitecture this happens every half a minute. A small layer of ours (MGT_DLL_LAYERS) tells the game the NVIDIA card's own number of cores; without it the game takes the Mac for a very weak PC and chooses its lowest settings.",
+  "minBuild": 1027,
+  "why": "FEX, because the picture stops for a moment more often on CrossArchitecture.",
+  "fix": "The game is told the graphics card’s own number of cores. Without it, it takes the Mac for a very weak PC and picks its lowest settings.",
+  "added": "2027-01-02 14:38",
   "shortNote": "Direct3D 12, with DLSS, on FEX. Choose Medium for matches with many players.",
   "checkedByDefault": false,
   "environment": [
@@ -35,9 +39,6 @@
     }
   ],
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "date": "2027-01-02", "note": "In large matches the picture can stop for a moment about every two minutes. With eight players, choose Medium as Image Quality."}
   ]
 }

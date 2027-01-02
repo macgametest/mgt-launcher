@@ -25,6 +25,7 @@
     "Documents/My Games/Amnesia The Bunker"
   ],
   "note": "OpenGL game; runs on WineMetalGL only. Needs the whole OpenGL extension list (WINEMETALGL_EXTENSIONS_LENGTH=0): WineMetalGL shortens it for this engine's old-style context and hides multi-bind, and the game then crashes after the main menu loads. Not needed once WineMetalGL keeps those extensions in the short list. If the first start opens larger than the screen, set the resolution in the game's options (seen with a display tool's HiDPI mode on).",
+  "fix": "The game doesn’t crash after its main menu loads.",
   "folderNames": [
     "AmnesiaTheBunker5Prcn"
   ],
@@ -37,10 +38,7 @@
   ],
   "shortNote": "OpenGL; WineMetalGL only. Needs the whole OpenGL extension list.",
   "testedResults": [
-    {
-      "backend": "wined3d",
-      "result": "Tested"
-    }
+    {"backend": "wined3d", "result": "Tested", "store": "epic", "mac": "M5 Pro"}
   ],
   "settingsFile": {
     "path": "Documents/My Games/Amnesia The Bunker/Main/Default_user_settings.cfg",

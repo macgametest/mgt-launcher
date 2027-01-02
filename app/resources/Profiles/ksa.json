@@ -19,6 +19,7 @@
  ],
  "status": "tested",
  "note": "Install and update it with File › Install Kitten Space Agency…: the game gets a Wine setup of its own and is drawn by MGT Orbit, our driver made for this game, with a few shader fixes (originals kept). Its settings are in the game: Settings › MGT Orbit (Graphics, Ray Tracing, MetalFX, Frame Generation); most take effect at once with Apply, Ray Tracing and parts of Graphics when the game starts again. Now and then it closes while the game loads; start it again.",
+ "fix": "The game has a driver of its own, with a few repaired shaders. The originals are kept.",
  "shortNote": "Install and update with File › Install Kitten Space Agency…",
  "checkedByDefault": false,
  "extraDrivers": [
@@ -115,5 +116,7 @@
   ]
  },
  "releaseGraphicsInDebug": true,
- "testedResults": [{"backend": "mgt-orbit", "result": "Tested"}]
+ "testedResults": [
+    {"backend": "mgt-orbit", "result": "Tested", "mac": "M5 Pro", "note": "File › Install Kitten Space Agency… gives it a Wine setup of its own. The game is still being made, so a new version can need a new version of ours."}
+  ]
 }

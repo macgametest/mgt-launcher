@@ -25,6 +25,7 @@
   ],
   "status": "tested",
   "note": "32-bit Direct3D 9. Uses MTLd3D. The game crashes by itself each time it quits (its loading screen's thread uses a screen that is already gone); MGT_DONOTRUN keeps Wine's crash window away, so it just closes. A crash while playing shows no window either. The GOG launcher (settings) is the second exe; the profile starts the game itself.",
+  "fix": "No crash window when you quit.",
   "checkedByDefault": false,
   "extras": [],
   "environment": [
@@ -37,5 +38,7 @@
     "Fallout New Vegas",
     "Fallout New Vegas Ultimate Edition"
   ],
-  "testedResults": [{"backend": "mtld3d", "result": "Tested"}]
+  "testedResults": [
+    {"backend": "mtld3d", "result": "Tested", "store": "gog", "mac": "M5 Pro", "note": "The game crashes as it closes, after you quit. MGT Launcher keeps the crash window away."}
+  ]
 }

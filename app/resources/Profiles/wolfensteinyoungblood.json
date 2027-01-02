@@ -34,10 +34,7 @@
   ],
   "extras": [],
   "testedResults": [
-    {
-      "backend": "kiln",
-      "result": "Tested"
-    }
+    {"backend": "kiln", "result": "Tested", "store": "xbox", "mac": "M5 Pro", "note": "Ray tracing needs an M3 or later. Online features aren’t available."}
   ],
   "releaseGraphics": [
     "kiln"

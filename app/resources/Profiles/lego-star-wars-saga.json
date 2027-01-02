@@ -27,12 +27,10 @@
   "saveHints": [],
   "status": "tested",
   "note": "32-bit Direct3D 9, on MTLd3D. Allow 4 GB of memory is on.",
+  "added": "2027-01-02",
   "shortNote": "Direct3D 9.",
   "checkedByDefault": false,
   "testedResults": [
-    {
-      "backend": "mtld3d",
-      "result": "Tested"
-    }
+    {"backend": "mtld3d", "result": "Tested", "store": "gog", "mac": "M5 Pro"}
   ]
 }

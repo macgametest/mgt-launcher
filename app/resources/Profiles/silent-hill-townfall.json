@@ -30,9 +30,6 @@
   "shortNote": "Direct3D 12, with DLSS.",
   "checkedByDefault": false,
   "testedResults": [
-    {
-      "backend": "d3dmetal",
-      "result": "Tested"
-    }
+    {"backend": "d3dmetal", "result": "Tested", "store": "gog", "mac": "M4"}
   ]
 }

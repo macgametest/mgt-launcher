@@ -49,9 +49,6 @@
     "license": "MIT, (c) 2026 Arecsu"
   },
   "testedResults": [
-    {
-      "backend": "mtld3d",
-      "result": "Tested"
-    }
+    {"backend": "mtld3d", "result": "Tested", "store": "gog", "mac": "M5 Pro", "note": "Set anti-aliasing to 2x or off; 8x costs about a fifth of the frame rate."}
   ]
 }

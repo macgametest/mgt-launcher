@@ -65,10 +65,10 @@ struct ProfileRow: View {
 
     /// "Tested on the GOG copy; yours is from Epic": the settings are the game's, the result is another copy's.
     private func otherStore(_ profile: BundledProfile) -> String? {
-        guard let own = game.source.store, profile.broken(for: own) == nil,
-              let result = profile.testedResults?.first(where: { $0.backend == game.resolvedDriver.rawValue }),
-              let tested = profile.testedStore(result), tested != own, profile.store(own) == nil else { return nil }
-        return "Tested on the \(tested.short) copy; yours is from \(own.short)."
+        guard let own = game.source.store, profile.broken(for: own) == nil, profile.store(own) == nil else { return nil }
+        let tested = (profile.testedResults ?? []).filter { $0.backend == game.resolvedDriver.rawValue }.compactMap(profile.testedStore)
+        guard let first = tested.first, !tested.contains(own) else { return nil }
+        return "Tested on the \(first.short) copy; yours is from \(own.short)."
     }
 
     private var mark: String? {
