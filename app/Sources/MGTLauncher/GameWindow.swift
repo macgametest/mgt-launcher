@@ -161,7 +161,7 @@ struct GameWindow: View {
                 VStack(alignment: .leading, spacing: 16) {
                     nameRow
                     if draft.exeURL != nil || draft.startsThrough != nil || profile != nil, !StoreLaunchers.isLauncher(draft) {
-                        ProfileRow(game: $draft, adding: adding != nil).padding(.leading, 6)
+                        ProfileRow(game: $draft, adding: adding != nil, found: adding?.found).padding(.leading, 6)
                     }
                     Divider()
                     graphicsSection
@@ -235,7 +235,7 @@ struct GameWindow: View {
             Toggle("DLSS", isOn: Binding(get: { draft.nvidiaDLSS }, set: { draft.nvidiaDLSS = $0; adding?.dlssChosen = true }))
                 .toggleStyle(.checkbox).foregroundStyle(Theme.text)
                 .disabled(!draft.nvidiaDLSS && dlssBlocker != nil)
-                .help(Self.dlssHelp + (adding == nil ? "" : " Left alone, it is turned on for a new game whose files have DLSS."))
+                .help(Self.dlssHelp + (adding == nil ? "" : " Left alone, it is on for a new game whose files have DLSS."))
                 .fixedSize()
         }
         Spacer(minLength: 8)
@@ -308,13 +308,9 @@ struct GameWindow: View {
             VStack(alignment: .leading, spacing: 3) {
                 if let pick, !pick.mayNotRun { Hint(pick.reason) }
                 if let line = Translator.explanation(draft) { Hint(line) }
+                if adding?.dlssFound == true, draft.nvidiaDLSS { Hint("DLSS is on: the game's files have it.") }
             }
             .padding(.leading, 6)
-        }
-        // A launcher's game without a profile.
-        if adding == nil, draft.startsThrough != nil, profile == nil, library.profileToOffer(draft) == nil,
-           let found = GameNotes.shared.summary(for: draft) {
-            Hint("No profile for this game yet. Found: \(found). Analyze… (in Advanced) can suggest more.").padding(.leading, 6)
         }
         if let warning = draft.graphicsWarning(draft.driver) { Hint(warning, warning: true) }
         if let card = dlssBlocker { Hint(dlssText(card), warning: draft.nvidiaDLSS) }
@@ -641,7 +637,7 @@ struct GameWindow: View {
             if AppUpdate.isDebug, adding == nil {
                 Button { savingProfile = true } label: { Label("Save as Profile…", systemImage: "square.and.arrow.down") }
                     .buttonStyle(QuietButtonStyle(fullWidth: true))
-                    .help("Debug: save this window's settings for the selected graphics (\(drivers.title(for: draft.resolvedDriver))) as a profile on this Mac, with a result and notes")
+                    .help("Debug: make this game's settings a profile on this Mac, new or changed, with its graphics, variables, results and notes")
                     .sheet(isPresented: $savingProfile) {
                         SaveProfileSheet(game: draft, profile: profile, onSaved: loadDraftResults).quietFocus()
                     }
@@ -1141,7 +1137,7 @@ extension GameWindow {
     /// Debug builds: MGT_SNAPSHOT_SAVE_PROFILE=1 opens Save as Profile's sheet, for snapshots.
     static var snapshotSaveProfile: Bool {
         #if DEBUG
-        ProcessInfo.processInfo.environment["MGT_SNAPSHOT_SAVE_PROFILE"] == "1"
+        ProcessInfo.processInfo.environment["MGT_SNAPSHOT_SAVE_PROFILE"] != nil
         #else
         false
         #endif

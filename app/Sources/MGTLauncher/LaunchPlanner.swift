@@ -273,6 +273,7 @@ enum LaunchPlanner {
         let folder = game.exeURL?.deletingLastPathComponent().path ?? ""
         return (profile.environment ?? []).compactMap { variable in
             if let when = variable.whenDriver, when != driver.profileRuleName { return nil }
+            if let store = variable.whenStore, store != game.source.store?.rawValue { return nil }
             if game.optionalPartsOff, profile.optionalParts?.variables.contains(variable.name) == true { return nil }
             if game.profileVariablesOff.contains(variable.name) { return nil }
             if let version = variable.whenGameVersion, GameInstaller.installedVersion(of: game) != version { return nil }
@@ -290,7 +291,7 @@ enum LaunchPlanner {
                 if create { try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true) }
                 value = value.replacingOccurrences(of: "{setupCache}", with: cache.path)
             }
-            return ProfileVariable(name: variable.name, value: value, whenDriver: variable.whenDriver)
+            return ProfileVariable(name: variable.name, value: value, whenDriver: variable.whenDriver, whenStore: variable.whenStore)
         }
     }
 }

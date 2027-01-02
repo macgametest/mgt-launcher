@@ -131,19 +131,26 @@ final class GameLibrary: ObservableObject {
 
     /// A title as matching compares it: letters and digits only (case, punctuation, ™ and ® ignored), without a
     /// trailing platform tag a store adds ("Wolfenstein: Youngblood (PC)" → "wolfensteinyoungblood").
-    static func titleKey(_ title: String) -> String {
+    static func titleKey(_ title: String) -> String { Stores.key(titleWithoutTag(title)) }
+
+    private static func titleWithoutTag(_ title: String) -> String {
         var text = title
         let tag = #"\s*[\(\[](pc|windows|windows 10|windows edition|win|microsoft store|xbox|xbox pc|game pass|gog|epic|steam)[\)\]]\s*$"#
         while let range = text.range(of: tag, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(range) }
-        return Stores.key(text)
+        return text
     }
 
     /// The bundled profile sold under this title (its name or one of its `titles`).
     func bundledProfile(titled title: String) -> BundledProfile? {
-        let key = Self.titleKey(title)
-        guard !key.isEmpty else { return nil }
-        return bundled.first { profile in ([profile.name] + (profile.titles ?? [])).contains { Self.titleKey($0) == key } }
+        ProfileMatcher.match(.init(title: Self.titleKey(title), edition: Self.editionKey(title), storeTitle: true), in: matchEntries)
+            .sureID.flatMap(bundledProfile(id:))
     }
+
+    /// The mark of a game that no longer works, for this game's copy.
+    func brokenMark(_ game: Game) -> BrokenMark? { profile(for: game)?.broken(for: game.source.store) }
+
+    /// A title as titleKey compares it, without the words of an edition.
+    static func editionKey(_ title: String) -> String { titleKey(ProfileMatcher.editionTitle(titleWithoutTag(title))) }
 
     /// The bundled profile that lists this store id (the extra layer).
     func bundledProfile(store: Store, id: String) -> BundledProfile? {
@@ -157,6 +164,7 @@ final class GameLibrary: ObservableObject {
         if let title, let profile = bundledProfile(titled: title) { return profile }
         guard let exe else { return nil }
         var question = ProfileMatcher.Question(title: title.map(Self.titleKey), program: exe, folders: Self.folderKeys(exe))
+        question.edition = title.map(Self.editionKey)
         if let store, let storeID { question.stores[store.rawValue] = storeID }
         return ProfileMatcher.match(question, in: matchEntries).sureID.flatMap(bundledProfile(id:))
     }
@@ -168,12 +176,16 @@ final class GameLibrary: ObservableObject {
         for ref in profile.stores {
             stores[ref.store.rawValue, default: []].formUnion([ref.id, ref.catalogId].compactMap { $0 })
         }
+        let shared = Set((profile.sharedTitles ?? []).map(titleKey))
+        let titles = ([profile.name] + (profile.titles ?? [])).filter { !shared.contains(titleKey($0)) }
         return ProfileMatcher.Entry(id: profile.id,
-                                    titles: Set(([profile.name] + (profile.titles ?? [])).map(titleKey).filter { !$0.isEmpty }),
+                                    titles: Set(titles.map(titleKey).filter { !$0.isEmpty }),
                                     folders: Set((profile.folderNames ?? []).map { Stores.key($0) }),
                                     programs: profile.matchingPrograms, stores: stores,
                                     launcherGames: Set(profile.launcherGames ?? []),
-                                    mainProgram: profile.mainProgram, clear: Set((profile.clearPrograms ?? []).map { $0.lowercased() }))
+                                    mainProgram: profile.mainProgram, clear: Set((profile.clearPrograms ?? []).map { $0.lowercased() }),
+                                    editions: Set(titles.map(editionKey).filter { !$0.isEmpty }), shared: shared,
+                                    projects: Set((profile.projectNames ?? []).map { Stores.key($0) }))
     }
 
     /// The programs GameAnalyzer looks for near another one. A store launcher is no game.
@@ -186,9 +198,14 @@ final class GameLibrary: ObservableObject {
     }
 
     /// The profile a game fits, by its ids, title and program. `near`: GameFacts.profiles. Nothing is changed.
-    /// `stores`: ids read from the game's files (GameFolderLook.storeIDs).
-    func match(_ game: Game, near: [String] = [], stores: [String: String] = [:]) -> ProfileMatcher.Answer {
+    /// `stores`, `project`: read from the game's files (GameFolderLook.storeIDs, .projectName).
+    func match(_ game: Game, near: [String] = [], stores: [String: String] = [:], project: String? = nil) -> ProfileMatcher.Answer {
         var question = ProfileMatcher.Question(title: Self.titleKey(game.name), near: near)
+        question.edition = Self.editionKey(game.name)
+        // A copy from a store has the title the store gives it.
+        question.storeTitle = Store.allCases.contains { game.storeID($0) != nil }
+        question.project = project.map { Stores.key($0) }
+        question.isTrial = ProfileMatcher.isTrialTitle(game.name)
         for store in Store.allCases { question.stores[store.rawValue] = game.storeID(store) ?? stores[store.rawValue] }
         if let launcher = game.startsThrough, let id = game.launcherGameID {
             question.launcherGame = "\(profile(for: self.game(launcher) ?? Game())?.id ?? launcher)/\(id)"
@@ -204,15 +221,16 @@ final class GameLibrary: ObservableObject {
     /// The same, and when the program alone doesn't say it, looks for a profile's game near it (an added launcher's
     /// game). At most 2 seconds; without an answer in that time there is no match from the files.
     func findMatch(_ game: Game) async -> ProfileMatcher.Answer {
-        var stores: [String: String] = [:]
-        if let exe = game.exeURL, case .done(let ids) = await GameAnalyzer.timed(exe, seconds: 2, { _ in GameFolderLook.storeIDs(near: exe) }) { stores = ids }
-        let answer = match(game, stores: stores)
+        var stores: [String: String] = [:], project: String?
+        if let exe = game.exeURL, case .done(let read) = await GameAnalyzer.timed(exe, seconds: 2, { _ in
+            (ids: GameFolderLook.storeIDs(near: exe), project: GameFolderLook.projectName(near: exe)) }) { (stores, project) = read }
+        let answer = match(game, stores: stores, project: project)
         if answer.sureID != nil { return answer }
         var lookup = GameLookup.make(for: game, parts: .profilesOnly)
         guard lookup.program != nil else { return answer }
         lookup.limits = GameLookup.Limits(seconds: 2, depth: 4, programDepth: 4, entries: 5000)
         let facts = await GameAnalyzer.look(lookup)
-        return facts.profiles.isEmpty ? answer : match(game, near: facts.profiles, stores: stores)
+        return facts.profiles.isEmpty ? answer : match(game, near: facts.profiles, stores: stores, project: project)
     }
 
     /// The profile a store launcher's game surely fits: by the launcher's id for it, else by its title and its program
@@ -220,7 +238,7 @@ final class GameLibrary: ObservableObject {
     func launcherGameProfile(_ game: Game, program: URL? = nil) -> BundledProfile? {
         var id = match(game).sureID
         if id == nil, let program {
-            id = ProfileMatcher.match(.init(title: Self.titleKey(game.name), program: program, folders: Self.folderKeys(program)), in: matchEntries).sureID
+            id = ProfileMatcher.match(.init(title: Self.titleKey(game.name), program: program, folders: Self.folderKeys(program), edition: Self.editionKey(game.name)), in: matchEntries).sureID
         }
         return id.flatMap(bundledProfile(id:)).flatMap { $0.installer == nil ? $0 : nil }
     }
@@ -292,6 +310,13 @@ final class GameLibrary: ObservableObject {
         guard profile(for: game) == nil, game.notLinked != true, !StoreLaunchers.isLauncher(game) else { return nil }
         if game.startsThrough != nil { return launcherGameProfile(game) }
         return match(game).sureID.flatMap(bundledProfile(id:)).flatMap { $0.installer == nil ? $0 : nil }
+    }
+
+    /// One that may fit, for a game that has none: the user is asked (a title two games have, a program's name alone).
+    func profileToAsk(_ game: Game) -> BundledProfile? {
+        guard profile(for: game) == nil, game.notLinked != true, game.startsThrough == nil, !StoreLaunchers.isLauncher(game),
+              case .offered(let id) = match(game), let known = bundledProfile(id: id), known.installer == nil, !known.needsAppParts else { return nil }
+        return known
     }
 
     /// A linked game follows its profile. Linked by an earlier build: from now on. Returns what changed in the settings

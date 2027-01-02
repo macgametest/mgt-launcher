@@ -1,12 +1,12 @@
 {
   "about": "What a profile that comes from outside the app (a pack, ProfileStore) may hold. Read by the app and by app/scripts/profiles.py. Nothing here may start or load a program.",
   "fields": [
-    "id", "name", "order", "titles", "searchNames", "stores", "launcherGames", "folderNames",
+    "id", "name", "order", "titles", "sharedTitles", "projectNames", "searchNames", "stores", "launcherGames", "folderNames",
     "mainProgram", "exeNames", "programs", "clearPrograms",
     "defaultDriver", "translator", "windowsPC", "windowsVersion", "machineName", "nvidiaDLSS", "launchArguments", "argPresets", "environment",
     "largeAddressAware", "cacheLocation", "gameShaderCache", "graphics", "releaseGraphics",
     "displayMode", "displayModeNote", "options", "minBuild", "betterWith",
-    "extras", "saveHints", "status", "note", "shortNote", "checkedByDefault", "antiCheat", "testedResults", "communitySummary", "updated"
+    "extras", "saveHints", "status", "note", "shortNote", "checkedByDefault", "antiCheat", "testedResults", "communitySummary", "added", "updated", "broken"
   ],
   "variables": [
     "FEX_DISABLEL2CACHE", "FEX_GUESTTSCMHZ", "FEX_STRICTINPROCESSSPLITLOCKS", "FEX_X87REDUCEDPRECISION",

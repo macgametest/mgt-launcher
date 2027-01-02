@@ -2,6 +2,7 @@ import Foundation
 
 /// What GameAnalyzer found for a store launcher's game: one that its launcher starts by a link (its tile's program is the
 /// launcher's, never the game's), or one without a profile. Graphics, 4 GB and DLSS go by it, and its window says it.
+/// Any other new game without a profile gets one too, for its window only (`summary`).
 struct GameNote: Codable, Equatable, Sendable {
     var facts: GameFacts
     /// PCGamingWiki's page by the game's title, only when its files don't say what it draws with.
@@ -70,34 +71,50 @@ final class GameNotes {
         game.startsThrough != nil && GameLibrary.shared.profile(for: game) == nil
     }
 
-    private static func needsLook(_ game: Game) -> Bool {
+    /// A new game without a profile that was not looked at yet: added, imported or installed, and never played.
+    private func isNewWithoutProfile(_ game: Game) -> Bool {
+        notes[game.id] == nil && game.lastPlayed == nil && game.startsThrough == nil && !game.exePath.isEmpty
+            && !StoreLaunchers.isLauncher(game) && GameLibrary.shared.profile(for: game) == nil
+    }
+
+    private func needsLook(_ game: Game) -> Bool {
+        isNewWithoutProfile(game) || Self.isOpen(game)
+    }
+
+    private static func isOpen(_ game: Game) -> Bool {
         (game.startsByLauncherLink && game.launcherGameFolder?.isEmpty == false) || game.dlssDefaultOpen
             || (isLaunchersWithoutProfile(game) && StoreLaunchers.recordedFolder(of: game) != nil)
     }
 
-    /// "32-bit, Direct3D 11, with DLSS files": for the window of a launcher's game without a profile.
+    /// "32-bit, Direct3D 11, with DLSS files": for the window of a game without a profile.
     func summary(for game: Game) -> String? {
-        guard let note = noteWithoutProfile(for: game) else { return nil }
-        let parts = [note.is64Bit.map { $0 ? "64-bit" : "32-bit" }, note.apis.isEmpty ? nil : note.apis.map(\.rawValue).joined(separator: " and "),
+        guard GameLibrary.shared.profile(for: game) == nil, let note = notes[game.id] else { return nil }
+        return Self.summary(note)
+    }
+
+    static func summary(_ note: GameNote) -> String? {
+        // DLSS's own file is 64-bit only, and so is a game that loads it (an Xbox game's program can't be read).
+        let is64Bit = note.is64Bit ?? (note.facts.dlss == .found ? true : nil)
+        let parts = [is64Bit.map { $0 ? "64-bit" : "32-bit" }, note.apis.isEmpty ? nil : note.apis.map(\.rawValue).joined(separator: " and "),
                      note.facts.dlss == .found ? "with DLSS files" : nil].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 
     /// Looks at the game's files soon, when something depends on them.
     func check(_ game: Game) {
-        guard Self.needsLook(game), !waiting.contains(game.id) else { return }
+        guard needsLook(game), !waiting.contains(game.id) else { return }
         waiting.append(game.id)
         workOn()
     }
 
     /// The game's window opened: a tile without a note gets one, and an open default is decided.
     func checkIfMissing(_ game: Game) {
-        if game.dlssDefaultOpen || (notes[game.id] == nil && Self.needsLook(game)) { check(game) }
+        if game.dlssDefaultOpen || (notes[game.id] == nil && needsLook(game)) { check(game) }
     }
 
     /// New games whose files were not complete before (an install or download that is done now).
     func checkOpenDefaults() {
-        for game in GameLibrary.shared.customProfiles where game.dlssDefaultOpen { check(game) }
+        for game in GameLibrary.shared.customProfiles where game.dlssDefaultOpen || isNewWithoutProfile(game) { check(game) }
     }
 
     /// An analysis the user asked for (the Analyze window) found more: the note is the same thing, so it is kept too.
@@ -120,7 +137,7 @@ final class GameNotes {
         working = true
         let id = waiting.removeFirst()
         Task {
-            if let game = GameLibrary.shared.game(id), Self.needsLook(game) { await look(at: game) }
+            if let game = GameLibrary.shared.game(id), needsLook(game) { await look(at: game) }
             working = false
             workOn()
         }
@@ -151,6 +168,10 @@ final class GameNotes {
             GameLibrary.shared.save(now)
         }
         if now.startsByLauncherLink || Self.isLaunchersWithoutProfile(now) { await note(facts, for: now) }
+        // Any other new game: its files only. Its title is sent to nobody by itself (Analyze asks for that).
+        else if facts.end == .finished || facts.dlss == .found || !facts.programs.isEmpty, isNewWithoutProfile(now) {
+            store(GameNote(facts: facts), for: now)
+        }
         giveDefault(facts, to: game.id)
     }
 
@@ -205,7 +226,8 @@ final class GameNotes {
 
     /// DLSS can run for a game with these facts: its own files have it, and nothing speaks against it.
     static func dlssFits(_ facts: GameFacts) -> Bool {
-        guard facts.dlss == .found, facts.is64Bit == true else { return false }
+        // nvngx_dlss.dll is a 64-bit file: where the program can't be read (the Xbox store keeps it encrypted), it says so itself.
+        guard facts.dlss == .found, facts.is64Bit != false else { return false }
         let known = facts.allAPIs.isEmpty ? facts.hints : facts.allAPIs
         return known.isEmpty || known.contains(.d3d11) || known.contains(.d3d12)
     }
@@ -217,15 +239,20 @@ final class GameNotes {
             && game.ownCardSetting(game.resolvedDriver) == nil
     }
 
+    /// A new game without a profile starts with DLSS on: its files have it, its graphics can, and no card was chosen.
+    static func startsWithDLSS(_ game: Game, _ facts: GameFacts) -> Bool {
+        let driver = game.resolvedDriver
+        return driver.countsAsMGTDXMT || driver.isMullion || driver.isD3DMetal ? dlssFits(facts) && hasNoCardChoice(game) : false
+    }
+
     /// Once for each new game without a shipped profile (games that support DLSS get it by default, and with it the
     /// NVIDIA DLSS PC, WindowsPCStore.usesDLSSPC). Any choice of the user's ends this before (GameLibrary.save).
     private func giveDefault(_ facts: GameFacts, to id: String) {
         guard var game = GameLibrary.shared.game(id), game.dlssDefaultOpen else { return }
         // Not found in a look that was cut short is not an answer: a later look decides.
-        guard facts.dlss != .notKnown, facts.dlss != .found || !facts.programs.isEmpty else { return }
+        guard facts.dlss != .notKnown, facts.dlss != .found || !facts.programs.isEmpty || facts.unreadable != nil else { return }
         game.dlssDefaultOpen = false
-        if GameLibrary.shared.profile(for: game) == nil, game.resolvedDriver.countsAsMGTDXMT || game.resolvedDriver.isMullion || game.resolvedDriver.isD3DMetal, Self.dlssFits(facts),
-           Self.hasNoCardChoice(game) {
+        if GameLibrary.shared.profile(for: game) == nil, Self.startsWithDLSS(game, facts) {
             game.nvidiaDLSS = true
             Engine.shared.report("\(game.name): its files have DLSS, so it starts with DLSS on and the NVIDIA DLSS PC (a new game's default)")
         }

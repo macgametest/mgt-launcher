@@ -20,6 +20,10 @@ struct AddingGame {
     var filledFrom: String?
     /// The user set DLSS here, on or off.
     var dlssChosen = false
+    /// What its files say when no profile surely fits (GameNotes.summary).
+    var found: String?
+    /// DLSS is on because its files have it.
+    var dlssFound = false
     var matching: Task<Void, Never>?
     var coverTask: Task<Void, Never>?
     var analyzing = false
@@ -284,12 +288,31 @@ extension GameWindow {
     /// Which profile it fits, also by the game near an added launcher: at most 2 seconds, and Skip ends it.
     private func findMatch() {
         adding?.match = nil
+        adding?.found = nil
+        adding?.dlssFound = false
         let game = draft
         adding?.matching = Task {
             let found = await GameLibrary.shared.findMatch(game)
             guard !Task.isCancelled, draft.exePath == game.exePath else { return }
             take(found)
+            if library.profile(for: draft) == nil { await lookAtFiles() }
         }
+    }
+
+    /// Without a profile: what its files say, and DLSS on when they have it (as GameNotes does after Add, for a look that
+    /// isn't done by then). Add doesn't wait for it.
+    private func lookAtFiles() async {
+        let game = draft
+        let facts = await GameAnalyzer.look(GameLookup.make(for: game))
+        guard !Task.isCancelled, let state = adding, draft.exePath == game.exePath, library.profile(for: draft) == nil else { return }
+        adding?.found = GameNotes.summary(GameNote(facts: facts))
+        guard !state.dlssChosen, GameNotes.startsWithDLSS(draft, facts) else { return }
+        // The app's choice, not the user's: a profile that is selected later brings its own.
+        draft.nvidiaDLSS = true
+        draft.profileValues = ProfileValues(nvidiaDLSS: true)
+        adding?.base.nvidiaDLSS = true
+        adding?.base.profileValues = draft.profileValues
+        adding?.dlssFound = true
     }
 
     private func skipMatch() {

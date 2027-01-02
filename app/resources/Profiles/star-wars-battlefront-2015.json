@@ -1,6 +1,7 @@
 {
   "id": "star-wars-battlefront-2015",
   "name": "STAR WARS Battlefront",
+  "sharedTitles": ["STAR WARS Battlefront"],
   "titles": [
     "STAR WARS Battlefront (2015)"
   ],

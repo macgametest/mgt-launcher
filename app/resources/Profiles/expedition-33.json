@@ -1,6 +1,7 @@
 {
   "id": "expedition-33",
   "name": "Clair Obscur: Expedition 33",
+  "projectNames": ["Sandfall"],
   "order": 83,
   "stores": [
     {

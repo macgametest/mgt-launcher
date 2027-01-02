@@ -663,6 +663,7 @@ struct GameTile: View {
     private var running: Bool { launcher.isRunning(game) || starting }
     private var cacheProgress: Double? { shaderCache.building[game.id] }
     private var install: InstallProgress? { stores.installs[game.id] }
+    private var broken: BrokenMark? { GameLibrary.shared.brokenMark(game) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: medium ? 6 : 9) {
@@ -691,6 +692,8 @@ struct GameTile: View {
                         if medium, GameStatus.of(game).isWarning {
                             Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.warning)
                                 .help(engine.failureNote[game.id] ?? "Shader cache incomplete")
+                        } else if medium, let broken {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warning).help(broken.line)
                         }
                     }
                     .padding(medium ? 6 : 8)
@@ -736,6 +739,7 @@ struct GameTile: View {
                         if game.shownDriver != .automatic {
                             DriverBadge(text: drivers.badge(for: game.driver), warning: false)
                         }
+                        if let broken { DriverBadge(text: "Broken", warning: true).help(broken.line) }
                     }
                     Spacer(minLength: 0)
                     Menu {
@@ -1093,7 +1097,9 @@ struct TestedLabel: View {
     @ObservedObject private var library = GameLibrary.shared
 
     var body: some View {
-        if game.startsThrough == nil, let status = library.profile(for: game)?.status, status != .untested, status != .custom {
+        if let mark = library.brokenMark(game) {
+            Text("Broken").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.warning).help(mark.line)
+        } else if game.startsThrough == nil, let status = library.profile(for: game)?.status, status != .untested, status != .custom {
             Text(status == .testedKnownIssues ? "Issues" : status.label)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(status == .testedKnownIssues ? Theme.warning : Theme.ready)

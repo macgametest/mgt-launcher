@@ -1,6 +1,7 @@
 {
   "id": "doom-3",
   "name": "DOOM 3",
+  "sharedTitles": ["DOOM 3"],
   "order": 59,
   "stores": [
     {
@@ -26,7 +27,7 @@
   "checkedByDefault": false,
   "testedResults": [
     {
-      "backend": "winemetalgl",
+      "backend": "wined3d",
       "result": "Tested"
     }
   ]

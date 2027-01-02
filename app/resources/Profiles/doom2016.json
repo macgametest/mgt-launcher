@@ -1,6 +1,7 @@
 {
   "id": "doom2016",
   "name": "DOOM (2016)",
+  "sharedTitles": ["DOOM"],
   "order": 0,
   "engineProfile": "doom2016",
   "stores": [

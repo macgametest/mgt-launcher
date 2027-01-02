@@ -22,7 +22,7 @@ struct InstallWindow: View {
     }
     private func isRecommended(_ game: StoreGame) -> Bool {
         guard let profile = library.bundledProfile(title: game.title, store: store, storeID: game.storeID) else { return false }
-        return profile.status != .untested
+        return profile.status != .untested && profile.broken(for: store) == nil
     }
     private var storeShort: String { store.short }
 
@@ -326,13 +326,18 @@ private struct InstallRow: View {
         .onChange(of: expanded) { _, open in if open { prepareExpanded() } }
     }
 
+    private var profile: BundledProfile? {
+        existing.flatMap(library.profile(for:)) ?? library.bundledProfile(title: game.title, store: game.store, storeID: game.storeID)
+    }
+
     @ViewBuilder private var hint: some View {
         if game.store == .xbox && !game.windows {
             Text("Not an Xbox PC package MGT Launcher can install").font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
         } else if game.antiCheat {
             Text("May not work: uses anti-cheat").font(.system(size: 11)).foregroundStyle(Theme.warning)
-        } else if let profile = existing.flatMap(library.profile(for:))
-                    ?? library.bundledProfile(title: game.title, store: game.store, storeID: game.storeID), profile.status != .untested, profile.status != .custom {
+        } else if let mark = profile?.broken(for: game.store) {
+            Text(mark.line).font(.system(size: 11)).foregroundStyle(Theme.warning).lineLimit(2).help(mark.line)
+        } else if let profile, profile.status != .untested, profile.status != .custom {
             Text(profile.status.label).font(.system(size: 11))
                 .foregroundStyle(profile.status == .testedKnownIssues ? Theme.warning : Theme.ready)
         } else {
@@ -538,7 +543,7 @@ private struct InstallRow: View {
     }
 
     private func start() {
-        guard let folder else { return }
+        guard let folder, BrokenGames.mayInstall(game.title, profile?.broken(for: game.store)) else { return }
         if remember, rememberLabel != nil { installFolders.set(folder, for: game.store) }
         remember = false
         expanded = false

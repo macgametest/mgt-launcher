@@ -1,6 +1,7 @@
 {
   "id": "bloodlines-2",
   "name": "Vampire: The Masquerade - Bloodlines 2",
+  "projectNames": ["Bloodlines2"],
   "order": 82,
   "stores": [
     {

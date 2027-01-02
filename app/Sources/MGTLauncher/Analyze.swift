@@ -526,11 +526,10 @@ struct LocalAnalysis: Sendable {
         }
         for candidate in tops where !limit.isOver {
             let names = (try? manager.contentsOfDirectory(atPath: candidate.path)) ?? []
-            if result.gogID == nil, let info = names.first(where: { $0.hasPrefix("goggame-") && $0.hasSuffix(".info") }),
-               let data = try? Data(contentsOf: candidate.appendingPathComponent(info)),
-               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                result.gogID = (object["gameId"] as? String) ?? String(info.dropFirst(8).dropLast(5))
-                result.gogName = object["name"] as? String
+            // (The same file as when a game is added: one for each DLC lies beside the game's own.)
+            if result.gogID == nil, names.contains(where: { $0.hasPrefix("goggame-") && $0.hasSuffix(".info") }),
+               let info = Launcher.gogInfo(near: candidate.appendingPathComponent("game.exe")) {
+                (result.gogID, result.gogName) = (info.id, info.name)
             }
             if names.contains(".egstore") { result.epic = true }
             if names.contains("fuel.json") { result.amazon = true }
@@ -682,9 +681,13 @@ struct AnalyzeSheet: View {
     @StateObject private var analysis: GameAnalysis
     @Environment(\.dismiss) private var dismiss
 
+    /// Begins at once, without the internet.
+    private let filesOnly: Bool
+
     /// `analysis`: one that has run already (the self test's pictures).
-    init(game: Binding<Game>, analysis: GameAnalysis? = nil) {
+    init(game: Binding<Game>, analysis: GameAnalysis? = nil, filesOnly: Bool = false) {
         _game = game
+        self.filesOnly = filesOnly
         _analysis = StateObject(wrappedValue: analysis ?? GameAnalysis())
     }
 
@@ -708,6 +711,11 @@ struct AnalyzeSheet: View {
         .frame(width: 560, height: 600)
         .background(Theme.background)
         .quietFocus()
+        .onAppear {
+            guard filesOnly, analysis.phase == .ready else { return }
+            analysis.lookOnline = false
+            analysis.start(game)
+        }
     }
 
     private var start: some View {
@@ -767,6 +775,10 @@ struct AnalyzeSheet: View {
                         .font(.system(size: 12))
                         .foregroundStyle(finding.warning ? Theme.warning : Theme.text)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if filesOnly, !analysis.lookOnline {
+                    Button("Look on PCGamingWiki Too") { analysis.lookOnline = true; analysis.start(game) }
+                        .buttonStyle(QuietButtonStyle(small: true)).help("On the internet. Only the game's name is sent.")
                 }
                 if let source = analysis.source {
                     Link("PCGamingWiki: \(source.title)", destination: source.url).font(.system(size: 12))

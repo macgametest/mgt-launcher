@@ -71,6 +71,7 @@ final class Launcher: ObservableObject {
                                      buttons: ["Cancel", "Start Anyway"])
             if answer != 1 { return false }
         }
+        if !BrokenGames.mayPlay(requested) { return false }
         // A store launcher and its games run as an app's session beside the game slot (LauncherSessions): an open
         // launcher blocks no game. A launcher's game also goes there for a Test Run or other graphics, with those
         // settings for that start only. Run with Trace keeps the full game path below: it must catch the
@@ -837,6 +838,7 @@ final class Launcher: ObservableObject {
     func install(_ game: Game, from store: Store) {
         if refuseWhileRemoving(game.id, name: game.name) { return }
         guard let ref = allStoreRefs(for: game).first(where: { $0.store == store }) else { return }
+        guard BrokenGames.mayInstall(game.name, library.profile(for: game)?.broken(for: store)) else { return }
         // The size is asked for while the user picks a folder (GOG's tool takes about 9 seconds).
         let wait = SizeWait()
         Stores.shared.installSize(store: store, id: ref.id) { size in
@@ -1309,4 +1311,30 @@ final class Launcher: ObservableObject {
 enum LauncherPanels {
     /// A game or a store launcher is being started, or the app starts: every open panel closes.
     static func closeAll() { UserDefaults.standard.set("", forKey: "launcherSettingsOpen") }
+}
+
+/// The questions before a game that no longer works (BrokenMark) is installed or started. Never refused.
+@MainActor
+enum BrokenGames {
+    /// Games the user always plays anyway: id → the mark's day, so a new mark asks again.
+    private static let key = "brokenGamesPlayedAnyway"
+
+    static func mayInstall(_ name: String, _ mark: BrokenMark?) -> Bool {
+        guard let mark else { return true }
+        return Alerts.show("\(name) is marked as broken", mark.line + "\n\nYou can install it, but it probably won't work.",
+                           buttons: ["Cancel", "Install Anyway"]) == 1
+    }
+
+    static func mayPlay(_ game: Game) -> Bool {
+        guard let mark = GameLibrary.shared.brokenMark(game) else { return true }
+        var known = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+        if known[game.id] == mark.since { return true }
+        let answer = Alerts.show("\(game.name) is marked as broken", mark.line,
+                                 buttons: ["Cancel", "Play Anyway", "Always Play This Game"])
+        if answer == 2 {
+            known[game.id] = mark.since
+            UserDefaults.standard.set(known, forKey: key)
+        }
+        return answer == 1 || answer == 2
+    }
 }

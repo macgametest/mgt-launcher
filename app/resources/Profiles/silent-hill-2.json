@@ -1,6 +1,8 @@
 {
   "id": "silent-hill-2",
   "name": "Silent Hill 2",
+  "sharedTitles": ["Silent Hill 2"],
+  "projectNames": ["SHProto"],
   "titles": [
     "SILENT HILL 2 (2024)"
   ],

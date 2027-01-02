@@ -7,8 +7,11 @@ import SwiftUI
 struct ProfileRow: View {
     @Binding var game: Game
     var adding: Bool
+    /// While it is added: what its files say (GameNotes.summary), nil as long as it is not known.
+    var found: String? = nil
     @ObservedObject private var library = GameLibrary.shared
     @State private var selecting = false
+    @State private var suggesting = false
 
     private var profile: BundledProfile? { library.profile(for: game) }
 
@@ -25,6 +28,11 @@ struct ProfileRow: View {
                     .help("The settings a game is known to run with. Choose a profile by hand, or none.")
             }
             if let profile {
+                if let mark = profile.broken(for: game.source.store) {
+                    Hint(mark.line, warning: true)
+                        .help([mark.gameVersion.map { "Seen with game version \($0)." }, mark.app.map { "Seen on \($0)." }].compactMap { $0 }.joined(separator: " "))
+                }
+                if let line = otherStore(profile) { Hint(line) }
                 if let build = profile.missingBuild {
                     Hint("This game needs MGT Launcher build \(String(build)) or newer. This is build \(AppUpdate.build).", warning: true)
                 } else if let build = profile.betterBuild {
@@ -36,10 +44,31 @@ struct ProfileRow: View {
                     Button("Use It") { library.link(known.id, to: &game) }.buttonStyle(QuietButtonStyle(small: true))
                         .help("Uses the settings this game is known to run with. What you changed yourself stays.")
                 }
+            } else if !adding, let maybe = library.profileToAsk(game) {
+                HStack(spacing: 8) {
+                    Hint("Is this \(maybe.name)? It has a profile.")
+                    Button("Use It") { library.link(maybe.id, to: &game) }.buttonStyle(QuietButtonStyle(small: true))
+                        .help("Uses the settings \(maybe.name) is known to run with. What you changed yourself stays.")
+                }
+            } else if let found = adding ? found : GameNotes.shared.summary(for: game) {
+                HStack(spacing: 8) {
+                    Hint("No profile for this game yet. Found: \(found).")
+                    Button("Suggestions…") { suggesting = true }.buttonStyle(QuietButtonStyle(small: true)).disabled(!game.isInstalled)
+                        .help("What the game's files suggest for its settings. Nothing changes until you apply it.")
+                }
+                .sheet(isPresented: $suggesting) { AnalyzeSheet(game: $game, filesOnly: true).quietFocus() }
             }
         }
         .sheet(isPresented: $selecting) { SelectProfileSheet(game: $game).quietFocus() }
         .onAppear { if Self.snapshot { selecting = true } }
+    }
+
+    /// "Tested on the GOG copy; yours is from Epic": the settings are the game's, the result is another copy's.
+    private func otherStore(_ profile: BundledProfile) -> String? {
+        guard let own = game.source.store, profile.broken(for: own) == nil,
+              let result = profile.testedResults?.first(where: { $0.backend == game.resolvedDriver.rawValue }),
+              let tested = profile.testedStore(result), tested != own, profile.store(own) == nil else { return nil }
+        return "Tested on the \(tested.short) copy; yours is from \(own.short)."
     }
 
     private var mark: String? {
@@ -152,7 +181,8 @@ struct SelectProfileSheet: View {
         return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(profile.name).foregroundStyle(Theme.text).lineLimit(1)
-                Text([Self.graphics(shown), profile.status == .untested || profile.status == .custom ? nil : profile.status.label]
+                Text([Self.graphics(shown), profile.broken(for: game.source.store) != nil ? "Broken"
+                      : profile.status == .untested || profile.status == .custom ? nil : profile.status.label]
                     .compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
             }

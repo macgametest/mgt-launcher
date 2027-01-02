@@ -50,6 +50,33 @@ enum GameFolderLook {
         return nil
     }
 
+    /// The developers' own name for the game: Unreal's project folder (<project>/Content/Paks), else the product in Unity's
+    /// app.info. Looked for beside the program and up to three folders above it, one folder deep.
+    nonisolated static func projectName(near program: URL) -> String? {
+        let fm = FileManager.default
+        func has(_ path: URL) -> Bool { fm.fileExists(atPath: path.path) }
+        var folder = program.deletingLastPathComponent()
+        for step in 0...3 {
+            let name = folder.lastPathComponent
+            if step > 0, has(folder.appendingPathComponent("Content/Paks")), name.lowercased() != "engine" { return name }
+            let inside = ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+            // Only beside the program: above the game's own folder other games lie side by side.
+            if step == 0 {
+                let projects = inside.filter { $0.lowercased() != "engine" && has(folder.appendingPathComponent("\($0)/Content/Paks")) }
+                if projects.count == 1 { return projects[0] }
+            }
+            if step == 0, let data = inside.first(where: { $0.lowercased() == program.deletingPathExtension().lastPathComponent.lowercased() + "_data" }),
+               let text = try? String(contentsOf: folder.appendingPathComponent("\(data)/app.info"), encoding: .utf8) {
+                let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+                if lines.count > 1, !lines[1].isEmpty { return lines[1] }
+            }
+            let parent = folder.deletingLastPathComponent()
+            if parent.path == folder.path { break }
+            folder = parent
+        }
+        return nil
+    }
+
     /// Store ids written in the files around a program, up to three folders above it: Epic's .egstore, the Xbox game's
     /// MicrosoftGame.config. (GOG's is read with the game's name: Launcher.gogInfo.) By Store's name.
     nonisolated static func storeIDs(near program: URL) -> [String: String] {

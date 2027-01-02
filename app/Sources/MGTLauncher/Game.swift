@@ -305,6 +305,46 @@ struct TestedResult: Codable, Hashable {
     var backend: String
     var result: String
     var mac: String?
+    /// The copy it was tested with (Store's name), the day, and a word about this graphics choice.
+    var store: String?
+    var date: String?
+    var note: String?
+}
+
+/// A game that no longer works and can't be repaired, said by the maintainer beside its result: what was known stays.
+/// Nothing is locked by it; installing and starting ask first.
+struct BrokenMark: Codable, Hashable {
+    var reason: String
+    /// The day it was seen (2027-01-02).
+    var since: String
+    /// Only this store's copy (Store's name); nil: every copy.
+    var store: String?
+    var gameVersion: String?
+    /// What it was seen with ("macOS 27.2, build 1032").
+    var app: String?
+
+    /// "Broken since 2 Jan 2027: the game's servers are closed."
+    var line: String { "Broken since \(ProfileDay.text(since)): \(reason)" }
+}
+
+/// A profile's days are written 2027-01-02.
+enum ProfileDay {
+    private static func formatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }
+
+    static var today: String { formatter().string(from: Date()) }
+
+    /// "2 Jan 2027"; what can't be read as a day stays as it is.
+    static func text(_ day: String) -> String {
+        guard let date = formatter().date(from: day) else { return day }
+        let shown = formatter()
+        shown.dateFormat = "d MMM yyyy"
+        return shown.string(from: date)
+    }
 }
 
 /// A variable set only while this game runs, optionally only with one driver ("whenDriver").
@@ -322,6 +362,8 @@ struct ProfileVariable: Codable, Hashable {
     var name: String
     var value: String
     var whenDriver: String?
+    /// Only for the copy from this store (Store's name: "gog", "epic", "amazon", "xbox").
+    var whenStore: String?
     /// Only while the installed game is this version (a game installed by its own installer, GameInstaller's record):
     /// parts made for one game version, such as Kitten Space Agency's add-on, stay off after a game update.
     var whenGameVersion: String?
@@ -365,6 +407,12 @@ struct BundledProfile: Codable, Identifiable, Equatable {
     /// Other titles stores sell the game under (the profile's `name` always counts). Matching ignores case,
     /// punctuation, ™/® and a trailing platform tag such as "(PC)" (GameLibrary.titleKey).
     var titles: [String]?
+    /// Titles that another game has too ("Need for Speed", "DOOM"): this game is sold under them, but one of them alone only
+    /// offers the profile.
+    var sharedTitles: [String]?
+    /// The developers' own names for the game in its files: Unreal's project folder ("Sandfall"), Unity's product
+    /// (GameFolderLook.projectName). The same in every store's copy, so one of them says which game it is.
+    var projectNames: [String]?
     /// More names the toolbar's search finds the game by: short names the store or the game itself uses ("GTA V"),
     /// from store metadata, never guesses (GameSearch; initials need no entry here).
     var searchNames: [String]?
@@ -439,13 +487,26 @@ struct BundledProfile: Codable, Identifiable, Equatable {
     var minBuild: Int?
     /// It runs on older builds too, but better from this one.
     var betterWith: Int?
-    /// The day the profile was last changed (2027-01-02).
+    /// The day the game came into the tested games, and the day the profile was last changed (2027-01-02).
+    var added: String?
     var updated: String?
+    /// The game no longer works (BrokenMark).
+    var broken: BrokenMark?
     /// "Allow 4 GB of memory" is on unless the user turns it off: a 32-bit program without the large address aware
     /// flag that runs out of its 2 GB (Ubisoft Connect's browser).
     var largeAddressAware: Bool?
 
     func store(_ store: Store) -> StoreRef? { stores.first { $0.store == store } }
+
+    /// The mark, when it is for the copy from `store` (nil: a copy from no store, or the profile itself).
+    func broken(for store: Store?) -> BrokenMark? {
+        broken.flatMap { $0.store == nil || $0.store == store?.rawValue ? $0 : nil }
+    }
+
+    /// The store whose copy a result was made with: named in it, else the profile's only store.
+    func testedStore(_ result: TestedResult) -> Store? {
+        result.store.flatMap(Store.init(rawValue:)) ?? (stores.count == 1 && launcherGames == nil ? stores[0].store : nil)
+    }
 
     /// The programs matching goes by.
     var matchingPrograms: [ProfileProgram] {

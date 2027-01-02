@@ -20,5 +20,5 @@
   "note": "64-bit OpenGL game; runs on WineMetalGL.",
   "shortNote": "OpenGL; WineMetalGL.",
   "checkedByDefault": false,
-  "testedResults": [{"backend": "winemetalgl", "result": "Tested"}]
+  "testedResults": [{"backend": "wined3d", "result": "Tested"}]
 }

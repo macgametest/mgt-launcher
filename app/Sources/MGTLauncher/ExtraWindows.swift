@@ -18,6 +18,7 @@ struct CompatibilityWindow: View {
                             ForEach(profile.stores, id: \.self) { StoreBadge(store: $0.store) }
                             StatusLabel(status: profile.status, driver: profile.defaultDriver.choice)
                         }
+                        if let mark = profile.broken { Hint(brokenLine(mark), warning: true) }
                         Text("Automatic uses \(profile.defaultDriver == .wineMetalGL ? DriverText.openGLMetal : DriverStore.shared.title(for: profile.defaultDriver.choice))")
                             .font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
                         Text(profile.note).font(.system(size: 12)).foregroundStyle(Theme.text)
@@ -31,5 +32,9 @@ struct CompatibilityWindow: View {
             .padding(20)
         }
         .background(Theme.background)
+    }
+
+    private func brokenLine(_ mark: BrokenMark) -> String {
+        mark.line + (mark.store.flatMap(Store.init(rawValue:)).map { " (the \($0.short) copy)" } ?? "")
     }
 }

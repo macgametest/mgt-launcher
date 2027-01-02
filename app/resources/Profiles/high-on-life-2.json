@@ -1,6 +1,7 @@
 {
   "id": "high-on-life-2",
   "name": "High On Life 2",
+  "projectNames": ["HighOnLife2"],
   "order": 74,
   "stores": [
     {

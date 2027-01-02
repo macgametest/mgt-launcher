@@ -1,6 +1,7 @@
 {
   "id": "arc-raiders",
   "name": "ARC Raiders",
+  "projectNames": ["PioneerGame"],
   "order": 43,
   "stores": [
     {
