@@ -20,7 +20,7 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "checkedByDefault": false,
   "note": "32-bit Direct3D 11, from Ubisoft Connect: install it there and start it from Ubisoft Connect's tab. FEX_X87REDUCEDPRECISION=0 gives the game's direction math full precision; without it the character turns in circles instead of walking straight. Leave it on.",
   "shortNote": "Direct3D 11, through Ubisoft Connect.",
@@ -29,5 +29,6 @@
       "name": "FEX_X87REDUCEDPRECISION",
       "value": "0"
     }
-  ]
+  ],
+  "testedResults": [{"backend": "mgt-dxmt", "result": "Tested"}]
 }

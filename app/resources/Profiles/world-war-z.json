@@ -23,7 +23,7 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 11, on D3DMetal; MGT DXMT is the alternative, slower in the game's benchmark. MGT_DLL_LAYERS is against a crash on D3DMetal when Detail Level is higher than Low.",
   "shortNote": "Direct3D 11. MGT DXMT works too, but is slower.",
   "checkedByDefault": false,
@@ -32,5 +32,6 @@
       "name": "MGT_DLL_LAYERS",
       "value": "d3d11.dll=missing-query"
     }
-  ]
+  ],
+  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
 }

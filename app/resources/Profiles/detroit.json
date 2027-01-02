@@ -23,7 +23,7 @@
     "Saved Games/Quantic Dream/Detroit Become Human",
     "Documents/Quantic Dream/Detroit Become Human"
   ],
-  "status": "works",
+  "status": "tested",
   "note": "Use MGT Detroit. Before the first start MGT Launcher prepares the game's graphics once, without starting the game (about 25 minutes on an M5 Pro, longer on smaller Macs; about 4.5 GB next to the game). After that the game opens straight to its menu. Xcode with Apple's Metal Toolchain makes the result complete.",
   "checkedByDefault": false,
   "extraDrivers": [

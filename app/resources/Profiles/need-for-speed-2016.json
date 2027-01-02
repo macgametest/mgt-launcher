@@ -25,8 +25,9 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "The 2016 game, 64-bit Direct3D 11, from the EA app: install it there and start it from the EA app's tab. On FEX, with the High-end NVIDIA PC; on CrossArchitecture, or with the High-end AMD PC, it does not start. After a change of the Windows PC the game asks for your EA sign-in again.",
   "shortNote": "Direct3D 11, through the EA app. On FEX only.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
 }

@@ -23,8 +23,14 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 12, from the Xbox store, on D3DMetal. It starts without any change. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings.",
   "shortNote": "Direct3D 12, with DLSS.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
+    }
+  ]
 }

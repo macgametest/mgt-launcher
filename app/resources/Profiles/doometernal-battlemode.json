@@ -33,8 +33,14 @@
   ],
   "windowsPC": "high-end-nvidia",
   "nvidiaDLSS": true,
-  "status": "untested",
+  "status": "tested",
   "note": "DOOM Eternal's online mode, from the Xbox store: the same game and settings as DOOM Eternal, on MGT Kiln, with DLSS and ray tracing (ray tracing needs an M3 or later). If the game stays on a notice at its first start, start it once without internet.",
   "shortNote": "MGT Kiln, with DLSS. Stays on a notice? Start it once without internet.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [
+    {
+      "backend": "kiln",
+      "result": "Tested"
+    }
+  ]
 }

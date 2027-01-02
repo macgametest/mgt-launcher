@@ -18,7 +18,7 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 12, from the Xbox store, with DLSS, on D3DMetal. MGT DXMT works too, but is much slower.",
   "shortNote": "Direct3D 12, with DLSS. MGT DXMT works too, but is much slower.",
   "checkedByDefault": false,
@@ -33,5 +33,6 @@
   ],
   "windowsPC": "high-end-nvidia",
   "nvidiaDLSS": true,
-  "translator": "crossarchitecture"
+  "translator": "crossarchitecture",
+  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
 }

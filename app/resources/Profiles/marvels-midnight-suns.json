@@ -24,8 +24,9 @@
   "launchArguments": "-dx12",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit, with DirectX 12 (-dx12) and DLSS. It runs on FEX; on CrossArchitecture it stops before a new game.",
   "shortNote": "DirectX 12, with DLSS. On FEX: CrossArchitecture stops before a new game.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
 }

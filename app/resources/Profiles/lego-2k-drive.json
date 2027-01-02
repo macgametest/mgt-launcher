@@ -23,8 +23,9 @@
   "launchArguments": "-dx12",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit, with DirectX 12 (-dx12). It runs on FEX; on CrossArchitecture it stops at its main menu.",
   "shortNote": "DirectX 12. On FEX: CrossArchitecture stops at the main menu.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
 }

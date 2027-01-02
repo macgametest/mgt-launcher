@@ -24,8 +24,14 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 12, from the Xbox store. With the High-end AMD PC; the game has no DLSS.",
   "shortNote": "Direct3D 12. The game has no DLSS.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
+    }
+  ]
 }

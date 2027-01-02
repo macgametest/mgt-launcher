@@ -23,7 +23,7 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 12, from the Xbox store, an online game with anti-cheat. This profile tells the game that this Mac is a PC (MGT_X64_PC); without that it is not known to start. The game's makers do not support this, and what it means for your account is not known: play at your own risk. If the game stays open after Exit, press Stop.",
   "shortNote": "Direct3D 12, anti-cheat. Tells the game this Mac is a PC: at your own risk.",
   "checkedByDefault": false,
@@ -44,6 +44,12 @@
     {
       "name": "MGT_X64_PC",
       "value": "1"
+    }
+  ],
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
     }
   ]
 }

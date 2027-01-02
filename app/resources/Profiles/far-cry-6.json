@@ -22,7 +22,7 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 12, from Ubisoft Connect: install it there and start it from Ubisoft Connect's tab. It needs FEX: on CrossArchitecture it does not run. FEX_STRICTINPROCESSSPLITLOCKS keeps it from crashing while it loads; leave it on. The game has no DLSS; its upscaler is AMD's FSR.",
   "shortNote": "Direct3D 12, through Ubisoft Connect. Needs FEX.",
   "checkedByDefault": false,
@@ -31,5 +31,6 @@
       "name": "FEX_STRICTINPROCESSSPLITLOCKS",
       "value": "1"
     }
-  ]
+  ],
+  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
 }

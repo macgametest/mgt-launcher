@@ -20,8 +20,14 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "32-bit Direct3D 9, on MTLd3D.",
   "shortNote": "Direct3D 9.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [
+    {
+      "backend": "mtld3d",
+      "result": "Tested"
+    }
+  ]
 }

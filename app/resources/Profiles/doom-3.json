@@ -20,8 +20,14 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "OpenGL, from the Xbox store, on WineMetalGL.",
   "shortNote": "OpenGL.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [
+    {
+      "backend": "winemetalgl",
+      "result": "Tested"
+    }
+  ]
 }

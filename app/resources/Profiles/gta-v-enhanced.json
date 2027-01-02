@@ -22,8 +22,9 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 12, from the Rockstar Games Launcher, with DLSS: install it there and start it from the launcher's tab. MGT DXMT runs it too, but slower.",
   "shortNote": "Direct3D 12, with DLSS. MGT DXMT works too, but is slower.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
 }

@@ -24,8 +24,14 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "The 2015 game, 64-bit, Direct3D 11 or 12, from the EA app: install it there and start it from the EA app's tab. With the High-end NVIDIA PC.",
   "shortNote": "Direct3D 11 or 12, through the EA app.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
+    }
+  ]
 }

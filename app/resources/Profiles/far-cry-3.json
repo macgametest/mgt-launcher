@@ -21,8 +21,9 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "checkedByDefault": false,
   "note": "32-bit, from Ubisoft Connect: install it there, start it from Ubisoft Connect's tab and choose DirectX 11. A 32-bit game always runs on FEX.",
-  "shortNote": "DirectX 11, through Ubisoft Connect."
+  "shortNote": "DirectX 11, through Ubisoft Connect.",
+  "testedResults": [{"backend": "mgt-dxmt", "result": "Tested"}]
 }

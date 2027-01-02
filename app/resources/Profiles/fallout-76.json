@@ -19,8 +19,9 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 11, from the Xbox store, an online game. D3DMetal works too, but the colours are sometimes wrong after a start. Restart the game if that happens. Future game updates may break online play.",
   "shortNote": "Direct3D 11, online.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [{"backend": "mgt-dxmt", "result": "Tested"}]
 }

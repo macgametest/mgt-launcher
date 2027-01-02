@@ -22,8 +22,9 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 11, from the EA app: install it there and start it from the EA app's tab. With the High-end AMD PC.",
   "shortNote": "Direct3D 11, through the EA app.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
 }

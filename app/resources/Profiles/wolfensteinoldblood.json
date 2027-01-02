@@ -16,8 +16,9 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit OpenGL game; runs on WineMetalGL.",
   "shortNote": "OpenGL; WineMetalGL.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [{"backend": "winemetalgl", "result": "Tested"}]
 }

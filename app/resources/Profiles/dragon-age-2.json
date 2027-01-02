@@ -23,8 +23,9 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "32-bit Direct3D 9, from the EA app: install it there and start it from the EA app's tab. Allow 4 GB of memory is on. The game starts in DirectX 9. For DirectX 11, choose MGT DXMT here and turn DirectX 11 on in the game's video options.",
   "shortNote": "Direct3D 9, through the EA app.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [{"backend": "mtld3d", "result": "Tested"}]
 }

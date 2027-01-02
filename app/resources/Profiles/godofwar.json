@@ -20,7 +20,7 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 11, with DLSS, on D3DMetal; MGT DXMT is the alternative. MGT_DLL_LAYERS is against light specks on the characters, on MGT DXMT and D3DMetal.",
   "shortNote": "Direct3D 11, with DLSS. MGT DXMT is the alternative.",
   "checkedByDefault": false,
@@ -32,5 +32,11 @@
   ],
   "folderNames": [
     "God of War"
+  ],
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
+    }
   ]
 }

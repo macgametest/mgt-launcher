@@ -26,8 +26,9 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit, from the Xbox store. It runs on FEX; on CrossArchitecture it crashed.",
   "shortNote": "On FEX: it crashed on CrossArchitecture.",
-  "checkedByDefault": false
+  "checkedByDefault": false,
+  "testedResults": [{"backend": "d3dmetal", "result": "Tested"}]
 }

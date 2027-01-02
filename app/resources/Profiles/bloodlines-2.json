@@ -27,7 +27,7 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
+  "status": "tested",
   "note": "64-bit Direct3D 12, on D3DMetal. The Paradox launcher (dowser.exe in the game's Launcher folder) does not work on Wine: when the game finds it, it hands over to it and closes. The profile hides that file from the game (MGT_HIDEFILE=dowser.exe), which then starts by itself, and nothing in the game's folder is changed. In an MGT Launcher older than build 1031, rename dowser.exe yourself. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings.",
   "shortNote": "Direct3D 12, with DLSS; starts without the Paradox launcher.",
   "checkedByDefault": false,
@@ -35,6 +35,12 @@
     {
       "name": "MGT_HIDEFILE",
       "value": "dowser.exe"
+    }
+  ],
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
     }
   ]
 }
