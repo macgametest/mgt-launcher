@@ -1,0 +1,35 @@
+{
+  "id": "expedition-33",
+  "name": "Clair Obscur: Expedition 33",
+  "order": 83,
+  "stores": [
+    {
+      "store": "gog",
+      "id": "2125022825",
+      "catalogId": "2125022825"
+    }
+  ],
+  "mainProgram": "SandFallGOG.exe",
+  "exeNames": [
+    "SandFallGOG.exe",
+    "SandFallGOG-Win64-Shipping.exe"
+  ],
+  "clearPrograms": [
+    "SandFallGOG.exe"
+  ],
+  "folderNames": [
+    "Expedition 33"
+  ],
+  "defaultDriver": "d3dmetal",
+  "windowsPC": "high-end-nvidia",
+  "nvidiaDLSS": true,
+  "translator": "crossarchitecture",
+  "displayMode": "windowed",
+  "launchArguments": "",
+  "extras": [],
+  "saveHints": [],
+  "status": "untested",
+  "note": "64-bit Direct3D 12, on D3DMetal. It starts without any change. The profile shows the game an NVIDIA card, so DLSS can be chosen in its graphics settings.",
+  "shortNote": "Direct3D 12, with DLSS.",
+  "checkedByDefault": false
+}
