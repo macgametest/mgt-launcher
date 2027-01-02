@@ -10,9 +10,11 @@
       "url": "https://www.gog.com/game/mirrors_edge"
     }
   ],
+  "mainProgram": "Binaries/MirrorsEdge.exe",
   "exeNames": [
     "MirrorsEdge.exe"
   ],
+  "clearPrograms": ["MirrorsEdge.exe"],
   "defaultDriver": "mtld3d",
   "displayMode": "windowed",
   "launchArguments": "",

@@ -8,9 +8,11 @@
       "id": "9NF6XPSBTTGB"
     }
   ],
+  "mainProgram": "HighOnLife2.exe",
   "exeNames": [
     "HighOnLife2.exe"
   ],
+  "clearPrograms": ["HighOnLife2.exe"],
   "folderNames": [
     "High On Life 2"
   ],

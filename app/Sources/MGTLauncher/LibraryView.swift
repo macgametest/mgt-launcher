@@ -238,6 +238,7 @@ struct LibraryView: View {
             SetupPreparation.shared.openWindow = { openWindow(id: "preparing") }
             Launcher.shared.openInstallWindow = { store in openWindow(id: "install-\(store.rawValue)") }
             for problem in library.loadProblems { engine.report(problem) }
+            library.linkNewGames()
             Covers.shared.fetchMissingCovers(library: library)
             WineSetupMigration.run(library)
             #if DEBUG
@@ -1085,7 +1086,7 @@ struct TestedLabel: View {
     @ObservedObject private var library = GameLibrary.shared
 
     var body: some View {
-        if library.isBundled(game.id), let status = library.profile(for: game)?.status, status != .untested, status != .custom {
+        if game.startsThrough == nil, let status = library.profile(for: game)?.status, status != .untested, status != .custom {
             Text(status == .testedKnownIssues ? "Issues" : status.label)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(status == .testedKnownIssues ? Theme.warning : Theme.ready)

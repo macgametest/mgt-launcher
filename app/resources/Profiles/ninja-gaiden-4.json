@@ -8,9 +8,11 @@
       "id": "9P0SQ1S72G4J"
     }
   ],
+  "mainProgram": "NINJAGAIDEN4-WinGDK.exe",
   "exeNames": [
     "NINJAGAIDEN4-WinGDK.exe"
   ],
+  "clearPrograms": ["NINJAGAIDEN4-WinGDK.exe"],
   "defaultDriver": "d3dmetal",
   "displayMode": "windowed",
   "launchArguments": "",

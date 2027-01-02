@@ -6,10 +6,12 @@
   "launcherGames": [
     "ubisoft-connect/46"
   ],
+  "mainProgram": "farcry3_d3d11.exe",
   "exeNames": [
     "farcry3_d3d11.exe",
     "farcry3.exe"
   ],
+  "clearPrograms": ["farcry3_d3d11.exe"],
   "folderNames": [
     "Far Cry 3"
   ],

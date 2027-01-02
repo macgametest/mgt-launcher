@@ -11,10 +11,12 @@
       "url": "https://www.gog.com/game/doom_2016"
     }
   ],
+  "mainProgram": "DOOMx64.exe",
   "exeNames": [
     "DOOMx64.exe",
     "DOOMx64vk.exe"
   ],
+  "clearPrograms": ["DOOMx64.exe", "DOOMx64vk.exe"],
   "defaultDriver": "kiln",
   "displayMode": "windowed",
   "launchArguments": "",

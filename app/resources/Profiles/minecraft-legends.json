@@ -11,9 +11,11 @@
       "id": "9N98Z825TNFW"
     }
   ],
+  "mainProgram": "MinecraftLegends.Windows.exe",
   "exeNames": [
     "MinecraftLegends.Windows.exe"
   ],
+  "clearPrograms": ["MinecraftLegends.Windows.exe"],
   "folderNames": [
     "Minecraft Legends"
   ],

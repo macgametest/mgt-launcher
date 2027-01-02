@@ -7,8 +7,8 @@ import UniformTypeIdentifiers
 /// What the game window knows beside the game itself while that game is being added.
 @MainActor
 struct AddingGame {
-    /// The draft's own id. Its cover and Test Run settings are kept under it until Add, also when a profile's settings
-    /// are filled in and the draft has that profile's id.
+    /// The draft's own id. Its cover and Test Run settings are kept under it until Add, also when the draft is a game
+    /// that was in the library before and has that game's id.
     let id: String
     /// The game as the app filled it in: what differs from it is the user's.
     var base: Game
@@ -16,7 +16,7 @@ struct AddingGame {
     var startExe: String?
     /// The profile the chosen program fits; nil while it is looked for.
     var match: ProfileMatcher.Answer? = ProfileMatcher.Answer.none
-    /// Whose settings are filled in: a profile's id, or a game's that was taken off the library before.
+    /// The game that was taken off the library before and whose settings are filled in.
     var filledFrom: String?
     /// The user set DLSS here, on or off.
     var dlssChosen = false
@@ -44,7 +44,7 @@ struct AddingGame {
     }
 }
 
-/// The game window while it adds a game: the .exe and what was found for it on top, Cancel, Test Run and Add below.
+/// The game window while it adds a game: its folder or .exe and what was found for it on top, Cancel, Test Run and Add below.
 /// Nothing is written to the library before Add; the files stay where they are.
 extension GameWindow {
     // MARK: What is shown
@@ -61,16 +61,18 @@ extension GameWindow {
 
     private var hasExe: Bool { draft.exeURL != nil && draft.isInstalled && alreadyAdded == nil }
 
-    /// The matching profile, when its settings are not filled in.
+    /// A profile that may fit: the user is asked.
     private var offeredProfile: BundledProfile? {
-        guard let adding, adding.filledFrom == nil else { return nil }
-        return adding.match?.anyID.flatMap(library.bundledProfile(id:))
+        guard let adding, adding.filledFrom == nil, draft.basedOn == nil, draft.notLinked != true,
+              let profile = adding.match?.anyID.flatMap(library.bundledProfile(id:)), profile.installer == nil else { return nil }
+        return profile
     }
 
-    /// The profile's game is in the library with another .exe: using it would point that game here, so the user is asked.
-    private func isTaken(_ id: String) -> Bool {
-        guard let game = library.game(id) else { return false }
-        return library.isChecked(id) && !game.exePath.isEmpty && game.exePath != draft.exePath
+    /// Several fit equally well ("Metro 2033 Redux, Metro: Last Light Redux").
+    private var severalNames: String? {
+        guard let adding, adding.filledFrom == nil, draft.basedOn == nil, draft.notLinked != true,
+              case .several(let ids) = adding.match else { return nil }
+        return ids.compactMap { library.bundledProfile(id: $0)?.name }.joined(separator: " or ")
     }
 
     @ViewBuilder func addingTop(_ adding: AddingGame) -> some View {
@@ -87,18 +89,20 @@ extension GameWindow {
                         }
                         .buttonStyle(QuietButtonStyle())
                     }
-                } else if let id = adding.filledFrom {
-                    if let profile = library.bundledProfile(id: id) {
-                        notice("checkmark.circle", "This is \(profile.name): its profile's settings are filled in below.") {
-                            Button("Don't Use") { leaveProfile() }.buttonStyle(QuietButtonStyle()).disabled(running)
-                                .help("Adds it as a game of its own, without the profile")
-                        }
+                } else if adding.filledFrom != nil {
+                    notice("clock.arrow.circlepath", "This game was in your library before: its settings are filled in below.") {
+                        Button("Start Fresh") { startFresh() }.buttonStyle(QuietButtonStyle()).disabled(running)
+                            .help("Adds it as a new game, without the settings from before")
                     }
+                } else if let profile = draft.basedOn.flatMap(library.bundledProfile(id:)) {
+                    notice("checkmark.circle", "The profile of \(profile.name) is used: its settings are filled in below.") { EmptyView() }
                 } else if let profile = offeredProfile {
-                    notice("questionmark.circle", offer(profile, sure: adding.match?.sureID != nil)) {
-                        Button("Use Its Profile") { fillIn(from: profile.id) }.buttonStyle(QuietButtonStyle()).disabled(running)
+                    notice("questionmark.circle", "Is this \(profile.name)? It has a profile.") {
+                        Button("Use Its Profile") { useProfile(profile.id) }.buttonStyle(QuietButtonStyle()).disabled(running)
                             .help("Fills in the settings that are known to work for \(profile.name)")
                     }
+                } else if let names = severalNames {
+                    notice("questionmark.circle", "This may be \(names). Select its profile below.") { EmptyView() }
                 }
             }
         }
@@ -107,13 +111,6 @@ extension GameWindow {
         .sheet(isPresented: Binding(get: { self.adding?.analyzing == true }, set: { self.adding?.analyzing = $0 })) {
             AnalyzeSheet(game: $draft).quietFocus()
         }
-    }
-
-    private func offer(_ profile: BundledProfile, sure: Bool) -> String {
-        if isTaken(profile.id) {
-            return "\(profile.name) is already in your library with another .exe. Using its profile makes that game start this .exe."
-        }
-        return sure ? "This is \(profile.name), which has a profile." : "This may be \(profile.name), which has a profile."
     }
 
     private func notice<Action: View>(_ symbol: String, _ text: String, @ViewBuilder action: () -> Action) -> some View {
@@ -132,7 +129,7 @@ extension GameWindow {
     private func dropArea(_ adding: AddingGame) -> some View {
         VStack(spacing: 6) {
             Image(systemName: "doc.badge.plus").font(.system(size: 28)).foregroundStyle(Theme.textSecondary)
-            Text("Drop the game's .exe here").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.text)
+            Text("Drop the game's folder or its .exe here").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.text)
             Text("MGT Launcher uses the files where they are; nothing is copied or moved.")
                 .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
             Button("Choose…", action: chooseExecutable).buttonStyle(QuietButtonStyle()).padding(.top, 8)
@@ -168,7 +165,7 @@ extension GameWindow {
     }
 
     private func exeDrop(_ adding: AddingGame) -> ExeDrop {
-        ExeDrop(targeted: Binding(get: { self.adding?.targeted == true }, set: { self.adding?.targeted = $0 }), enabled: !running, use: use)
+        ExeDrop(targeted: Binding(get: { self.adding?.targeted == true }, set: { self.adding?.targeted = $0 }), enabled: !running, use: take)
     }
 
     func addingBar(_ adding: AddingGame) -> some View {
@@ -202,12 +199,12 @@ extension GameWindow {
     // MARK: Cover
 
     /// Whose cover the cover buttons set. A game being added keeps it under the draft's own id until Add, so Cancel
-    /// never touches the cover of a profile's game; `basedOn` names the profile for the search.
+    /// never touches the cover of a game from before; `basedOn` names its profile for the search.
     var coverGame: Game {
         guard let adding, draft.id != adding.id else { return draft }
         var game = draft
         game.id = adding.id
-        game.basedOn = draft.id
+        game.basedOn = draft.basedOn ?? draft.id
         return game
     }
 
@@ -226,19 +223,40 @@ extension GameWindow {
     func startAdding() {
         guard let exe = adding?.startExe else { return }
         adding?.startExe = nil
-        use(URL(fileURLWithPath: exe))
+        take(URL(fileURLWithPath: exe))
     }
 
     private func chooseExecutable() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.prompt = "Choose"
-        panel.message = "Choose a Windows game's .exe."
+        panel.message = "Choose a Windows game's folder or its .exe."
         if let exe = UTType(filenameExtension: "exe") { panel.allowedContentTypes = [exe] }
         if let folder = draft.exeURL?.deletingLastPathComponent() { panel.directoryURL = folder }
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        use(url)
+        take(url)
+    }
+
+    /// An .exe, or a game's folder: its program is looked for, and asked for when it isn't clear.
+    private func take(_ url: URL) {
+        guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return use(url) }
+        adding?.matching?.cancel()
+        adding?.match = nil
+        adding?.matching = Task {
+            let found = await GameFolderLook.look(url)
+            guard !Task.isCancelled, adding != nil else { return }
+            adding?.match = ProfileMatcher.Answer.none
+            if let program = found.program { return use(program) }
+            let panel = NSOpenPanel()
+            panel.prompt = "Choose"
+            panel.message = found.choices.isEmpty ? "MGT Launcher found no game in this folder. Choose its .exe."
+                : "More than one program could be the game: \(found.choices.prefix(4).map(\.lastPathComponent).joined(separator: ", ")). Choose one."
+            panel.directoryURL = found.choices.first?.deletingLastPathComponent() ?? url
+            if let exe = UTType(filenameExtension: "exe") { panel.allowedContentTypes = [exe] }
+            guard panel.runModal() == .OK, let program = panel.url else { return }
+            use(program)
+        }
     }
 
     /// Another .exe: a new name, cover and profile; the settings the user changed stay.
@@ -249,17 +267,14 @@ extension GameWindow {
         covers.discard(state.id)
         coverNote = nil
         let plain = state.plainGame(url)
-        draft = GameLibrary.carry(from: state.base, to: draft, onto: plain, except: leftBehind(state).union(["name"]))
+        draft = GameLibrary.carry(from: filledIn(state), to: draft, onto: plain, except: leftBehind.union(["name"]))
         state.base = plain
         state.filledFrom = nil
         state.match = ProfileMatcher.Answer.none
         adding = state
         if let known = library.game(forExe: url.path) {
             // In the library: its own window has its settings. Taken off it before: they are used again.
-            if !library.isChecked(known.id) {
-                if library.isBundled(known.id) { adding?.match = .sure(known.id) }
-                fillIn(from: known.id)
-            }
+            if !library.isChecked(known.id) { fillIn(from: known.id) }
             return
         }
         lookUpCover()
@@ -283,19 +298,46 @@ extension GameWindow {
         take(library.match(draft))
     }
 
-    /// A profile that surely fits is used at once; one that may fit, or whose game is in the library, is offered.
+    /// A profile that surely fits is used at once; one that may fit is offered.
     private func take(_ found: ProfileMatcher.Answer) {
         adding?.match = found
-        if let id = found.sureID, !isTaken(id) { fillIn(from: id) }
+        // (A profile the user chose meanwhile, or none, stays.)
+        if let id = found.sureID, draft.basedOn == nil, draft.notLinked != true { useProfile(id) }
     }
 
     // MARK: A profile's settings
 
-    /// The settings of a profile's game (or of one taken off the library before), with the user's changes over them.
+    /// Links the game to a profile that is its own; the user's changes stay. It gets the profile's name.
+    private func useProfile(_ id: String) {
+        guard var state = adding, let exe = draft.exeURL, let profile = library.bundledProfile(id: id), profile.installer == nil else { return }
+        var game = state.base
+        game.name = profile.name
+        game.driver = .automatic
+        game.source = Launcher.source(of: exe, profile: profile)
+        (game.coverFile, game.ownCover) = (draft.coverFile, draft.ownCover)
+        library.link(id, to: &game)
+        draft = GameLibrary.carry(from: filledIn(state), to: draft, onto: game)
+        state.base = game
+        adding = state
+        // The profile names the game for the search.
+        if !covers.hasCover(coverGame) {
+            state.coverTask?.cancel()
+            lookUpCover()
+        }
+    }
+
+    /// The game as the app filled it in, with what a profile the user selected by hand set: that is no change of the user's.
+    private func filledIn(_ state: AddingGame) -> Game {
+        var game = state.base
+        game.take(draft.profileValues ?? ProfileValues(), from: game.profileValues ?? ProfileValues())
+        return game
+    }
+
+    /// The settings of a game taken off the library before, with the user's changes over them.
     private func fillIn(from id: String) {
         guard var state = adding, let exe = draft.exeURL, var game = library.game(id) else { return }
         game.exePath = exe.path
-        if let profile = library.bundledProfile(id: id) { game.source = Launcher.source(of: exe, profile: profile) }
+        if let profile = library.profile(for: game) { game.source = Launcher.source(of: exe, profile: profile) }
         if game.gogID == nil { game.gogID = draft.gogID }
         // Uninstall moves the install folder to the Trash: it must never be another copy's.
         if let folder = game.installFolder, !exe.path.hasPrefix(folder.hasSuffix("/") ? folder : folder + "/") { game.installFolder = nil }
@@ -311,22 +353,23 @@ extension GameWindow {
         adding = state
     }
 
-    private func leaveProfile() {
+    private func startFresh() {
         guard var state = adding, let exe = draft.exeURL else { return }
         var plain = state.plainGame(exe)
-        // A cover found here goes along; the profile's game keeps its own.
+        // A cover found here goes along; the game from before keeps its own.
         if let cover = draft.coverFile, (cover as NSString).deletingPathExtension == state.id { plain.coverFile = cover }
-        draft = GameLibrary.carry(from: state.base, to: draft, onto: plain, except: leftBehind(state))
+        draft = GameLibrary.carry(from: state.base, to: draft, onto: plain, except: leftBehind)
         state.base = plain
         state.filledFrom = nil
         adding = state
         if !covers.hasCover(draft) { lookUpCover() }
+        findMatch()
     }
 
     /// Settings that mean something only with the profile that is filled in now.
-    private func leftBehind(_ state: AddingGame) -> Set<String> {
-        guard let profile = state.filledFrom.flatMap(library.bundledProfile(id:)) else { return [] }
-        var keys: Set<String> = ["renderer", "gameModOn", "optionalPartsOff", "profileVariablesOff"]
+    private var leftBehind: Set<String> {
+        guard let profile = library.profile(for: draft) else { return [] }
+        var keys: Set<String> = ["renderer", "gameModOn", "optionalPartsOff", "profileVariablesOff", "profileOption"]
         if profile.extraDrivers?.contains(draft.driver.rawValue) == true { keys.insert("driver") }
         return keys
     }
@@ -342,7 +385,7 @@ extension GameWindow {
 
     /// Runs the chosen .exe with the settings shown; the window stays open and nothing is added.
     private func testRun() {
-        if let id = adding?.filledFrom { engine.report("Test Run of \(draft.name): with the settings of \(id)") }
+        if let profile = library.profile(for: draft) { engine.report("Test Run of \(draft.name): with the profile \(profile.name)") }
         launcher.play(draft, saved: false, run: TestRunChoice.load(for: testRunGame).options(for: testRunGame))
     }
 
@@ -350,9 +393,9 @@ extension GameWindow {
         guard let state = adding, hasExe else { return }
         state.matching?.cancel()
         state.coverTask?.cancel()
-        let id = launcher.add(draft, draftID: state.id, offered: offeredProfile != nil, dlssChosen: state.dlssChosen)
+        let id = launcher.add(draft, draftID: state.id, dlssChosen: state.dlssChosen)
         adding?.added = true
-        // A profile's game has another id: the Test Run settings chosen here go with it.
+        // A game from before has another id: the Test Run settings chosen here go with it.
         TestRunChoice.move(from: state.id, to: id)
         dismiss()
     }
@@ -369,7 +412,7 @@ extension GameWindow {
     }
 }
 
-/// The dashed box that takes an .exe dropped on it.
+/// The dashed box that takes an .exe or a folder dropped on it.
 private struct ExeDrop: ViewModifier {
     @Binding var targeted: Bool
     var enabled: Bool
@@ -383,7 +426,8 @@ private struct ExeDrop: ViewModifier {
             .onDrop(of: [.fileURL], isTargeted: $targeted) { providers in
                 guard enabled, let provider = providers.first else { return false }
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url, url.pathExtension.lowercased() == "exe" else { return }
+                    guard let url, url.pathExtension.lowercased() == "exe"
+                        || (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return }
                     Task { @MainActor in use(url) }
                 }
                 return true

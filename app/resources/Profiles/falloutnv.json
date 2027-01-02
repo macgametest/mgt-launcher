@@ -10,10 +10,12 @@
       "url": "https://www.gog.com/game/fallout_new_vegas_ultimate_edition_game"
     }
   ],
+  "mainProgram": "FalloutNV.exe",
   "exeNames": [
     "FalloutNV.exe",
     "FalloutNVLauncher.exe"
   ],
+  "clearPrograms": ["FalloutNV.exe"],
   "programs": [{"name": "FalloutNV.exe", "role": "game"}, {"name": "FalloutNVLauncher.exe", "role": "starter"}],
   "defaultDriver": "mtld3d",
   "displayMode": "windowed",

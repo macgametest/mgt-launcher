@@ -11,9 +11,11 @@
       "id": "890d9cf396d04922a1559333df419fed"
     }
   ],
+  "mainProgram": "SOTTR.exe",
   "exeNames": [
     "SOTTR.exe"
   ],
+  "clearPrograms": ["SOTTR.exe"],
   "folderNames": [
     "ShadowoftheTombRaider",
     "Shadow of the Tomb Raider"

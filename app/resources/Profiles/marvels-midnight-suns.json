@@ -8,9 +8,11 @@
       "id": "49550aa9fcd74552ae07c4e9f2c262fe"
     }
   ],
+  "mainProgram": "MidnightSuns.exe",
   "exeNames": [
     "MidnightSuns.exe"
   ],
+  "clearPrograms": ["MidnightSuns.exe"],
   "folderNames": [
     "midnightsuns"
   ],

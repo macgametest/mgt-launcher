@@ -78,14 +78,14 @@ enum HeroicImport {
         }
     }
 
-    /// Imports candidates: a matching bundled profile takes the install; others become custom profiles.
+    /// Imports candidates: each is a game of its own, linked to its profile when there is one; a game that was in the library before gets its settings back.
     static func importGames(_ candidates: [Candidate]) -> Int {
         let library = GameLibrary.shared
         var count = 0
         for candidate in candidates where existing(candidate) == nil {
             let bundled = library.bundledProfile(title: candidate.title, exe: candidate.exe,
                                                  store: candidate.store, storeID: candidate.storeID)
-            if let bundled, var game = library.game(bundled.id) {
+            if let bundled, var game = library.game(bundled.id), library.isUsed(game), game.exePath.isEmpty {
                 game.exePath = candidate.exe.path
                 game.source = candidate.store == .gog ? .gog : .epic
                 game.setStoreID(candidate.store, candidate.storeID)
@@ -98,6 +98,7 @@ enum HeroicImport {
                 game.source = candidate.store == .gog ? .gog : .epic
                 if candidate.store == .gog { game.gogID = candidate.storeID } else { game.epicAppName = candidate.storeID }
                 game.driver = .automatic
+                if let bundled { library.link(bundled.id, to: &game) }
                 library.addCustom(game)
             }
             count += 1

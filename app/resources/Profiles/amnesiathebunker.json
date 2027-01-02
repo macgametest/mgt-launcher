@@ -9,9 +9,11 @@
       "namespace": "8c73bcc38bd4440f945d81ac7774b418"
     }
   ],
+  "mainProgram": "AmnesiaTheBunker.exe",
   "exeNames": [
     "AmnesiaTheBunker.exe"
   ],
+  "clearPrograms": ["AmnesiaTheBunker.exe"],
   "defaultDriver": "winemetalgl",
   "displayMode": "windowed",
   "launchArguments": "",

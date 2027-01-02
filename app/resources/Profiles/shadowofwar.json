@@ -9,9 +9,11 @@
       "catalogId": "1324471032"
     }
   ],
+  "mainProgram": "x64/ShadowOfWar.exe",
   "exeNames": [
     "ShadowOfWar.exe"
   ],
+  "clearPrograms": ["ShadowOfWar.exe"],
   "defaultDriver": "d3dmetal",
   "displayMode": "windowed",
   "launchArguments": "",

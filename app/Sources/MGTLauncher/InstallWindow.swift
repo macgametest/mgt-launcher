@@ -210,19 +210,24 @@ private struct InstallRow: View {
     @State private var checkingSize = false
     @State private var sizeAsked = false
 
-    /// The library game for this store item: one that has this store id, else the bundled profile matched by title
-    /// while it has no copy yet (a copy elsewhere, even on a disconnected drive, keeps it) (else this copy becomes a custom game of its own).
+    /// The library game for this store item: one that has this store id, else a game of this title that was in the library
+    /// before and has no copy now. Nil: this copy becomes a game of its own, linked to its profile (`newGame`).
     private var existing: Game? {
         let byID = library.profiles.first { profile in
-            (game.store == .gog && (profile.gogID == game.storeID || library.profile(for: profile)?.store(.gog)?.catalogId == game.storeID))
+            library.isUsed(profile) && ((game.store == .gog && (profile.gogID == game.storeID || isGOGCatalogCopy(profile)))
                 || (game.store == .epic && profile.epicAppName == game.storeID)
                 || (game.store == .amazon && profile.amazonID == game.storeID)
-                || (game.store == .xbox && profile.xboxID == game.storeID)
+                || (game.store == .xbox && profile.xboxID == game.storeID))
         }
         if let byID { return byID }
         guard let profile = library.bundledProfile(titled: game.title), let bundled = library.game(profile.id),
-              bundled.exePath.isEmpty else { return nil }
+              bundled.exePath.isEmpty, library.isUsed(bundled) else { return nil }
         return bundled
+    }
+    /// GOG's catalog number of a game the library has from GOG. (Another store's copy has the same profile, and stays itself.)
+    private func isGOGCatalogCopy(_ copy: Game) -> Bool {
+        guard let ref = library.profile(for: copy)?.store(.gog), ref.catalogId == game.storeID else { return false }
+        return copy.gogID.map { $0 == ref.id } ?? (copy.source == .gog)
     }
     private var install: InstallProgress? { existing.flatMap { stores.installs[$0.id] } }
     private var inLibrary: Bool {
@@ -326,7 +331,8 @@ private struct InstallRow: View {
             Text("Not an Xbox PC package MGT Launcher can install").font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
         } else if game.antiCheat {
             Text("May not work: uses anti-cheat").font(.system(size: 11)).foregroundStyle(Theme.warning)
-        } else if let existing, let profile = library.profile(for: existing), profile.status != .untested, profile.status != .custom {
+        } else if let profile = existing.flatMap(library.profile(for:))
+                    ?? library.bundledProfile(title: game.title, store: game.store, storeID: game.storeID), profile.status != .untested, profile.status != .custom {
             Text(profile.status.label).font(.system(size: 11))
                 .foregroundStyle(profile.status == .testedKnownIssues ? Theme.warning : Theme.ready)
         } else {
@@ -505,6 +511,11 @@ private struct InstallRow: View {
         target.source = game.store.source
         target.setStoreID(game.store, game.storeID)
         target.driver = NewGameGraphics.choice
+        // The store's own id or title says which game it is; once its files are there, its program can too (GameLibrary.save).
+        if let profile = library.bundledProfile(title: game.title, store: game.store, storeID: game.storeID), profile.installer == nil {
+            target.driver = .automatic
+            library.link(profile.id, to: &target)
+        }
         return target
     }
 

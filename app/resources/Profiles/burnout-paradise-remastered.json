@@ -6,9 +6,11 @@
   "launcherGames": [
     "ea-app/{ADF3783C-C4B7-46A0-A0A6-EC4CA30479BE}"
   ],
+  "mainProgram": "BurnoutPR.exe",
   "exeNames": [
     "BurnoutPR.exe"
   ],
+  "clearPrograms": ["BurnoutPR.exe"],
   "folderNames": [
     "BurnoutPR"
   ],

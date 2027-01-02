@@ -8,9 +8,11 @@
       "id": "fa4240e57a3c46b39f169041b7811293"
     }
   ],
+  "mainProgram": "HogwartsLegacy.exe",
   "exeNames": [
     "HogwartsLegacy.exe"
   ],
+  "clearPrograms": ["HogwartsLegacy.exe"],
   "folderNames": [
     "HogwartsLegacy",
     "Hogwarts Legacy"

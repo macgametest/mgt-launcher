@@ -65,7 +65,7 @@ struct ProfileInstaller: Codable, Equatable {
     /// Variables for every Wine start in the program's own setup (WineSetup.variables): Battle.net's
     /// MGT_BATTLENET_WINE=1, which makes the one Wine do what Battle.net's own Wine did and puts its emulator first.
     var setupVariables: [String: String]?
-    /// Only debug builds have the profile (a trial; GameLibrary.loadBundled leaves it out of release builds).
+    /// Only debug builds have the profile (a trial; GameLibrary.takeProfiles leaves it out of release builds).
     var debugOnly: Bool?
     /// The program updates itself (Ubisoft Connect): the window has no update panel.
     var selfUpdating: Bool?

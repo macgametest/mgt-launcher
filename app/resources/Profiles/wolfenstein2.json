@@ -11,9 +11,11 @@
       "url": "https://www.gog.com/game/wolfenstein_ii_the_new_colossus"
     }
   ],
+  "mainProgram": "NewColossus_x64vk.exe",
   "exeNames": [
     "NewColossus_x64vk.exe"
   ],
+  "clearPrograms": ["NewColossus_x64vk.exe"],
   "defaultDriver": "kiln",
   "displayMode": "windowed",
   "launchArguments": "",

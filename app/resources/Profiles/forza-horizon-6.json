@@ -8,9 +8,11 @@
       "id": "9NR1R1XWLCNB"
     }
   ],
+  "mainProgram": "forzahorizon6.exe",
   "exeNames": [
     "forzahorizon6.exe"
   ],
+  "clearPrograms": ["forzahorizon6.exe"],
   "defaultDriver": "d3dmetal",
   "windowsPC": "high-end-nvidia",
   "nvidiaDLSS": true,

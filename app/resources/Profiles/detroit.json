@@ -10,9 +10,11 @@
       "url": "https://store.epicgames.com/p/detroit-become-human"
     }
   ],
+  "mainProgram": "DetroitBecomeHuman.exe",
   "exeNames": [
     "DetroitBecomeHuman.exe"
   ],
+  "clearPrograms": ["DetroitBecomeHuman.exe"],
   "defaultDriver": "kosmickrisp-detroit",
   "displayMode": "windowed",
   "launchArguments": "",

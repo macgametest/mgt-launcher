@@ -9,6 +9,7 @@
       "catalogId": "1495134320"
     }
   ],
+  "mainProgram": "bin/x64_dx12/witcher3.exe",
   "exeNames": [
     "witcher3.exe"
   ],

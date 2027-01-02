@@ -8,9 +8,11 @@
       "id": "9PH9X0760B0T"
     }
   ],
+  "mainProgram": "DOOMTheDarkAges.exe",
   "exeNames": [
     "DOOMTheDarkAges.exe"
   ],
+  "clearPrograms": ["DOOMTheDarkAges.exe"],
   "folderNames": [
     "DOOM The Dark Ages"
   ],

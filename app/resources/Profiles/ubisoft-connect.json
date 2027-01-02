@@ -3,6 +3,7 @@
   "name": "Ubisoft Connect",
   "order": 38,
   "stores": [],
+  "mainProgram": "UbisoftConnect.exe",
   "exeNames": [
     "UbisoftConnect.exe"
   ],

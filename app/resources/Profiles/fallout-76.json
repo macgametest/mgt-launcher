@@ -8,9 +8,11 @@
       "id": "9NKGNMNK3K3Z"
     }
   ],
+  "mainProgram": "Project76_GamePass.exe",
   "exeNames": [
     "Project76_GamePass.exe"
   ],
+  "clearPrograms": ["Project76_GamePass.exe"],
   "defaultDriver": "mgt-dxmt",
   "translator": "crossarchitecture",
   "displayMode": "windowed",

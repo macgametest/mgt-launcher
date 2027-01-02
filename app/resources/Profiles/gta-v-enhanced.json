@@ -6,9 +6,11 @@
   "launcherGames": [
     "rockstar-games-launcher/GTAV Enhanced"
   ],
+  "mainProgram": "GTA5_Enhanced.exe",
   "exeNames": [
     "GTA5_Enhanced.exe"
   ],
+  "clearPrograms": ["GTA5_Enhanced.exe"],
   "folderNames": [
     "Grand Theft Auto V Enhanced"
   ],

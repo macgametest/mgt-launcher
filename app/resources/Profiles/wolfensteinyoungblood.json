@@ -8,9 +8,11 @@
       "id": "9PHFTS44F99K"
     }
   ],
+  "mainProgram": "Youngblood_x64vk.exe",
   "exeNames": [
     "Youngblood_x64vk.exe"
   ],
+  "clearPrograms": ["Youngblood_x64vk.exe"],
   "folderNames": [
     "Wolfenstein Youngblood"
   ],

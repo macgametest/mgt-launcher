@@ -8,9 +8,11 @@
       "id": "9PN198B459VB"
     }
   ],
+  "mainProgram": "007FirstLight.exe",
   "exeNames": [
     "007FirstLight.exe"
   ],
+  "clearPrograms": ["007FirstLight.exe"],
   "defaultDriver": "d3dmetal",
   "displayMode": "windowed",
   "launchArguments": "",

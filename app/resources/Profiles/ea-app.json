@@ -3,6 +3,7 @@
   "name": "EA app",
   "order": 40,
   "stores": [],
+  "mainProgram": "EADesktop.exe",
   "exeNames": [
     "EADesktop.exe"
   ],

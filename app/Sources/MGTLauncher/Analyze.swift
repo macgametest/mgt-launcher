@@ -126,7 +126,7 @@ final class GameAnalysis: ObservableObject {
 
     func apply(to game: inout Game) {
         for suggestion in suggestions where suggestion.checked { suggestion.apply(&game) }
-        if let graphicsChoice { game.driver = graphicsChoice }
+        if let graphicsChoice { game.chooseGraphics(graphicsChoice) }
     }
 
     // MARK: The five answers
@@ -349,39 +349,19 @@ final class GameAnalysis: ObservableObject {
         let sure = match.sureID != nil
         findings.append(Finding(text: sure ? "MGT Launcher has a game profile for \(profile.name)."
                                            : "This may be \(profile.name), which has a game profile. Check it is the same game."))
-        // Each setting by itself. One the user has changed is never ticked.
-        let blank = Game()
-        let defaults = profile.defaults
-        let launchers = game.startsThrough != nil
-        let why = "From the profile of \(profile.name)."
-        let choice = profile.defaultDriver.choice
-        if game.resolvedDriver != choice {
-            suggestions.append(Suggestion(title: Self.graphicsTitle + DriverStore.shared.title(for: choice), reason: why,
-                                          checked: sure && game.driver == .automatic) { $0.driver = choice })
-        }
-        if let pc = defaults.windowsPC, pc != game.windowsPC, let preset = WindowsPCStore.shared.pc(pc) {
-            suggestions.append(Suggestion(title: "Windows PC: \(preset.name)", reason: why,
-                                          checked: sure && GameNotes.hasNoCardChoice(game)) { game in
-                game.windowsPC = pc
-                game.windowsPCCustom = [:]
-            })
-        }
-        if !launchers, !defaults.launchArguments.isEmpty, defaults.launchArguments != game.launchArguments {
-            let arguments = defaults.launchArguments
-            suggestions.append(Suggestion(title: "Arguments: \(arguments)", reason: why,
-                                          checked: sure && game.launchArguments == blank.launchArguments) { $0.launchArguments = arguments })
-        }
-        for variable in profile.environment ?? [] {
-            let (name, value) = (variable.name, variable.value)
-            // Only plain values that go with these graphics; one with a place in it ("{gameFolder}") needs the profile.
-            guard variable.whenDriver == nil || variable.whenDriver == choice.rawValue, variable.whenGameVersion == nil,
-                  game.extraEnvironment[name] == nil, !value.contains("{"),
-                  !(launchers && name.hasPrefix(GroupStore.prefix)),
-                  !(name.hasPrefix(GroupStore.prefix) && !GroupLine(value).isOn) else { continue }   // a group the profile has off
-            // A launcher's groups are for the launcher; its games start with the defaults.
-            suggestions.append(Suggestion(title: "Variable: \(name)=\(value)", reason: why, checked: sure) { game in
-                if game.extraEnvironment[name] == nil { game.extraEnvironment[name] = value }
-            })
+        // One suggestion: the game is linked to the profile, so its translator comes along and a later change of the profile
+        // reaches it. What the user has changed stays as it is.
+        let shown = profile.with(profile.option(driver: game.driver))
+        var parts = [shown.defaultDriver == .wineMetalGL ? DriverText.openGLMetal : DriverStore.shared.title(for: shown.defaultDriver.choice)]
+        if let translator = shown.translator { parts.append(translator == Translator.fex ? Translator.fexTitle : Translator.crossArchitectureTitle) }
+        if let preset = shown.windowsPC.flatMap({ WindowsPCStore.shared.pc($0) }) { parts.append("PC \(preset.name)") }
+        if shown.nvidiaDLSS == true { parts.append("DLSS") }
+        if game.startsThrough == nil, !shown.launchArguments.isEmpty { parts.append("arguments \(shown.launchArguments)") }
+        parts += (shown.environment ?? []).map { "\($0.name)=\($0.value)" }
+        suggestions.append(Suggestion(title: "Use the profile of \(profile.name)", reason: "Sets " + parts.joined(separator: ", ") + ". What you changed yourself stays.",
+                                      checked: sure && game.notLinked != true) { GameLibrary.shared.link(profile.id, to: &$0) })
+        if let build = shown.missingBuild {
+            findings.append(Finding(text: "\(profile.name) needs MGT Launcher build \(build) or newer. This is build \(AppUpdate.build).", warning: true))
         }
     }
 

@@ -83,6 +83,10 @@ enum Paths {
     static var profiles: URL { folder("Library/Profiles") }
     static var customProfiles: URL { folder("Library/Profiles/Custom") }
     static var profileOverrides: URL { folder("Library/Profiles/Overrides") }
+    /// A pack of game profiles newer than the app's own (ProfileStore). Made by nobody here: only read when it is there.
+    static var onlineProfiles: URL { profiles.appendingPathComponent("Online/profiles.json") }
+    /// Debug builds: the profiles saved on this Mac (Save as Profile); each counts at once. Made by its writer.
+    static var localProfiles: URL { profiles.appendingPathComponent("Local", isDirectory: true) }
     static var checkedProfiles: URL { profiles.appendingPathComponent("checked.json") }
     /// Debug builds: profile drafts (was Profile Drafts at the top).
     static var profileDrafts: URL { profiles.appendingPathComponent("Drafts", isDirectory: true) }

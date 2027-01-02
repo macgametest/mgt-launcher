@@ -9,9 +9,11 @@
       "catalogId": "1482265668"
     }
   ],
+  "mainProgram": "Build/Final/Bioshock2HD.exe",
   "exeNames": [
     "Bioshock2HD.exe"
   ],
+  "clearPrograms": ["Bioshock2HD.exe"],
   "folderNames": [
     "BioShock 2 Remastered"
   ],

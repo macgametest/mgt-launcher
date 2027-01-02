@@ -3,6 +3,7 @@
  "name": "Kitten Space Agency",
  "order": 37,
  "stores": [],
+ "mainProgram": "KSA.exe",
  "exeNames": [
   "KSA.exe"
  ],

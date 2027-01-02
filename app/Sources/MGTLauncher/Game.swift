@@ -351,7 +351,12 @@ struct BundledProfile: Codable, Identifiable, Equatable {
     var order: Int
     var engineProfile: BuiltInGame?
     var stores: [StoreRef]
+    /// The program MGT Launcher starts, with its place in the game's folder ("bin/x64_dx12/witcher3.exe"). The place says
+    /// where the game's own folder is (ProfileMatcher); a program found elsewhere is still this one by its name.
+    var mainProgram: String?
     var exeNames: [String]
+    /// Its programs whose name no other game has: one of them alone says which game it is.
+    var clearPrograms: [String]?
     /// The game's programs with their roles, for matching (ProfileMatcher) and for finding the game behind a starter
     /// (GameAnalyzer). `exeNames` stays what an installed game is found, started and seen running by. Unset: `exeNames`.
     var programs: [ProfileProgram]?
@@ -427,6 +432,15 @@ struct BundledProfile: Codable, Identifiable, Equatable {
     /// Where the game keeps its shader caches unless the user chooses (CacheLocation: "shared", "gameFolder"); for
     /// games with large ones. Unset: the shared folder.
     var cacheLocation: String?
+    /// The ways this game runs, the recommended one first (ProfileOption): at most three, each with a reason. Unset: the
+    /// settings above are the only one.
+    var options: [ProfileOption]?
+    /// The first build of MGT Launcher the game runs on; Play says so on an older one.
+    var minBuild: Int?
+    /// It runs on older builds too, but better from this one.
+    var betterWith: Int?
+    /// The day the profile was last changed (2027-01-02).
+    var updated: String?
     /// "Allow 4 GB of memory" is on unless the user turns it off: a 32-bit program without the large address aware
     /// flag that runs out of its 2 GB (Ubisoft Connect's browser).
     var largeAddressAware: Bool?
@@ -527,6 +541,10 @@ struct Game: Codable, Identifiable, Equatable {
     var saveOverrides: [String] = []
     /// For custom profiles made from a bundled one ("Duplicate as Custom Profile").
     var basedOn: String?
+    /// The chosen option of its profile, when several have the graphics chosen in Graphics (ProfileOption.id).
+    var profileOption: String?
+    /// What the game took over from that profile (Game.take); nil: linked before builds had it, or not linked.
+    var profileValues: ProfileValues?
     /// The game was installed and then uninstalled in a way that clears its program: it stays in the library until the
     /// user removes it (GameLibrary.isUsed).
     var wasInstalled: Bool?
@@ -714,7 +732,7 @@ struct Game: Codable, Identifiable, Equatable {
         case id, name, builtin, exePath, driver, displayMode, launchArguments
         case coverFile, ownCover, gogID = "gogId", lastPlayed, order
         case source, epicAppName, amazonID = "amazonId", xboxID = "xboxId", epicLaunchWithLogin, backupBeforeLaunch, lastBackup
-        case saveOverrides, basedOn, notLinked, created, wasInstalled
+        case saveOverrides, basedOn, profileOption, profileValues, notLinked, created, wasInstalled
         case extraEnvironment, dllOverrides, hiResDisplay, playDisplay, openOn, fullscreenTakeover, metalFXScale, frameLimit, dxmtFrameLimit, rayTracingOff, dxmtRayTracingOff, metal4Off, hideWine, metalHUD, nvidiaDLSS, largeAddressAware, msyncOff, translator, debugWine, mtld3dCacheOff, cacheLocation, gameModOn, optionalPartsOff, renderer, cloudSync, driverWarningShown
         case prefixChoice, prefixLock, separateFolder, wineSetupID, installFolder
         case recordPipelines
@@ -724,7 +742,7 @@ struct Game: Codable, Identifiable, Equatable {
     }
 
     /// Keys a bundled profile defines; "Reset to Profile Defaults" removes the user's values for these.
-    static let settingKeys: Set<String> = ["name", "driver", "displayMode", "launchArguments", "extraEnvironment", "dllOverrides", "prefixChoice", "wineSetupID", "hiResDisplay",
+    static let settingKeys: Set<String> = ["name", "driver", "profileOption", "displayMode", "launchArguments", "extraEnvironment", "dllOverrides", "prefixChoice", "wineSetupID", "hiResDisplay",
                                           "playDisplay", "openOn", "fullscreenTakeover", "metalFXScale", "frameLimit", "dxmtFrameLimit", "rayTracingOff", "dxmtRayTracingOff", "metal4Off", "hideWine", "metalHUD", "nvidiaDLSS", "largeAddressAware", "msyncOff", "translator", "mtld3dCacheOff", "cacheLocation", "gameModOn", "optionalPartsOff", "renderer", "recordPipelines", "windowsPC", "windowsPCCustom", "dlssPCCustom", "windowsVersion", "machineName", "profileVariablesOff"]
 
     init(from decoder: Decoder) throws {
@@ -757,6 +775,8 @@ struct Game: Codable, Identifiable, Equatable {
         lastBackup = try c.decodeIfPresent(Date.self, forKey: .lastBackup)
         saveOverrides = try c.decodeIfPresent([String].self, forKey: .saveOverrides) ?? []
         basedOn = try c.decodeIfPresent(String.self, forKey: .basedOn)
+        profileOption = try c.decodeIfPresent(String.self, forKey: .profileOption)
+        profileValues = try? c.decodeIfPresent(ProfileValues.self, forKey: .profileValues)
         wasInstalled = try c.decodeIfPresent(Bool.self, forKey: .wasInstalled)
         notLinked = try c.decodeIfPresent(Bool.self, forKey: .notLinked)
         created = try c.decodeIfPresent(Date.self, forKey: .created)

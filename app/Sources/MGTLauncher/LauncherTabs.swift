@@ -618,7 +618,7 @@ final class StoreLaunchers: ObservableObject {
             game.launcherProgram = record.program
             game.launcherInstallFolder = record.folder.flatMap { $0.isEmpty ? nil : $0 }
             game.launcherLaunchCode = record.launchCode.flatMap { $0.isEmpty ? nil : $0 }
-            if let profile = library.launcherGameProfile(game) { GameLibrary.use(profile, for: &game) }
+            if let profile = library.launcherGameProfile(game) { library.link(profile.id, to: &game) }
             library.addCustom(game)
             added.append(record.name)
         }
@@ -683,7 +683,7 @@ final class StoreLaunchers: ObservableObject {
         var game = Self.newTile(record.name, id: record.id, launcher: launcher)
         game.exePath = launcher.exePath
         game.launcherGameFolder = folder
-        if let profile = library.launcherGameProfile(game) { GameLibrary.use(profile, for: &game) }
+        if let profile = library.launcherGameProfile(game) { library.link(profile.id, to: &game) }
         library.addCustom(game)
         added.append(record.name)
     }
@@ -694,7 +694,7 @@ final class StoreLaunchers: ObservableObject {
     }
 
     /// A new tile for a launcher's game: it starts out with the defaults, like any new game, before its profile is
-    /// used (GameLibrary.use) or its files are looked at (GameNotes). The launcher's groups,
+    /// used (GameLibrary.link) or its files are looked at (GameNotes). The launcher's groups,
     /// variables, Windows PC and graphics are for the launcher only (the fast path for protected code, which its own
     /// programs need, keeps its games from running).
     private static func newTile(_ name: String, id: String, launcher: Game) -> Game {

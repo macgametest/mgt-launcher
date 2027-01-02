@@ -9,6 +9,7 @@
   "launcherGames": [
     "ea-app/{E402D891-4E45-4ce9-B41F-DD35864EF170}"
   ],
+  "mainProgram": "starwarsbattlefront.exe",
   "exeNames": [
     "starwarsbattlefront.exe"
   ],

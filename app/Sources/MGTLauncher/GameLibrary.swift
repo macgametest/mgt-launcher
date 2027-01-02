@@ -1,8 +1,9 @@
 import Foundation
 
-/// Every game is a profile. Bundled profiles ship in the app (never modified); the user's changes to
-/// them are stored as overrides. Custom profiles are the user's own. A checkmark decides which
-/// profiles have a tile in the library.
+/// A game's settings come from its profile (ProfileStore: the app's own ones, never modified, and newer ones from the data
+/// folder). A game added since 2027-01-02 is a file of its own, linked to its profile (`basedOn`): it follows the profile
+/// in every setting the user has not changed (ProfileValues). Games from before can be their profile's own entry, with the
+/// user's changes as overrides. A checkmark decides which entries have a tile in the library.
 ///
 /// Application Support/MGT Launcher/Profiles/
 ///   Overrides/<id>.json   only the keys that differ from the bundled profile (+ per-user state)
@@ -19,10 +20,17 @@ final class GameLibrary: ObservableObject {
     @Published private(set) var profiles: [Game] = []
     @Published private(set) var checked: [String: Bool] = [:]
     @Published var loadProblems: [String] = []
-    let bundled: [BundledProfile]
+    /// Every game profile there is (ProfileStore), in order. Read again by `reloadProfiles`.
+    @Published private(set) var bundled: [BundledProfile] = []
+    /// Where a profile is from when it is not the app's own, and the number of the pack in use (0: none).
+    private(set) var profileOrigins: [String: ProfileStore.Origin] = [:]
+    private(set) var profilesNumber = 0
+    private var profilesByID: [String: BundledProfile] = [:]
+    /// What ProfileMatcher compares.
+    private var matchEntries: [ProfileMatcher.Entry] = []
 
     init() {
-        bundled = Self.loadBundled()
+        takeProfiles()
         linkCustomCopies()
         keepRetiredProfiles()
         migrateEditedPCs()
@@ -36,9 +44,42 @@ final class GameLibrary: ObservableObject {
     var games: [Game] { profiles.filter { isChecked($0.id) && isUsed($0) && $0.launcherRemoved == nil } }
 
     /// Each shipped profile's entry as it loads without any change by the user.
-    private lazy var untouched: [String: Game] = Dictionary(bundled.compactMap { profile in
-        Self.game(from: Self.dictionary(profile.defaults)).map { (profile.id, $0) }
-    }) { first, _ in first }
+    private var untouched: [String: Game] = [:]
+
+    /// Reads the profiles; true when they are not the ones in use.
+    @discardableResult
+    private func takeProfiles() -> Bool {
+        let loaded = ProfileStore.load()
+        for problem in loaded.problems where !loadProblems.contains(problem) { loadProblems.append(problem) }
+        (profileOrigins, profilesNumber) = (loaded.origins, loaded.number)
+        let list = loaded.profiles.filter { AppUpdate.isDebug || $0.installer?.debugOnly != true }
+        guard list != bundled else { return false }
+        bundled = list
+        profilesByID = Dictionary(list.map { ($0.id, $0) }) { first, _ in first }
+        matchEntries = list.map(Self.matchEntry)
+        untouched = Dictionary(list.compactMap { profile in
+            Self.game(from: Self.dictionary(Self.defaults(profile))).map { (profile.id, $0) }
+        }) { first, _ in first }
+        return true
+    }
+
+    /// The profiles were changed in the data folder (one saved on this Mac, a newer pack): every game follows at once.
+    func reloadProfiles() {
+        let before = loadProblems.count
+        let changed = takeProfiles()
+        for problem in loadProblems.dropFirst(before) { Engine.shared.report(problem) }
+        guard changed else { return }
+        Engine.shared.report("Game profiles read again: \(bundled.count), \(profileOrigins.count) of them not the app's own")
+        reload()
+        linkNewGames()
+    }
+
+    /// A profile's entry before any change by the user, with the option these graphics use.
+    private static func defaults(_ profile: BundledProfile, overrides: [String: Any] = [:]) -> Game {
+        guard profile.options != nil else { return profile.defaults }
+        let driver = (overrides["driver"] as? String).map { DriverChoice(rawValue: $0) } ?? .automatic
+        return profile.with(profile.option(driver: driver, id: overrides["profileOption"] as? String)).defaults
+    }
 
     /// False only for a shipped profile's entry that nobody used: no program, no download (running or paused), in no
     /// list, and nothing in it differs from the profile but what the app fills in by itself (its cover and place, and
@@ -64,20 +105,23 @@ final class GameLibrary: ObservableObject {
 
     func game(_ id: String) -> Game? { profiles.first { $0.id == id } }
 
-    func isBundled(_ id: String) -> Bool { bundled.contains { $0.id == id } }
+    func isBundled(_ id: String) -> Bool { profilesByID[id] != nil }
 
-    /// The bundled profile behind a game: its own, or the one a custom duplicate was made from.
+    /// The profile behind a game, the one it is linked to or its own entry's, with the settings that go with the game's
+    /// graphics (ProfileOption) in place.
     func profile(for game: Game) -> BundledProfile? {
-        bundled.first { $0.id == game.id } ?? game.basedOn.flatMap { base in bundled.first { $0.id == base } }
+        if let chosen = game.basedOn.flatMap({ profilesByID[$0] }) { return chosen.forGame(game) }
+        return game.notLinked == true ? nil : profilesByID[game.id]?.forGame(game)
     }
 
     func isChecked(_ id: String) -> Bool {
         if let value = checked[id] { return value }
-        return bundled.first { $0.id == id }?.checkedByDefault ?? true
+        return profilesByID[id]?.checkedByDefault ?? true
     }
 
     func hasOverrides(_ id: String) -> Bool {
-        guard isBundled(id) else { return false }
+        guard let game = game(id), game.notLinked != true else { return false }
+        if game.basedOn != nil || !isBundled(id) { return atProfileDefaults(game).map { $0 != game } ?? false }
         return !Set(readOverrides(id).keys).isDisjoint(with: Game.settingKeys)
     }
 
@@ -117,21 +161,19 @@ final class GameLibrary: ObservableObject {
         return ProfileMatcher.match(question, in: matchEntries).sureID.flatMap(bundledProfile(id:))
     }
 
-    func bundledProfile(id: String) -> BundledProfile? { bundled.first { $0.id == id } }
+    func bundledProfile(id: String) -> BundledProfile? { profilesByID[id] }
 
-    /// What ProfileMatcher compares.
-    private var matchEntries: [ProfileMatcher.Entry] {
-        bundled.map { profile in
-            var stores: [String: Set<String>] = [:]
-            for ref in profile.stores {
-                stores[ref.store.rawValue, default: []].formUnion([ref.id, ref.catalogId].compactMap { $0 })
-            }
-            return ProfileMatcher.Entry(id: profile.id,
-                                        titles: Set(([profile.name] + (profile.titles ?? [])).map(Self.titleKey).filter { !$0.isEmpty }),
-                                        folders: Set((profile.folderNames ?? []).map { Stores.key($0) }),
-                                        programs: profile.matchingPrograms, stores: stores,
-                                        launcherGames: Set(profile.launcherGames ?? []))
+    private static func matchEntry(_ profile: BundledProfile) -> ProfileMatcher.Entry {
+        var stores: [String: Set<String>] = [:]
+        for ref in profile.stores {
+            stores[ref.store.rawValue, default: []].formUnion([ref.id, ref.catalogId].compactMap { $0 })
         }
+        return ProfileMatcher.Entry(id: profile.id,
+                                    titles: Set(([profile.name] + (profile.titles ?? [])).map(titleKey).filter { !$0.isEmpty }),
+                                    folders: Set((profile.folderNames ?? []).map { Stores.key($0) }),
+                                    programs: profile.matchingPrograms, stores: stores,
+                                    launcherGames: Set(profile.launcherGames ?? []),
+                                    mainProgram: profile.mainProgram, clear: Set((profile.clearPrograms ?? []).map { $0.lowercased() }))
     }
 
     /// The programs GameAnalyzer looks for near another one. A store launcher is no game.
@@ -144,9 +186,10 @@ final class GameLibrary: ObservableObject {
     }
 
     /// The profile a game fits, by its ids, title and program. `near`: GameFacts.profiles. Nothing is changed.
-    func match(_ game: Game, near: [String] = []) -> ProfileMatcher.Answer {
+    /// `stores`: ids read from the game's files (GameFolderLook.storeIDs).
+    func match(_ game: Game, near: [String] = [], stores: [String: String] = [:]) -> ProfileMatcher.Answer {
         var question = ProfileMatcher.Question(title: Self.titleKey(game.name), near: near)
-        for store in Store.allCases { question.stores[store.rawValue] = game.storeID(store) }
+        for store in Store.allCases { question.stores[store.rawValue] = game.storeID(store) ?? stores[store.rawValue] }
         if let launcher = game.startsThrough, let id = game.launcherGameID {
             question.launcherGame = "\(profile(for: self.game(launcher) ?? Game())?.id ?? launcher)/\(id)"
         }
@@ -161,13 +204,15 @@ final class GameLibrary: ObservableObject {
     /// The same, and when the program alone doesn't say it, looks for a profile's game near it (an added launcher's
     /// game). At most 2 seconds; without an answer in that time there is no match from the files.
     func findMatch(_ game: Game) async -> ProfileMatcher.Answer {
-        let answer = match(game)
+        var stores: [String: String] = [:]
+        if let exe = game.exeURL, case .done(let ids) = await GameAnalyzer.timed(exe, seconds: 2, { _ in GameFolderLook.storeIDs(near: exe) }) { stores = ids }
+        let answer = match(game, stores: stores)
         if answer.sureID != nil { return answer }
         var lookup = GameLookup.make(for: game, parts: .profilesOnly)
         guard lookup.program != nil else { return answer }
         lookup.limits = GameLookup.Limits(seconds: 2, depth: 4, programDepth: 4, entries: 5000)
         let facts = await GameAnalyzer.look(lookup)
-        return facts.profiles.isEmpty ? answer : match(game, near: facts.profiles)
+        return facts.profiles.isEmpty ? answer : match(game, near: facts.profiles, stores: stores)
     }
 
     /// The profile a store launcher's game surely fits: by the launcher's id for it, else by its title and its program
@@ -180,41 +225,89 @@ final class GameLibrary: ObservableObject {
         return id.flatMap(bundledProfile(id:)).flatMap { $0.installer == nil ? $0 : nil }
     }
 
-    /// A store launcher's new tile starts as its game's profile says. Graphics, translator and variables come from the
-    /// profile itself (`basedOn`). Its arguments are left out: the launcher decides those.
-    static func use(_ profile: BundledProfile, for game: inout Game) {
-        let defaults = profile.defaults
-        game.basedOn = profile.id
-        (game.windowsPC, game.windowsVersion, game.machineName) = (defaults.windowsPC, defaults.windowsVersion, defaults.machineName)
-        (game.nvidiaDLSS, game.largeAddressAware) = (defaults.nvidiaDLSS, defaults.largeAddressAware)
-        Engine.shared.report("\(game.name): starts with the settings of its profile (\(profile.name))")
-    }
-
-    /// The profile a custom game is linked to at start-up: its program name must match and its folder name or title
-    /// confirm it (a program name alone, "game.exe", is not enough). Never one the user chose a custom profile over.
-    func bundledProfileToLink(_ custom: Game) -> BundledProfile? {
-        // A custom game with a bundled profile's own id (left when that profile was retired) is that game.
-        if let same = bundled.first(where: { $0.id == custom.id }) { return same }
-        guard custom.basedOn == nil, custom.notLinked != true, let exe = custom.exeURL else { return nil }
-        // A store launcher's game is its own entry, never a copy of a profile: Ubisoft Connect's game tiles start
-        // the launcher's own program (StoreLaunchers), which would otherwise match the launcher's profile.
-        if custom.startsThrough != nil { return nil }
-        if let profile = bundledProfileStrict(matching: exe) { return profile }
-        let name = exe.lastPathComponent.lowercased()
-        guard let profile = bundledProfile(titled: custom.name),
-              profile.exeNames.contains(where: { $0.lowercased() == name }) else { return nil }
-        return profile
-    }
-
-    /// Like bundledProfile(matching:), but only when the folder name confirms it (used for linking).
-    func bundledProfileStrict(matching exe: URL) -> BundledProfile? {
-        let name = exe.lastPathComponent.lowercased()
-        let folder = Stores.key(exe.deletingLastPathComponent().lastPathComponent)
-        return bundled.first { profile in
-            profile.exeNames.contains { $0.lowercased() == name }
-                && (profile.folderNames ?? []).contains { Stores.key($0) == folder }
+    /// The profiles that may fit a game, the surest first: for the list a user chooses from (SelectProfileSheet).
+    func likelyProfiles(_ game: Game) -> [String] {
+        switch match(game) {
+        case .sure(let id), .offered(let id): return [id]
+        case .several(let ids): return ids
+        case .none: return []
         }
     }
+
+    // MARK: Linking a game to its profile
+
+    /// Links a game to a profile: graphics, translator and variables come from the profile itself (`basedOn`), the PC,
+    /// DLSS, arguments and window mode are taken over where the user has set nothing. The name, the program, the cover and
+    /// the store ids stay the game's own.
+    func link(_ id: String, to game: inout Game) {
+        guard let base = bundledProfile(id: id) else { return }
+        game.notLinked = nil
+        // A profile's own entry: its settings are its defaults, only the user's changes are kept (writeOverrides).
+        guard game.id != id else { return }
+        game.basedOn = id
+        if base.options?.contains(where: { $0.id == game.profileOption }) != true { game.profileOption = nil }
+        let values = base.forGame(game).values(for: game)
+        game.take(values, from: game.profileValues ?? ownValues(game))
+        game.profileValues = values
+        game.dlssDefaultOpen = false
+    }
+
+    /// What a game has before it is linked: a profile's own entry its profile's values, any other none.
+    private func ownValues(_ game: Game) -> ProfileValues {
+        profilesByID[game.id].map { $0.forGame(game).values(for: game) } ?? ProfileValues()
+    }
+
+    /// Takes a game off its profile: what it took over goes, the user's own changes stay. `forGood`: the user wants none,
+    /// so it is never linked by itself again.
+    func unlink(_ game: inout Game, forGood: Bool) {
+        let values = game.profileValues ?? profile(for: game)?.values(for: game) ?? ProfileValues()
+        (game.basedOn, game.profileValues, game.profileOption) = (nil, nil, nil)
+        game.notLinked = forGood ? true : nil
+        // A profile's own entry goes back to that profile's values, unless the user wants none.
+        game.take(forGood ? ProfileValues() : ownValues(game), from: values)
+    }
+
+    /// A game that was just added and never played, whose profile is sure. A played one is only offered its profile
+    /// (`profileToOffer`): what runs is not changed by itself. A store launcher's game has its own way (launcherGameProfile).
+    private func linkIfNew(_ game: inout Game) {
+        guard game.basedOn == nil, game.notLinked != true, game.startsThrough == nil, game.lastPlayed == nil, !game.exePath.isEmpty,
+              !isBundled(game.id), let profile = match(game).sureID.flatMap(bundledProfile(id:)), profile.installer == nil else { return }
+        if game.driver == NewGameGraphics.choice { game.driver = .automatic }
+        link(profile.id, to: &game)
+        Engine.shared.report("\(game.name): uses the game profile \(profile.name)")
+    }
+
+    /// Games added before there was a profile for them and never played: linked now (at the app's start, and when a profile
+    /// came while it runs).
+    func linkNewGames() {
+        for stored in customProfiles {
+            var game = stored
+            linkIfNew(&game)
+            if game.basedOn != nil, game != stored { save(game) }
+        }
+    }
+
+    /// A profile that surely fits a game which has none.
+    func profileToOffer(_ game: Game) -> BundledProfile? {
+        guard profile(for: game) == nil, game.notLinked != true, !StoreLaunchers.isLauncher(game) else { return nil }
+        if game.startsThrough != nil { return launcherGameProfile(game) }
+        return match(game).sureID.flatMap(bundledProfile(id:)).flatMap { $0.installer == nil ? $0 : nil }
+    }
+
+    /// A linked game follows its profile. Linked by an earlier build: from now on. Returns what changed in the settings
+    /// (an empty text: only what it remembers of the profile); nil: nothing to write.
+    private func followProfile(_ game: inout Game) -> String? {
+        guard game.basedOn != nil, let values = profile(for: game)?.values(for: game), values != game.profileValues else { return nil }
+        let before = game
+        if let old = game.profileValues { game.take(values, from: old) }
+        game.profileValues = values
+        var same = before
+        same.profileValues = values
+        return same == game ? "" : "\(game.name): its game profile has new settings; what you changed yourself stays"
+    }
+
+    /// The custom game left when its profile was retired has the profile's own id: it becomes that profile's entry again.
+    private func bundledProfileToLink(_ custom: Game) -> BundledProfile? { profilesByID[custom.id] }
 
     /// The game already in the profiles for this executable path, if any.
     func game(forExe path: String) -> Game? {
@@ -236,10 +329,12 @@ final class GameLibrary: ObservableObject {
         if !game.exePath.isEmpty, self.game(game.id)?.exePath != game.exePath || !game.isInstalled {
             GameFiles.shared.refresh(game.exePath)
         }
-        if let profile = bundled.first(where: { $0.id == game.id }) {
+        if let profile = profilesByID[game.id] {
             writeOverrides(game, profile: profile)
         } else {
             if game.created == nil { game.created = Date() }
+            // Installed, imported or pointed at another program: now its files say which game it is.
+            if stored?.exePath != game.exePath { linkIfNew(&game) }
             // The user chose a PC or DLSS before the game's files were looked at: that counts.
             if let stored, stored.dlssDefaultOpen, game.dlssDefaultOpen,
                game.nvidiaDLSS != stored.nvidiaDLSS || game.windowsPC != stored.windowsPC
@@ -283,6 +378,7 @@ final class GameLibrary: ObservableObject {
         // Adding a game is a user action: read its .exe now. A path once recorded as missing (an unplugged drive, an
         // earlier copy) would otherwise keep the game "not installed", and the store window kept offering Install.
         if !game.exePath.isEmpty { GameFiles.shared.refresh(game.exePath) }
+        linkIfNew(&game)
         // A new game without a choice of its own may get DLSS by default once its files were looked at (GameNotes).
         game.dlssDefaultOpen = isNew && !dlssChosen && profile(for: game) == nil && !game.nvidiaDLSS && game.windowsPC == nil
             && game.windowsPCCustom.isEmpty
@@ -335,9 +431,27 @@ final class GameLibrary: ObservableObject {
         reload()
     }
 
+    /// A linked game with every setting as its profile says; nil for a game without a profile. Its name stays, and a store
+    /// launcher's game keeps its arguments and its Wine setup, which the launcher decides.
+    private func atProfileDefaults(_ game: Game) -> Game? {
+        guard let base = game.basedOn, bundledProfile(id: base) != nil else { return nil }
+        var values = Self.dictionary(game)
+        let kept: Set<String> = game.startsThrough == nil ? ["name"] : ["name", "launchArguments", "prefixChoice", "wineSetupID"]
+        for key in Game.settingKeys.subtracting(kept) { values.removeValue(forKey: key) }
+        values.removeValue(forKey: "profileValues")
+        guard var reset = Self.game(from: values) else { return nil }
+        reset.profileValues = ProfileValues()
+        link(base, to: &reset)
+        return reset
+    }
+
     /// Drops the user's setting overrides; keeps per-user state (exe path, play time, cover, saves).
     func resetToProfileDefaults(_ id: String) {
-        guard isBundled(id) else { return }
+        guard let game = game(id), game.notLinked != true else { return }
+        if game.basedOn != nil || !isBundled(id) {
+            if let reset = atProfileDefaults(game) { save(reset) }
+            return
+        }
         var overrides = readOverrides(id)
         for key in Game.settingKeys { overrides.removeValue(forKey: key) }
         writeOverrideDictionary(overrides, id: id)
@@ -350,7 +464,7 @@ final class GameLibrary: ObservableObject {
         var copy = original
         copy.id = UUID().uuidString
         copy.name = "\(original.name) (Custom)"
-        copy.basedOn = isBundled(id) ? id : original.basedOn
+        copy.basedOn = original.basedOn ?? (isBundled(id) && original.notLinked != true ? id : nil)
         copy.created = Date()
         copy.lastPlayed = nil
         copy.lastBackup = nil
@@ -376,20 +490,30 @@ final class GameLibrary: ObservableObject {
     func reload() {
         var loaded: [Game] = []
         var problems: [String] = []
+        var followed = Set<String>()
         for profile in bundled {
-            var dictionary = Self.dictionary(profile.defaults)
-            for (key, value) in readOverrides(profile.id) { dictionary[key] = value }
-            if let game = Self.game(from: dictionary) {
+            let overrides = readOverrides(profile.id)
+            let defaults = Self.defaults(profile, overrides: overrides)
+            var dictionary = Self.dictionary(defaults)
+            for (key, value) in overrides { dictionary[key] = value }
+            if var game = Self.game(from: dictionary) {
+                // An entry the user gave another profile.
+                if followProfile(&game) != nil { followed.insert(game.id) }
                 loaded.append(game)
             } else {
                 problems.append("The saved changes for \(profile.name) could not be read; using the profile defaults.")
-                loaded.append(profile.defaults)
+                loaded.append(defaults)
             }
         }
         let files = (try? FileManager.default.contentsOfDirectory(at: Paths.customProfiles, includingPropertiesForKeys: nil)) ?? []
         for file in files where file.pathExtension == "json" {
             do {
-                loaded.append(try JSONDecoder.iso.decode(Game.self, from: Data(contentsOf: file)))
+                var game = try JSONDecoder.iso.decode(Game.self, from: Data(contentsOf: file))
+                if let change = followProfile(&game) {
+                    followed.insert(game.id)
+                    if !change.isEmpty { Engine.append("\(Date()) \(change)\n", to: Paths.appLog) }   // (also runs while the library is first made)
+                }
+                loaded.append(game)
             } catch {
                 let aside = file.appendingPathExtension("corrupt")
                 try? FileManager.default.moveItem(at: file, to: aside)
@@ -405,9 +529,9 @@ final class GameLibrary: ObservableObject {
         normalizeChecked()
         // Paths saved before they were relative (a copy, an import, another data folder): those games are written
         // once in the new form, quietly (nothing else about them changes).
-        for id in Game.takeOlderPathIDs() {
+        for id in Game.takeOlderPathIDs().union(followed) {
             guard let game = profiles.first(where: { $0.id == id }) else { continue }
-            if let profile = bundled.first(where: { $0.id == id }) { writeOverrides(game, profile: profile) }
+            if let profile = profilesByID[id] { writeOverrides(game, profile: profile) }
             else { write(game, to: customFile(id)) }
         }
         // A store launcher's games saved with full Mac paths: the ones on its games drive are written once in the
@@ -434,25 +558,20 @@ final class GameLibrary: ObservableObject {
         }
     }
 
-    private static func loadBundled() -> [BundledProfile] {
-        let folder = Paths.resources.appendingPathComponent("Profiles", isDirectory: true)
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        return files.filter { $0.pathExtension == "json" }
-            .compactMap { try? JSONDecoder().decode(BundledProfile.self, from: Data(contentsOf: $0)) }
-            .filter { AppUpdate.isDebug || $0.installer?.debugOnly != true }
-            .sorted { $0.order < $1.order }
-    }
-
     // MARK: Overrides
 
     /// Stores only what differs from the bundled defaults, so later app updates can change the rest.
     private func writeOverrides(_ game: Game, profile: BundledProfile) {
-        let defaults = Self.dictionary(profile.defaults)
+        let defaults = Self.dictionary(profile.forGame(game).defaults)
         let current = Self.dictionary(game)
         var overrides: [String: Any] = [:]
         for (key, value) in current where key != "id" {
             if let base = defaults[key], Self.same(base, value) { continue }
             overrides[key] = value
+        }
+        // With another profile, or none, an empty value is not this profile's (a null is read as empty).
+        if game.basedOn != nil || game.notLinked == true {
+            for key in ["windowsPC", "windowsVersion", "machineName"] where current[key] == nil && defaults[key] != nil { overrides[key] = NSNull() }
         }
         // A setting the user changed back to the default is no longer an override.
         writeOverrideDictionary(overrides, id: profile.id)
@@ -561,12 +680,11 @@ final class GameLibrary: ObservableObject {
         }
     }
 
-    // MARK: Linking self-added copies to bundled profiles
+    // MARK: A retired profile's game
 
-    /// A game the user added from a folder before its bundled profile existed (e.g. Detroit) becomes
-    /// that profile: exe path, saves, backups, cover and play time are kept, changed
-    /// settings become overrides, and no second tile appears. The custom file is moved to
-    /// Profiles/Custom/.linked/, not deleted.
+    /// A game kept as a custom one when its profile was retired (it has the profile's own id) becomes the profile's entry
+    /// again: exe path, saves, backups, cover and play time are kept, changed settings become overrides. The custom file is
+    /// moved to Profiles/Custom/.linked/, not deleted. Any other game is linked in place (`link`).
     private func linkCustomCopies() {
         let fm = FileManager.default
         let linked = Paths.customProfiles.appendingPathComponent(".linked", isDirectory: true)

@@ -9,9 +9,11 @@
       "catalogId": "1627372090"
     }
   ],
+  "mainProgram": "CONTROLResonant.exe",
   "exeNames": [
     "CONTROLResonant.exe"
   ],
+  "clearPrograms": ["CONTROLResonant.exe"],
   "folderNames": [
     "CONTROL Resonant"
   ],

@@ -9,9 +9,11 @@
   "launcherGames": [
     "ea-app/{E1EB9F56-AFE2-4204-B28F-AD8DA793B9F4}"
   ],
+  "mainProgram": "DragonAge2.exe",
   "exeNames": [
     "DragonAge2.exe"
   ],
+  "clearPrograms": ["DragonAge2.exe"],
   "folderNames": [
     "Dragon Age II"
   ],

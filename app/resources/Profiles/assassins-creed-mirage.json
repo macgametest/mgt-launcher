@@ -6,9 +6,11 @@
   "launcherGames": [
     "ubisoft-connect/6100"
   ],
+  "mainProgram": "ACMirage.exe",
   "exeNames": [
     "ACMirage.exe"
   ],
+  "clearPrograms": ["ACMirage.exe"],
   "folderNames": [
     "Assassin's Creed Mirage"
   ],

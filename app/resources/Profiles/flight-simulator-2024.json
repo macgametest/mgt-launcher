@@ -8,9 +8,11 @@
       "id": "9P38D19T7LRV"
     }
   ],
+  "mainProgram": "FlightSimulator2024.exe",
   "exeNames": [
     "FlightSimulator2024.exe"
   ],
+  "clearPrograms": ["FlightSimulator2024.exe"],
   "folderNames": [
     "Microsoft Flight Simulator 2024"
   ],

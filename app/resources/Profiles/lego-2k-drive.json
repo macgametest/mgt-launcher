@@ -8,9 +8,11 @@
       "id": "86982262b877446db74928dce458c3e7"
     }
   ],
+  "mainProgram": "LEGO2KDrive.exe",
   "exeNames": [
     "LEGO2KDrive.exe"
   ],
+  "clearPrograms": ["LEGO2KDrive.exe"],
   "folderNames": [
     "Lego2KDrive"
   ],

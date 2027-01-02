@@ -134,6 +134,12 @@ struct GameWindow: View {
                     if draft.driver == savedDriver { draft.driver = saved.driver }
                     savedDriver = saved.driver
                 }
+                // Its profile changed while the window was open.
+                if draft.basedOn == saved.basedOn, draft.driver == saved.driver, draft.profileOption == saved.profileOption,
+                   let values = saved.profileValues, values != draft.profileValues {
+                    if let old = draft.profileValues { draft.take(values, from: old) }
+                    draft.profileValues = values
+                }
                 if draft.coverFile == nil { draft.coverFile = saved.coverFile }
                 if !draft.isInstalled && saved.isInstalled {
                     draft.exePath = saved.exePath
@@ -151,6 +157,9 @@ struct GameWindow: View {
                 leftColumn
                 VStack(alignment: .leading, spacing: 16) {
                     nameRow
+                    if draft.exeURL != nil || draft.startsThrough != nil || profile != nil, !StoreLaunchers.isLauncher(draft) {
+                        ProfileRow(game: $draft, adding: adding != nil).padding(.leading, 6)
+                    }
                     Divider()
                     graphicsSection
                     Divider()
@@ -202,7 +211,7 @@ struct GameWindow: View {
     }
 
     private var graphicsMenu: some View {
-        GraphicsMenu(selection: $draft.driver, game: draft,
+        GraphicsMenu(game: draft, choose: { draft.chooseGraphics($0, option: $1) },
                      help: graphicsSentence(draft.driver == .automatic ? Automatic.pick(for: draft) : nil))
             .disabled(saved.map { OfflineShaderBuild.shared.lockReason($0) != nil } ?? false)
     }
@@ -299,13 +308,10 @@ struct GameWindow: View {
             }
             .padding(.leading, 6)
         }
-        // A launcher's game: a tile from before its profile was used by itself, or one without a profile.
-        if adding == nil, draft.startsThrough != nil, profile == nil {
-            if let known = library.launcherGameProfile(draft) {
-                Hint("There is a profile for \(known.name). Analyze… (in Advanced) can set it up with it.").padding(.leading, 6)
-            } else if let found = GameNotes.shared.summary(for: draft) {
-                Hint("No profile for this game yet. Found: \(found). Analyze… (in Advanced) can suggest more.").padding(.leading, 6)
-            }
+        // A launcher's game without a profile.
+        if adding == nil, draft.startsThrough != nil, profile == nil, library.profileToOffer(draft) == nil,
+           let found = GameNotes.shared.summary(for: draft) {
+            Hint("No profile for this game yet. Found: \(found). Analyze… (in Advanced) can suggest more.").padding(.leading, 6)
         }
         if let warning = draft.graphicsWarning(draft.driver) { Hint(warning, warning: true) }
         if let card = dlssBlocker { Hint(dlssText(card), warning: draft.nvidiaDLSS) }
@@ -632,7 +638,7 @@ struct GameWindow: View {
             if AppUpdate.isDebug, adding == nil {
                 Button { savingProfile = true } label: { Label("Save as Profile…", systemImage: "square.and.arrow.down") }
                     .buttonStyle(QuietButtonStyle(fullWidth: true))
-                    .help("Debug: save this window's settings for the selected graphics (\(drivers.title(for: draft.resolvedDriver))) as a profile draft, with a result and notes")
+                    .help("Debug: save this window's settings for the selected graphics (\(drivers.title(for: draft.resolvedDriver))) as a profile on this Mac, with a result and notes")
                     .sheet(isPresented: $savingProfile) {
                         SaveProfileSheet(game: draft, profile: profile, onSaved: loadDraftResults).quietFocus()
                     }
@@ -642,7 +648,7 @@ struct GameWindow: View {
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .mgtReloadFromDisk)) { _ in loadDraftResults() }
             }
-            if let note = profile?.shortNote, isBundled || draft.startsThrough != nil {
+            if let note = profile?.shortNote, adding == nil {
                 Text(note).font(.system(size: 11)).foregroundStyle(Theme.textSecondary).lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -770,7 +776,7 @@ struct GameWindow: View {
             Button("Duplicate as Custom") {
                 if let copy = library.duplicateAsCustom(draft.id) { GameWindows.open(copy.id, with: openWindow) }
             }
-            if isBundled {
+            if isBundled || draft.basedOn != nil {
                 Button("Reset to Profile Defaults") {
                     library.resetToProfileDefaults(draft.id)
                     if let reset = library.game(draft.id) { draft = reset }
@@ -811,7 +817,7 @@ struct GameWindow: View {
         }
     }
 
-    /// Debug builds: the results of this game's profile draft, shown in the Graphics drivers list.
+    /// Debug builds: the results in this Mac's own profile of the game, shown in the Graphics drivers list.
     private func loadDraftResults() {
         draftResults = ProfileDrafts.results(ProfileDrafts.profileID(for: draft, profile: profile))
     }
@@ -820,6 +826,7 @@ struct GameWindow: View {
     /// read again from disk, after a hand or agent edit (a refresh button, nothing automatic). A window
     /// with unsaved changes asks before it takes the record from disk.
     private func reloadFromDisk() {
+        library.reloadProfiles()
         let unsaved = hasChanges
         library.reload()
         DriverStore.shared.reload()

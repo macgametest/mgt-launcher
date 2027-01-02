@@ -8,9 +8,11 @@
       "id": "Wombat"
     }
   ],
+  "mainProgram": "en_us/client/bin/pc/wwzRetailEgs.exe",
   "exeNames": [
     "wwzRetailEgs.exe"
   ],
+  "clearPrograms": ["wwzRetailEgs.exe"],
   "folderNames": [
     "WorldWarZ"
   ],

@@ -147,7 +147,7 @@ final class GameNotes {
         if now.dlssDefaultOpen, Self.isLaunchersWithoutProfile(now), facts.programs.count == 1, let program = facts.programs.first,
            let profile = GameLibrary.shared.launcherGameProfile(now, program: URL(fileURLWithPath: program.path)) {
             now.dlssDefaultOpen = false
-            GameLibrary.use(profile, for: &now)
+            GameLibrary.shared.link(profile.id, to: &now)
             GameLibrary.shared.save(now)
         }
         if now.startsByLauncherLink || Self.isLaunchersWithoutProfile(now) { await note(facts, for: now) }

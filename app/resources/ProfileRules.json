@@ -1,0 +1,17 @@
+{
+  "about": "What a profile that comes from outside the app (a pack, ProfileStore) may hold. Read by the app and by app/scripts/profiles.py. Nothing here may start or load a program.",
+  "fields": [
+    "id", "name", "order", "titles", "searchNames", "stores", "launcherGames", "folderNames",
+    "mainProgram", "exeNames", "programs", "clearPrograms",
+    "defaultDriver", "translator", "windowsPC", "windowsVersion", "machineName", "nvidiaDLSS", "launchArguments", "argPresets", "environment",
+    "largeAddressAware", "cacheLocation", "gameShaderCache", "graphics", "releaseGraphics",
+    "displayMode", "displayModeNote", "options", "minBuild", "betterWith",
+    "extras", "saveHints", "status", "note", "shortNote", "checkedByDefault", "antiCheat", "testedResults", "communitySummary", "updated"
+  ],
+  "variables": [
+    "FEX_DISABLEL2CACHE", "FEX_STRICTINPROCESSSPLITLOCKS", "FEX_X87REDUCEDPRECISION",
+    "MGT_DLL_LAYERS", "MGT_DONOTRUN", "MGT_FEX_L2_MB", "MGT_FEX_WRITABLE_MAXINST", "MGT_GROUP_FEX_FAST", "MGT_HIDEFILE",
+    "MGT_NO_HOME", "MGT_VIDEO_IN_MEMORY", "MGT_WAKE_DELAY", "MGT_X64_PC",
+    "WINEDLLOVERRIDES", "WINEMETALGL_EMULATE_MODES", "XGR_STRICT_MANUAL_QUEUES"
+  ]
+}

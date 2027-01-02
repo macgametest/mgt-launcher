@@ -6,9 +6,11 @@
   "launcherGames": [
     "ubisoft-connect/5266"
   ],
+  "mainProgram": "FarCry6.exe",
   "exeNames": [
     "FarCry6.exe"
   ],
+  "clearPrograms": ["FarCry6.exe"],
   "folderNames": [
     "Far Cry 6"
   ],

@@ -10,10 +10,12 @@
       "url": "https://www.gog.com/game/fallout_3_game_of_the_year_edition_game"
     }
   ],
+  "mainProgram": "Fallout3.exe",
   "exeNames": [
     "Fallout3.exe",
     "FalloutLauncher.exe"
   ],
+  "clearPrograms": ["Fallout3.exe"],
   "programs": [{"name": "Fallout3.exe", "role": "game"}, {"name": "FalloutLauncher.exe", "role": "starter"}],
   "defaultDriver": "mtld3d",
   "displayMode": "windowed",

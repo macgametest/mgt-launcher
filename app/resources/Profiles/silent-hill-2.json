@@ -12,6 +12,7 @@
       "catalogId": "2051029707"
     }
   ],
+  "mainProgram": "SHProto.exe",
   "exeNames": [
     "SHProto.exe",
     "SHProto-Win64-Shipping.exe"

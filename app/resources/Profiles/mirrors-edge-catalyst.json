@@ -6,9 +6,11 @@
   "launcherGames": [
     "ea-app/{12228a0d-f6ad-4691-82af-d2c643424468}"
   ],
+  "mainProgram": "MirrorsEdgeCatalyst.exe",
   "exeNames": [
     "MirrorsEdgeCatalyst.exe"
   ],
+  "clearPrograms": ["MirrorsEdgeCatalyst.exe"],
   "folderNames": [
     "Mirrors Edge Catalyst"
   ],

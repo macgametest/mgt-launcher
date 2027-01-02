@@ -55,10 +55,13 @@ enum GraphicsOptions {
     }
 }
 
-/// The Graphics combobox: Automatic with its reason, DirectX & OpenGL, Vulkan, Custom Vulkan Driver….
+/// The Graphics combobox: Automatic with its reason, the ways the game's profile knows when there are several, DirectX &
+/// OpenGL, Vulkan, Custom Vulkan Driver….
 struct GraphicsMenu: View {
-    @Binding var selection: DriverChoice
     var game: Game
+    /// The chosen graphics, and the profile's option when one was picked (Game.chooseGraphics).
+    var choose: (DriverChoice, String?) -> Void
+    private var selection: DriverChoice { game.driver }
     /// The tooltip; nil: the menu's full title (it can be shortened in the button).
     var help: String? = nil
     @ObservedObject private var drivers = DriverStore.shared
@@ -69,10 +72,22 @@ struct GraphicsMenu: View {
     var body: some View {
         Menu {
             Button {
-                selection = .automatic
+                choose(.automatic, nil)
             } label: {
                 item(selection == .automatic, "Automatic (recommended)")
                 Text(pick.reason)
+            }
+            if let options = profileOptions {
+                Section("Known to run this game") {
+                    ForEach(options) { option in
+                        Button {
+                            choose(option.driver.choice, option.id)
+                        } label: {
+                            item(isSelected(option, of: options), option.title ?? drivers.title(for: option.driver.choice))
+                            if let line = optionLine(option) { Text(line) }
+                        }
+                    }
+                }
             }
             if let limit = game.graphicsLimit {
                 // A game its profile limits: only those graphics.
@@ -107,6 +122,23 @@ struct GraphicsMenu: View {
         .help(help ?? title)
     }
 
+    /// The options of the game's profile; nil with fewer than two.
+    private var profileOptions: [ProfileOption]? {
+        guard let id = GameLibrary.shared.profile(for: game)?.id, let options = GameLibrary.shared.bundledProfile(id: id)?.options,
+              options.count > 1 else { return nil }
+        return options
+    }
+
+    private func isSelected(_ option: ProfileOption, of options: [ProfileOption]) -> Bool {
+        guard selection != .automatic, option.driver.choice == selection else { return false }
+        return option.id == game.profileOption || (game.profileOption == nil && options.first { $0.driver.choice == selection }?.id == option.id)
+    }
+
+    private func optionLine(_ option: ProfileOption) -> String? {
+        if let build = option.minBuild, build > ProfileStore.build { return "Needs build \(build)" }
+        return option.note
+    }
+
     /// GraphicsOptions.debugChoices, the Direct3D drop-ins and other MGT Kilns (any other Vulkan drop-in is a custom Vulkan
     /// driver and stays under Vulkan), newest first; on the same day by name.
     private var debugDrivers: [DriverChoice] {
@@ -126,7 +158,7 @@ struct GraphicsMenu: View {
 
     private func row(_ choice: DriverChoice) -> some View {
         Button {
-            selection = choice
+            choose(choice, nil)
         } label: {
             item(selection == choice, drivers.title(for: choice))
             if game.graphicsWarning(choice) != nil {

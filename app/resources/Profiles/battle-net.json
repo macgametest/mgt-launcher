@@ -3,6 +3,7 @@
   "name": "Battle.net",
   "order": 41,
   "stores": [],
+  "mainProgram": "Battle.net Launcher.exe",
   "exeNames": [
     "Battle.net Launcher.exe"
   ],

@@ -9,9 +9,11 @@
       "namespace": "7dee3ddeac7d427eb35def472be64d9c"
     }
   ],
+  "mainProgram": "Deathloop.exe",
   "exeNames": [
     "Deathloop.exe"
   ],
+  "clearPrograms": ["Deathloop.exe"],
   "defaultDriver": "d3dmetal",
   "displayMode": "windowed",
   "launchArguments": "",

@@ -64,6 +64,13 @@ final class Launcher: ObservableObject {
             Alerts.show("\(requested.name) is a copy of a launcher", "Start the launcher from its own tab. A copy would open the same Wine setup a second time.")
             return false
         }
+        // Its profile says the game needs a newer MGT Launcher: said, never refused (the number could be wrong).
+        if let profile = library.profile(for: requested), let build = profile.missingBuild {
+            let answer = Alerts.show("\(requested.name) needs a newer MGT Launcher",
+                                     "It needs build \(build) or newer, this is build \(AppUpdate.build). Without it the game may not start.",
+                                     buttons: ["Cancel", "Start Anyway"])
+            if answer != 1 { return false }
+        }
         // A store launcher and its games run as an app's session beside the game slot (LauncherSessions): an open
         // launcher blocks no game. A launcher's game also goes there for a Test Run or other graphics, with those
         // settings for that start only. Run with Trace keeps the full game path below: it must catch the
@@ -76,7 +83,7 @@ final class Launcher: ObservableObject {
             }
             if !tracing, !StoreLaunchers.isLauncher(requested) {
                 var planned = requested
-                if let driverOverride { planned.driver = driverOverride }
+                if let driverOverride { planned.chooseGraphics(driverOverride) }
                 return LauncherSessions.shared.play(requested, once: StoreLaunchers.OneStart(game: planned, run: saved ? nil : run))
             }
             if !tracing, let launcher = StoreLaunchers.isLauncher(requested) ? requested : StoreLaunchers.launcher(of: requested),
@@ -203,7 +210,7 @@ final class Launcher: ObservableObject {
             return play(updated, saved: saved, driverOverride: answer == 0 ? nil : driverOverride, run: run)
         }
         var effective = game
-        if let driverOverride { effective.driver = driverOverride }
+        if let driverOverride { effective.chooseGraphics(driverOverride) }
         // Never a second cache because a disk is away: the user connects it or chooses the other place.
         if game.isInstalled, let problem = ShaderCaches.problem(for: effective, choice: effective.resolvedDriver) {
             Alerts.show("\(game.name.isEmpty ? "The game" : game.name) was not started",
@@ -986,8 +993,9 @@ final class Launcher: ObservableObject {
             // A copy the store lists under another title: its profile by the store id, else by its program and title or
             // folder, so its settings are there at once and not only after the next start's linking.
             var isNew = isNew
-            if isNew, let profile = config.storeID.flatMap({ library.bundledProfile(store: .xbox, id: $0) }) ?? library.bundledProfileToLink(saved),
-               var shipped = library.game(profile.id), shipped.exePath.isEmpty {
+            if isNew, let profile = config.storeID.flatMap({ library.bundledProfile(store: .xbox, id: $0) }) ?? library.match(saved).sureID.flatMap(library.bundledProfile(id:)),
+               var shipped = library.game(profile.id), shipped.exePath.isEmpty, library.isUsed(shipped) {
+                // (A game that was in the library before: its settings are used again. Any other is linked when it is added.)
                 (shipped.exePath, shipped.source) = (saved.exePath, saved.source)
                 (shipped.xboxID, shipped.installFolder) = (saved.xboxID, saved.installFolder)
                 saved = shipped
@@ -1143,7 +1151,7 @@ final class Launcher: ObservableObject {
 
     /// The game's .exe from GOG's own record of the install (goggame-<id>.info): the task marked as the
     /// game, the primary one among those if several; otherwise the primary task, which can be a launcher.
-    static func gogGameExe(id: String, under folder: URL) -> URL? {
+    nonisolated static func gogGameExe(id: String, under folder: URL) -> URL? {
         struct Info: Decodable {
             struct Task: Decodable { var isPrimary: Bool?; var type: String?; var category: String?; var path: String? }
             var playTasks: [Task]?
@@ -1159,7 +1167,7 @@ final class Launcher: ObservableObject {
     }
 
     /// Looks for an executable up to three folders deep.
-    static func find(_ name: String, under folder: URL) -> URL? {
+    nonisolated static func find(_ name: String, under folder: URL) -> URL? {
         var queue: [(URL, Int)] = [(folder, 0)]
         while !queue.isEmpty {
             let (current, depth) = queue.removeFirst()
@@ -1176,16 +1184,13 @@ final class Launcher: ObservableObject {
     // MARK: Adding games
 
     /// Adds the game the Add a Game window shows, with every setting chosen there. `draftID`: the id the window started
-    /// with; another id is a profile's game (or one taken off the library before), whose settings the window filled in.
-    /// `offered`: a profile fits it and the user did not take it.
+    /// with; another id is a game taken off the library before, whose settings the window filled in.
     @discardableResult
-    func add(_ draft: Game, draftID: String, offered: Bool, dlssChosen: Bool) -> String {
+    func add(_ draft: Game, draftID: String, dlssChosen: Bool) -> String {
         var game = draft
         game.name = game.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if game.name.isEmpty, let exe = game.exeURL { game.name = Self.suggestedName(for: exe) }
         if game.id == draftID {
-            // A custom profile over a matching one: the user's choice; the start-up linking leaves it alone.
-            if offered { game.notLinked = true }
             library.addCustom(game, dlssChosen: dlssChosen)
             if let saved = library.game(game.id) { Covers.shared.fetchIfMissing(saved, library: library) }
         } else {
@@ -1211,12 +1216,15 @@ final class Launcher: ObservableObject {
             let answer = Alerts.show(match.sureID != nil ? "This looks like \(profile.name)" : "This may be \(profile.name)",
                                      "Use its game profile? It has the recommended driver and settings.",
                                      buttons: ["Use Profile", "Create Custom Profile", "Cancel"], style: .informational)
-            if answer == 0, var game = library.game(profile.id) {
+            if answer == 0 {
+                var game = Game()
                 game.exePath = exe.path
+                game.name = profile.name
+                game.gogID = Self.gogInfo(near: exe)?.id
                 game.source = Self.source(of: exe, profile: profile)
-                library.save(game)
-                library.setChecked(profile.id, true)
-                return profile.id
+                library.link(profile.id, to: &game)
+                library.addCustom(game)
+                return game.id
             }
             if answer == 2 { return nil }
             declined = true
@@ -1240,7 +1248,7 @@ final class Launcher: ObservableObject {
 
     /// GOG's record next to an install (goggame-<id>.info in the exe's folder or up to three above it): the game's
     /// id and name. The base game's file wins over DLC files (gameId == rootGameId).
-    static func gogInfo(near exe: URL) -> (id: String, name: String)? {
+    nonisolated static func gogInfo(near exe: URL) -> (id: String, name: String)? {
         var folder = exe.deletingLastPathComponent()
         for _ in 0...3 {
             let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
@@ -1261,7 +1269,7 @@ final class Launcher: ObservableObject {
     }
 
     /// Store titles without trademark signs: "Middle-earth™: Shadow of War™" → "Middle-earth: Shadow of War".
-    static func cleanTitle(_ title: String) -> String {
+    nonisolated static func cleanTitle(_ title: String) -> String {
         title.replacingOccurrences(of: "™", with: "").replacingOccurrences(of: "®", with: "").replacingOccurrences(of: "©", with: "")
             .trimmingCharacters(in: .whitespaces)
     }

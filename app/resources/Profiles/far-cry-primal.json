@@ -6,9 +6,11 @@
   "launcherGames": [
     "ubisoft-connect/2010"
   ],
+  "mainProgram": "FCPrimal.exe",
   "exeNames": [
     "FCPrimal.exe"
   ],
+  "clearPrograms": ["FCPrimal.exe"],
   "folderNames": [
     "Far Cry Primal"
   ],

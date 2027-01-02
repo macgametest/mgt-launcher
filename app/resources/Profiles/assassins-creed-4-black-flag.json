@@ -6,9 +6,11 @@
   "launcherGames": [
     "ubisoft-connect/273"
   ],
+  "mainProgram": "AC4BFSP.exe",
   "exeNames": [
     "AC4BFSP.exe"
   ],
+  "clearPrograms": ["AC4BFSP.exe"],
   "folderNames": [
     "Assassin's Creed IV Black Flag"
   ],

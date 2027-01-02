@@ -216,6 +216,10 @@ MGT_TARGET=arm64 "$ROOT/scripts/build_cabextract.sh"
 cp "$BASE/cabextract/cabextract" "$APP/Contents/Helpers/cabextract"
 chmod 755 "$APP/Contents/Helpers/cabextract"
 cp "$ROOT/resources/Profiles/"*.json "$RES/Profiles/"
+# What a profile from outside the app may hold, and the number of the app's own (an older pack is not used: ProfileStore).
+python3 -I -B "$ROOT/scripts/profiles.py" check > /dev/null
+python3 -I -B "$ROOT/scripts/profiles.py" number > "$RES/Profiles/number"
+cp "$ROOT/resources/ProfileRules.json" "$RES/"
 # Windows PCs: the card list and the ready-made PCs.
 mkdir -p "$RES/WindowsPCs/pcs"
 cp "$ROOT/resources/WindowsPCs/"*.json "$RES/WindowsPCs/"

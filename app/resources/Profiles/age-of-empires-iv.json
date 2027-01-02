@@ -8,9 +8,11 @@
       "id": "9N94NCGM1Q2N"
     }
   ],
+  "mainProgram": "RelicCardinal.exe",
   "exeNames": [
     "RelicCardinal.exe"
   ],
+  "clearPrograms": ["RelicCardinal.exe"],
   "folderNames": [
     "Age of Empires IV Anniversary Edition"
   ],

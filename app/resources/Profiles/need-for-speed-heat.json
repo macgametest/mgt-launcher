@@ -6,9 +6,11 @@
   "launcherGames": [
     "ea-app/{8DA46384-7F54-4265-B90F-69BBC08DC3A1}"
   ],
+  "mainProgram": "NeedForSpeedHeat.exe",
   "exeNames": [
     "NeedForSpeedHeat.exe"
   ],
+  "clearPrograms": ["NeedForSpeedHeat.exe"],
   "folderNames": [
     "Need For Speed Heat"
   ],

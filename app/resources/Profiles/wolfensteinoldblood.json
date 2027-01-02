@@ -3,9 +3,11 @@
   "name": "Wolfenstein: The Old Blood",
   "order": 48,
   "stores": [],
+  "mainProgram": "WolfOldBlood_x64.exe",
   "exeNames": [
     "WolfOldBlood_x64.exe"
   ],
+  "clearPrograms": ["WolfOldBlood_x64.exe"],
   "folderNames": [
     "Wolfenstein The Old Blood"
   ],

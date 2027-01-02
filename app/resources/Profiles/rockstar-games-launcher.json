@@ -3,6 +3,7 @@
   "name": "Rockstar Games Launcher",
   "order": 39,
   "stores": [],
+  "mainProgram": "LauncherPatcher.exe",
   "exeNames": [
     "LauncherPatcher.exe"
   ],
