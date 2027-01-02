@@ -212,3 +212,4 @@ patches/mgt/0188-mgt-ntdll-MGT_NO_HOME-nothing-is-in-the-Macs-home-folder.patch
 patches/mgt/0189-mgt-ntdll-only-the-emulators-own-code-is-taken-for-it.patch
 patches/mgt/0190-mgt-xgameruntime-the-Store-licence-by-Windows-class-StoreContext.patch
 patches/mgt/0191-mgt-xgameruntime-an-Immediate-queue-runs-inside-the-call.patch
+patches/mgt/0192-mgt-ntdll-MGT_HIDEFILE-a-file-of-the-games-folder-it-does-not-see.patch

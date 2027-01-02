@@ -1,0 +1,115 @@
+ntdll: MGT_HIDEFILE, a file of the game's folder that the game doesn't see
+
+Some games run better when a file of theirs is not there: Bloodlines 2 hands over to the Paradox launcher when it finds
+Launcher/dowser.exe, and quits. Renaming it by hand changes the game's folder, and a repair or an update brings it back.
+MGT_DONOTRUN only refuses the start: the game sees the file, tries, and shows an error. MGT_HIDEFILE names such files;
+with MGT_HIDEFILE_FOLDER, the game's folder, they are not found and in no listing. The files themselves are not touched.
+Without the two variables nothing changes.
+
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1268,6 +1268,69 @@
+     if (dot == -1) return (len <= 8);
+     if (dot > 8) return FALSE;
+     return (len - dot > 1 && len - dot < 5);
++}
++
++
++/* MGT: MGT_HIDEFILE names files of a game's folder that the game must not see (owner, 2027-01-02; first use: Bloodlines 2
++ * hands over to the Paradox launcher when Launcher/dowser.exe is there, and quits). File names separated by ';' or ',',
++ * spaces and quotes ignored, letters' case ignored, no path; MGT_HIDEFILE_FOLDER is the game's folder (a Mac path, the
++ * launcher sets it), and only files in it and in the folders under it are hidden. Such a file is not found and is in no
++ * listing; the file itself is not touched, and it can't be written over: its name is refused. Folders are never hidden.
++ * Without the two variables nothing changes. */
++static struct { char *names[64]; unsigned int count; dev_t dev; ino_t ino; } hidden_files;
++
++static void init_hidden_files(void)
++{
++    const char *list = getenv( "MGT_HIDEFILE" ), *folder = getenv( "MGT_HIDEFILE_FOLDER" );
++    char *copy, *item, *next, *end;
++    struct stat st;
++
++    if (!list || !*list || !folder || folder[0] != '/' || stat( folder, &st ) || !S_ISDIR( st.st_mode )) return;
++    if (!(copy = strdup( list ))) return;
++    for (item = copy; item && hidden_files.count < ARRAY_SIZE(hidden_files.names); item = next)
++    {
++        if ((next = strpbrk( item, ";," ))) *next++ = 0;
++        while (*item == ' ' || *item == '\t' || *item == '"') item++;
++        end = item + strlen( item );
++        while (end > item && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '"')) *--end = 0;
++        if (*item) hidden_files.names[hidden_files.count++] = item;
++    }
++    hidden_files.dev = st.st_dev;
++    hidden_files.ino = st.st_ino;
++}
++
++/* name: a Mac path, from the folder open as root_fd when it is relative (AT_FDCWD: the current folder) */
++static BOOL is_hidden_from_game( int root_fd, const char *name )
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    const char *base = strrchr( name, '/' );
++    char path[PATH_MAX], *slash;
++    struct stat st;
++    unsigned int i;
++    int fd;
++
++    pthread_once( &once, init_hidden_files );
++    if (!hidden_files.count) return FALSE;
++
++    base = base ? base + 1 : name;
++    for (i = 0; i < hidden_files.count; i++) if (!strcasecmp( base, hidden_files.names[i] )) break;
++    if (i == hidden_files.count) return FALSE;
++    if (fstatat( root_fd, name, &st, 0 ) || S_ISDIR( st.st_mode )) return FALSE;
++
++    /* the file's folder by its real path, then up from there to the game's folder */
++    if (base == name) strcpy( path, "." );
++    else if (base - name < sizeof(path)) { memcpy( path, name, base - name ); path[base - name] = 0; }
++    else return FALSE;
++    if ((fd = openat( root_fd, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC )) == -1) return FALSE;
++    i = fcntl( fd, F_GETPATH, path ) != -1;
++    close( fd );
++    if (!i) return FALSE;
++    for (;;)
++    {
++        if (!stat( path, &st ) && st.st_dev == hidden_files.dev && st.st_ino == hidden_files.ino) return TRUE;
++        if (!(slash = strrchr( path, '/' )) || slash == path) return FALSE;
++        *slash = 0;
++    }
+ }
+ 
+ 
+@@ -1282,6 +1345,8 @@
+     int long_len, short_len;
+     WCHAR long_nameW[MAX_DIR_ENTRY_LEN + 1];
+     WCHAR short_nameW[13];
++
++    if (is_hidden_from_game( AT_FDCWD, long_name )) return TRUE;  /* as if it were not there */
+ 
+     long_len = ntdll_umbstowcs( long_name, strlen(long_name), long_nameW, ARRAY_SIZE(long_nameW) );
+     if (long_len == ARRAY_SIZE(long_nameW)) return TRUE;
+@@ -4358,6 +4423,23 @@
+         status = nt_to_unix_file_name( attr, nt_name, unix_name_ret, disposition, open_reparse );
+     }
+ 
++    if (!status && *unix_name_ret)
++    {
++        int root_fd = AT_FDCWD, needs_close = 0;
++        BOOL hidden = FALSE;
++
++        if (!attr->RootDirectory || (*unix_name_ret)[0] == '/' ||
++            !server_get_unix_fd( attr->RootDirectory, 0, &root_fd, &needs_close, NULL, NULL ))
++            hidden = is_hidden_from_game( root_fd, *unix_name_ret );
++        if (needs_close) close( root_fd );
++        if (hidden)
++        {
++            WARN( "MGT_HIDEFILE: %s\n", debugstr_a(*unix_name_ret) );
++            status = disposition == FILE_OPEN || disposition == FILE_OVERWRITE ? STATUS_OBJECT_NAME_NOT_FOUND
++                                                                            : STATUS_ACCESS_DENIED;
++        }
++    }
++
+     if (!status || status == STATUS_NO_SUCH_FILE)
+     {
+         remove_trailing_backslash( attr, nt_name );
