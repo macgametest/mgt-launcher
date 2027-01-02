@@ -24,14 +24,20 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
-  "note": "64-bit Direct3D 12, from the Xbox store. Leave the translator on FEX: on CrossArchitecture the game stops for a moment every half a minute. A small layer of ours (MGT_DLL_LAYERS) tells the game the NVIDIA card's own number of cores; without it the game takes the Mac for a very weak PC and chooses its lowest settings. For a steady 60 frames a second in matches with many players, choose Medium as Image Quality.",
-  "shortNote": "Direct3D 12, on FEX.",
+  "status": "tested",
+  "note": "64-bit Direct3D 12, from the Xbox store, with DLSS. Tested on an M5 Pro: a steady 60 frames a second at 1440p on High in smaller battles; with eight players, choose Medium as Image Quality. In large matches the picture can stop for a moment about every two minutes. Leave the translator on FEX: on CrossArchitecture this happens every half a minute. A small layer of ours (MGT_DLL_LAYERS) tells the game the NVIDIA card's own number of cores; without it the game takes the Mac for a very weak PC and chooses its lowest settings.",
+  "shortNote": "Direct3D 12, with DLSS, on FEX. Choose Medium for matches with many players.",
   "checkedByDefault": false,
   "environment": [
     {
       "name": "MGT_DLL_LAYERS",
       "value": "nvapi64.dll=card-cores"
+    }
+  ],
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
     }
   ]
 }

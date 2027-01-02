@@ -23,14 +23,24 @@
   "launchArguments": "",
   "extras": [],
   "saveHints": [],
-  "status": "untested",
-  "note": "64-bit Direct3D 11, from the Xbox store. At the start the game says that the processor is too slow (1800 MHz): press Attempt to Run. Leave the translator on FEX: on CrossArchitecture the game stops for a moment every few seconds. WINEMETALGL_EMULATE_MODES=0 is needed, without it the game closes at its start.",
-  "shortNote": "Direct3D 11, on FEX. Press Attempt to Run at the processor warning.",
+  "status": "tested",
+  "note": "64-bit Direct3D 11, from the Xbox store. Tested on an M5 Pro: a steady 60 frames a second at 1440p. Leave the translator on FEX: on CrossArchitecture the game stops for a moment every few seconds. WINEMETALGL_EMULATE_MODES=0 is needed, without it the game closes at its start. FEX_GUESTTSCMHZ=3000 tells the game a processor speed of 3000 MHz; without it the game warns at its start that the processor is too slow (1800 MHz), which does no harm: press Attempt to Run. Should the game run in slow motion, switch that variable off.",
+  "shortNote": "Direct3D 11, on FEX.",
   "checkedByDefault": false,
   "environment": [
     {
       "name": "WINEMETALGL_EMULATE_MODES",
       "value": "0"
+    },
+    {
+      "name": "FEX_GUESTTSCMHZ",
+      "value": "3000"
+    }
+  ],
+  "testedResults": [
+    {
+      "backend": "d3dmetal",
+      "result": "Tested"
     }
   ]
 }
