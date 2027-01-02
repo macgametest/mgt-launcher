@@ -295,15 +295,16 @@ private struct WelcomeCard: View {
         .welcomeBox()
     }
 
-    /// What the app looks for by itself (`DailyChecks`); the same two switches are in Settings > About.
+    /// What the app looks for by itself (`DailyChecks`), on one line; Settings > About has the same two switches and says what is asked.
     private var checksBox: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle("Check for updates daily", isOn: $dailyUpdates).toggleStyle(.checkbox)
-            Toggle("Check for game profiles daily", isOn: Binding(get: { profiles.daily }, set: { profiles.daily = $0 })).toggleStyle(.checkbox)
-            Text("New versions, and new or better settings for your games. You choose what to install. \(DailyChecks.promise) You can change this in Settings > About.")
-                .font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+        HStack {
+            Toggle("Check for updates daily", isOn: $dailyUpdates)
+                .help("Asks GitHub for a newer MGT Launcher. Nothing is installed by itself.")
+            Spacer(minLength: 12)
+            Toggle("Check for game profiles daily", isOn: Binding(get: { profiles.daily }, set: { profiles.daily = $0 }))
+                .help("Asks macgametest.com, or GitHub, for new game settings. No account, no game names, nothing about your Mac.")
         }
+        .toggleStyle(.checkbox).lineLimit(1).fixedSize(horizontal: false, vertical: true)
         .foregroundStyle(Theme.text)
         .welcomeBox()
     }

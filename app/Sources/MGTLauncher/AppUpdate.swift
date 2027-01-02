@@ -155,7 +155,6 @@ final class AppUpdate: ObservableObject {
 /// in Settings › About, both on. Nothing is asked before the welcome page was seen, where they can be switched off first.
 @MainActor
 enum DailyChecks {
-    static let promise = "Asks GitHub and macgametest.com. No account, no game names, nothing about your Mac."
     private static var timer: Timer?
 
     /// Test runs, debug pictures and scratch data ask nobody by themselves.
