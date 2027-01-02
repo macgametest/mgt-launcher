@@ -12,7 +12,7 @@
 
 </div>
 
-**Latest version: 1.1 beta build 1017**
+**Latest version: 1.1 beta build 1040**
 
 ## Requirements
 
