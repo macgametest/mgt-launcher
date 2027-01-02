@@ -169,7 +169,7 @@ final class ProfileUpdates: ObservableObject {
     @Published var ticked: Set<String> = []
     /// Settings/Game Profiles.json, in the data folder.
     private struct Kept: Codable, Equatable {
-        /// Whether the app may look by itself; nil: not asked yet.
+        /// Whether the app looks by itself; nil: never changed, so yes.
         var daily: Bool?
         var lastLook: Date?
         /// "Later": the line in the library is away until then.
@@ -182,7 +182,11 @@ final class ProfileUpdates: ObservableObject {
             try? data.write(to: Self.keptFile, options: .atomic)
         }
     }
-    var daily: Bool? { state.daily }
+    /// "Check for game profiles daily" on the welcome page and in Settings › About: on, unless the user switched it off.
+    var daily: Bool {
+        get { state.daily ?? true }
+        set { state.daily = newValue }
+    }
 
     private static let day: TimeInterval = 86_400
     private let library: GameLibrary
@@ -201,26 +205,14 @@ final class ProfileUpdates: ObservableObject {
     /// The line in the library.
     var recommends: Bool { plan != nil && (state.later ?? .distantPast) < Date() }
 
-    /// The one question at the first start. Test runs and debug pictures don't show it unless they are about it.
-    var asksForDaily: Bool {
-        guard daily == nil, !AutoRun.isActive else { return false }
-        let environment = ProcessInfo.processInfo.environment
-        return (environment["MGT_SNAPSHOT"] ?? "").isEmpty || (environment["MGT_SNAPSHOT_OPEN"] ?? "").contains("game-profiles")
-    }
-
     /// The number of the profiles in use.
     var number: Int { max(library.profilesNumber, ProfileStore.shippedNumber(ProfileStore.shipped)) }
-
-    func setDaily(_ on: Bool) {
-        state.daily = on
-        if on { lookIfDue() }
-    }
 
     func later() { state.later = Date().addingTimeInterval(Self.day) }
 
     /// At start, and every hour while the app is open: once a day, quietly. An answer that is no news is not shown.
     func lookIfDue() {
-        guard daily == true, !looking, Date().timeIntervalSince(state.lastLook ?? .distantPast) > Self.day else { return }
+        guard daily, !looking, Date().timeIntervalSince(state.lastLook ?? .distantPast) > Self.day else { return }
         Task { await look(asked: false) }
     }
 

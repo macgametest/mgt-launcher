@@ -246,6 +246,11 @@ rsync -a --exclude '*.a' --exclude 'include/' --exclude 'share/man/' "$RUNTIME/"
 found=$(find "$RES/wine" \( -name 'winemetal*' -o -name 'libwinemetalgl*' -o -name 'mtld3d*' \) -print)
 [[ -z "$found" ]] || { echo "A driver is inside the Wine:" >&2; echo "$found" >&2; exit 1; }
 echo "$("$RUNTIME/bin/wine" --version 2>/dev/null | sed 's/^wine-//') (MGT, $(git -C "$PROJECT" rev-parse --short HEAD))" > "$RES/wine/VERSION"
+# The FEX in it, for Settings > About: "main 77f8921 (MGT, 100 patches)", or a release's number.
+need_base fex/VERSION.txt fex/libarm64ecfex.dll
+cmp -s "$BASE/fex/libarm64ecfex.dll" "$RES/wine/lib/wine/aarch64-windows/libarm64ecfex.dll" || { echo "The Wine holds another FEX than out/arm64/fex" >&2; exit 1; }
+sed -nE '1s/^FEX-([^ ]+) \+ ([0-9]+) patches.*/\1 (MGT, \2 patches)/p' "$BASE/fex/VERSION.txt" | sed 's/^main-/main /' > "$RES/wine/FEX-VERSION"
+[[ -s "$RES/wine/FEX-VERSION" ]] || { echo "No FEX version in out/arm64/fex/VERSION.txt" >&2; exit 1; }
 # Xbox: xodus-cli and xodus-service (runtime/xodus) in Resources/xbox. Xbox games run on the
 # one Wine. The app offers Xbox only when that folder is there. MGT_XBOX=0 builds without it.
 rm -rf "$RES/xbox"

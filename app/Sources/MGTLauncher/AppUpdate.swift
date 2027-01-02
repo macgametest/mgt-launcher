@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Checks GitHub for a newer MGT Launcher release. Only when asked; nothing checks on launch.
-/// Part 1 has no published releases, so the check reports that plainly.
+/// Checks GitHub for a newer MGT Launcher release: when asked, and once a day unless that is switched off (`DailyChecks`).
+/// It only says so; nothing is downloaded or installed.
 @MainActor
 final class AppUpdate: ObservableObject {
     static let shared = AppUpdate()
@@ -30,20 +30,17 @@ final class AppUpdate: ObservableObject {
         Bundle.main.executableURL.flatMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
     }
 
-    /// Settings › About › "Check for updates daily" (release builds only; off by default: the app contacts nothing
-    /// on its own unless asked).
-    static var dailyCheck: Bool {
-        get { UserDefaults.standard.bool(forKey: "checkUpdatesDaily") }
-        set { UserDefaults.standard.set(newValue, forKey: "checkUpdatesDaily") }
-    }
+    /// "Check for updates daily" on the welcome page and in Settings › About: on, unless the user switched it off.
+    nonisolated static let dailyKey = "checkUpdatesDaily"
+    static var dailyCheck: Bool { UserDefaults.standard.object(forKey: dailyKey) as? Bool ?? true }
+    private static let lastKey = "lastUpdateCheck"
 
-    /// At start: checks once a day when the user turned that on. Never in debug builds (a release would replace them).
+    /// At start, and every hour while the app is open: once a day, quietly.
     func checkDailyIfDue() {
-        guard !Self.isDebug, Self.dailyCheck else { return }
-        let last = UserDefaults.standard.object(forKey: "lastUpdateCheck") as? Date ?? .distantPast
+        guard Self.dailyCheck, !checking else { return }
+        let last = UserDefaults.standard.object(forKey: Self.lastKey) as? Date ?? .distantPast
         guard Date().timeIntervalSince(last) > 86_400 else { return }
-        UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
-        check()
+        check(asked: false)
     }
 
     nonisolated static var currentVersion: String {
@@ -68,10 +65,11 @@ final class AppUpdate: ObservableObject {
         return "\(numbers) \(label[0]) build \(label[1])"
     }
 
-    func check() {
+    /// `asked`: the user pressed Check for Updates. A daily check that gets no good answer says nothing and keeps what was known.
+    func check(asked: Bool = true) {
+        guard !checking else { return }
         checking = true
-        result = nil
-        releaseURL = nil
+        if asked { result = nil; releaseURL = nil }
         Task {
             defer { checking = false }
             var request = URLRequest(url: Self.isPrerelease ? Self.allReleases : Self.feed)
@@ -81,6 +79,9 @@ final class AppUpdate: ObservableObject {
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                // Any answer counts as today's check; without internet it is tried again within the hour.
+                UserDefaults.standard.set(Date(), forKey: Self.lastKey)
+                guard asked || code == 200 else { return }
                 if code == 404 {
                     result = "No MGT Launcher release has been published yet."
                     return
@@ -107,9 +108,10 @@ final class AppUpdate: ObservableObject {
                     unseenUpdate = true
                 } else {
                     result = "Up to date"
+                    releaseURL = nil
                 }
             } catch {
-                result = "Could not reach GitHub."
+                if asked { result = "Could not reach GitHub." }
             }
         }
     }
@@ -149,16 +151,43 @@ final class AppUpdate: ObservableObject {
     }
 }
 
-/// The version at the left of the library's bottom bar. Release builds: a click checks for updates, and a found
-/// update stays named on the label until clicked. Debug builds: the build number and date, no check.
+/// What the app looks for by itself, once a day: its own updates and new game profiles. Each has a switch on the welcome page and
+/// in Settings › About, both on. Nothing is asked before the welcome page was seen, where they can be switched off first.
+@MainActor
+enum DailyChecks {
+    static let promise = "Asks GitHub and macgametest.com. No account, no game names, nothing about your Mac."
+    private static var timer: Timer?
+
+    /// Test runs, debug pictures and scratch data ask nobody by themselves.
+    private static var isTestRun: Bool {
+        let environment = ProcessInfo.processInfo.environment
+        return AutoRun.isActive || environment["MGT_SNAPSHOT"] != nil || !(environment["MGT_SUPPORT_DIR"] ?? "").isEmpty
+    }
+
+    /// At start, and when the welcome page is done. An app that stays open for days looks too.
+    static func start() {
+        guard !isTestRun, Welcome.shared.wasShown else { return }
+        lookIfDue()
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in MainActor.assumeIsolated { lookIfDue() } }
+    }
+
+    private static func lookIfDue() {
+        AppUpdate.shared.checkDailyIfDue()
+        ProfileUpdates.shared.lookIfDue()
+    }
+}
+
+/// The version at the left of the library's bottom bar. A found update stays named on the label until clicked. Release builds:
+/// a click checks for updates. Debug builds: the build number and date.
 struct VersionBadge: View {
     @ObservedObject private var updates = AppUpdate.shared
     @State private var showing = false
     @State private var hovering = false
 
     private var label: String {
-        if AppUpdate.isDebug { return "v\(AppUpdate.displayVersion) debug" + (AppUpdate.isPrerelease ? "" : " · build \(AppUpdate.build)") }
-        return "v\(AppUpdate.displayVersion)" + (updates.unseenUpdate ? " · Update available" : "")
+        let debug = AppUpdate.isDebug ? " debug" + (AppUpdate.isPrerelease ? "" : " · build \(AppUpdate.build)") : ""
+        return "v\(AppUpdate.displayVersion)" + debug + (updates.unseenUpdate ? " · Update available" : "")
     }
 
     var body: some View {
@@ -195,8 +224,12 @@ struct VersionBadge: View {
                 let built = AppUpdate.builtDate.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "unknown"
                 Text("Debug build \(AppUpdate.build), built \(built).")
                     .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
-                Text("Debug builds don't check for updates: a release would replace this build.")
-                    .font(.system(size: 11)).foregroundStyle(Theme.textSecondary).fixedSize(horizontal: false, vertical: true)
+                if let result = updates.result {
+                    Text(result).font(.system(size: 12)).foregroundStyle(Theme.textSecondary).fixedSize(horizontal: false, vertical: true)
+                }
+                if updates.releaseURL != nil {
+                    Text("A release would replace this debug build.").font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
+                }
             } else if updates.checking {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)

@@ -636,7 +636,7 @@ private struct AboutSettings: View {
     @ObservedObject private var updates = AppUpdate.shared
     @Environment(\.openWindow) private var openWindow
     @State private var showCredits = false
-    @AppStorage("checkUpdatesDaily") private var dailyCheck = false
+    @AppStorage(AppUpdate.dailyKey) private var dailyCheck = true
     @ObservedObject private var profiles = ProfileUpdates.shared
 
     private var build: String {
@@ -652,8 +652,12 @@ private struct AboutSettings: View {
                     SettingsRow(title: "Build") { VersionText(text: build) }
                 }
                 Divider()
-                SettingsRow(title: "Wine", detail: "Built in (ARM64 + FEX), updated with the app") {
+                SettingsRow(title: "Wine", detail: "Built in (ARM64), updated with the app") {
                     VersionText(text: engine.wineVersion.isEmpty ? "missing" : engine.wineVersion)
+                }
+                Divider()
+                SettingsRow(title: "FEX", detail: "Built in · runs the Windows code of 32-bit and 64-bit games") {
+                    VersionText(text: GraphicsRuntime.fexVersion.isEmpty ? "missing" : GraphicsRuntime.fexVersion)
                 }
                 if GraphicsRuntime.hasCrossArchitecture {
                     Divider()
@@ -672,11 +676,9 @@ private struct AboutSettings: View {
                             .disabled(updates.checking)
                     }
                 }
-                if !AppUpdate.isDebug {
-                    Divider()
-                    SettingsRow(title: "Check for updates daily", detail: "Asks GitHub once a day when MGT Launcher starts. Off: only when you check.") {
-                        Toggle("", isOn: $dailyCheck).labelsHidden().toggleStyle(.switch).controlSize(.small).tint(Theme.ember)
-                    }
+                Divider()
+                SettingsRow(title: "Check for updates daily", detail: "Asks GitHub once a day. Nothing is installed by itself. Off: only when you check.") {
+                    Toggle("", isOn: $dailyCheck).labelsHidden().toggleStyle(.switch).controlSize(.small).tint(Theme.ember)
                 }
                 Divider()
                 SettingsRow(title: "Game profiles", detail: "The settings tested for each game. Number \(profiles.number)\(profiles.plan.map { "; newer ones are there: \($0.counts)" } ?? "").") {
@@ -687,8 +689,8 @@ private struct AboutSettings: View {
                     .buttonStyle(QuietButtonStyle()).disabled(profiles.looking)
                 }
                 Divider()
-                SettingsRow(title: "Look for game profiles daily", detail: ProfilesBanner.promise + " Off: only when you check.") {
-                    Toggle("", isOn: Binding(get: { profiles.daily == true }, set: { profiles.setDaily($0) }))
+                SettingsRow(title: "Check for game profiles daily", detail: "Asks macgametest.com, or GitHub, for one file. No account, no game names, nothing about your Mac. Off: only when you check.") {
+                    Toggle("", isOn: Binding(get: { profiles.daily }, set: { profiles.daily = $0 }))
                         .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(Theme.ember)
                 }
             }

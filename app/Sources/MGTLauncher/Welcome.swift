@@ -44,7 +44,11 @@ final class Welcome: ObservableObject {
     private static let declinedKey = "welcomeSetupsDeclined"
     /// Both keys are ordinary settings, so Settings.json in the MGT Launcher folder carries them: a deleted or new
     /// folder starts fresh, a moved folder keeps them.
-    func markShown() { UserDefaults.standard.set(true, forKey: Self.shownKey) }
+    func markShown() {
+        UserDefaults.standard.set(true, forKey: Self.shownKey)
+        DailyChecks.start()
+    }
+    var wasShown: Bool { UserDefaults.standard.bool(forKey: Self.shownKey) }
     var declined: Bool { UserDefaults.standard.bool(forKey: Self.declinedKey) }
 
     /// No Windows setup at all: neither shared one is ready and there is no custom one.
@@ -53,7 +57,7 @@ final class Welcome: ObservableObject {
     /// The welcome page at start: decided by what exists, not by a remembered flag alone. It shows when it
     /// was never seen, and again while there is no Windows setup at all unless the user chose not to prepare one.
     var showAtStart: Bool {
-        Self.freshStart || !UserDefaults.standard.bool(forKey: Self.shownKey) || (noSetup && !declined)
+        Self.freshStart || !wasShown || (noSetup && !declined)
     }
     /// Set at launch when there was no MGT Launcher folder.
     private(set) static var freshStart = false
@@ -168,9 +172,21 @@ struct WelcomeIconAnchor: PreferenceKey {
     static func reduce(value: inout Anchor<CGPoint>?, nextValue: () -> Anchor<CGPoint>?) { value = value ?? nextValue() }
 }
 
+private extension View {
+    func welcomeBox() -> some View {
+        font(.system(size: 13))
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.surface))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.stroke))
+    }
+}
+
 private struct WelcomeCard: View {
     @ObservedObject private var welcome = Welcome.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(AppUpdate.dailyKey) private var dailyUpdates = true
+    @ObservedObject private var profiles = ProfileUpdates.shared
     /// Intro steps reached: 1 icon and glow, 2 title and tagline, 3 setups, 4 credits, 5 buttons.
     @State private var shown = 0
 
@@ -195,6 +211,9 @@ private struct WelcomeCard: View {
             .rise(shown >= 2, reduceMotion)
             setupsBox
                 .padding(.top, 18).padding(.horizontal, 34)
+                .opacity(shown >= 3 ? 1 : 0)
+            checksBox
+                .padding(.top, 10).padding(.horizontal, 34)
                 .opacity(shown >= 3 ? 1 : 0)
             VStack(alignment: .leading, spacing: 8) {
                 if !Welcome.youTubeURL.isEmpty, let url = URL(string: Welcome.youTubeURL) {
@@ -273,11 +292,20 @@ private struct WelcomeCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .font(.system(size: 13))
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.stroke))
+        .welcomeBox()
+    }
+
+    /// What the app looks for by itself (`DailyChecks`); the same two switches are in Settings > About.
+    private var checksBox: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Check for updates daily", isOn: $dailyUpdates).toggleStyle(.checkbox)
+            Toggle("Check for game profiles daily", isOn: Binding(get: { profiles.daily }, set: { profiles.daily = $0 })).toggleStyle(.checkbox)
+            Text("New versions, and new or better settings for your games. You choose what to install. \(DailyChecks.promise) You can change this in Settings > About.")
+                .font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(Theme.text)
+        .welcomeBox()
     }
 
     /// "About 3.3 GB in total, about 5 minutes, only once." for the checked setups that aren't ready yet.

@@ -152,6 +152,7 @@ enum Paths {
         support.appendingPathComponent("Separate Prefixes/\(id)", isDirectory: true)
     }
     static var wineVersionFile: URL { wine.appendingPathComponent("VERSION") }
+    static var fexVersionFile: URL { wine.appendingPathComponent("FEX-VERSION") }
     static var gogAuth: URL { gog.appendingPathComponent("auth.json") }
     static var appLog: URL { logs.appendingPathComponent("app.log") }
 

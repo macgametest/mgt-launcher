@@ -1,14 +1,13 @@
 import SwiftUI
 
-/// The line above the library: once the question whether to look daily, later "New game profiles: 3 new, 2 changed".
+/// The line above the library: "New game profiles: 3 new, 2 changed".
 struct ProfilesBanner: View {
-    static let promise = "Asks macgametest.com, or GitHub, for one file. No account, no game names, nothing about your Mac."
     @ObservedObject private var updates = ProfileUpdates.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         if let plan = updates.plan, updates.recommends {
-            line("sparkles", "New game profiles: \(plan.counts.isEmpty ? "small changes" : plan.counts)", nil) {
+            line("sparkles", "New game profiles: \(plan.counts.isEmpty ? "small changes" : plan.counts)") {
                 Button("Later") { updates.later() }.buttonStyle(QuietButtonStyle(small: true))
                     .help("Shown again tomorrow. “Check for Profiles…” in the MGT Launcher menu works any time.")
                 Button("What’s New") { openWindow(id: ProfileUpdates.windowID) }.buttonStyle(QuietButtonStyle(small: true))
@@ -19,21 +18,13 @@ struct ProfilesBanner: View {
                 .buttonStyle(QuietButtonStyle(small: true))
                 .help("Games you played keep the settings they run with; you can change that afterwards.")
             }
-        } else if updates.asksForDaily {
-            line("questionmark.circle", "Look for new game profiles once a day?", Self.promise) {
-                Button("No") { updates.setDaily(false) }.buttonStyle(QuietButtonStyle(small: true))
-                Button("Yes") { updates.setDaily(true) }.buttonStyle(QuietButtonStyle(small: true))
-            }
         }
     }
 
-    private func line<Buttons: View>(_ symbol: String, _ text: String, _ detail: String?, @ViewBuilder buttons: () -> Buttons) -> some View {
+    private func line<Buttons: View>(_ symbol: String, _ text: String, @ViewBuilder buttons: () -> Buttons) -> some View {
         HStack(spacing: 10) {
             Image(systemName: symbol).foregroundStyle(Theme.ember)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(text).font(.system(size: 12)).foregroundStyle(Theme.text)
-                if let detail { Text(detail).font(.system(size: 11)).foregroundStyle(Theme.textSecondary).fixedSize(horizontal: false, vertical: true) }
-            }
+            Text(text).font(.system(size: 12)).foregroundStyle(Theme.text)
             Spacer()
             buttons()
         }

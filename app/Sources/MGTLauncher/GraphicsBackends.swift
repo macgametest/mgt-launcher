@@ -139,6 +139,8 @@ enum GraphicsRuntime {
     static var d3dMetalVersion: String { (firstLine(folder("d3dmetal/VERSION")) ?? "").replacingOccurrences(of: "D3DMetal ", with: "") }
     /// Apple's CrossArchitecture, the other translator (Translator), where this Mac can run it.
     static var hasCrossArchitecture: Bool { ApplesParts.isOffered && carriesCrossArchitecture }
+    /// The FEX in our Wine (build_app.sh writes it): "main 77f8921 (MGT, 100 patches)".
+    static var fexVersion: String { firstLine(Paths.fexVersionFile) ?? "" }
     static var crossArchitectureVersion: String {
         (firstLine(Paths.resources.appendingPathComponent("translators/crossarchitecture/VERSION")) ?? "").replacingOccurrences(of: "CrossArchitecture ", with: "")
     }
